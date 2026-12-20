@@ -649,7 +649,6 @@ def test_a_later_copy_another_room_holds_whole_is_named_there_by_that_rooms_read
     from ouroboros.memory_form_facts import memory_composition
     from ouroboros.utils import jsonl_generation_signature
     from tests._dialogue import import_all
-    from tests.test_memory_view_room import _view
 
     rooms = shared.projects(tmp_path)  # Alpha's binding names my human's origin-a message in Main
     alpha, beta = str(rooms['alpha']), str(rooms['beta'])
@@ -676,7 +675,8 @@ def test_a_later_copy_another_room_holds_whole_is_named_there_by_that_rooms_read
     found = [entry for entry in chat_chain.iter_room_rows(tmp_path, '1') if entry[0]['row_sha256'] == sha]
     assert [entry[2] for entry in found] == [0, 1]
     copy = f"copy:1#{sha}"
-    snapshot, _text = _view(tmp_path, {'id': 'betaroot', 'type': 'task', 'chat_id': int(beta)})
+    task = {'id': 'betaroot', 'type': 'task', 'chat_id': int(beta)}
+    snapshot = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
     shown = {item['room_id']: word for group in snapshot.conversations for item in group['rooms']
              for word in item['words'] if word['address'] == address}
     assert set(shown) == {'1', alpha} and shown['1'].get('pos') == 1 and not shown['1'].get('again'), shown

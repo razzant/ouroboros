@@ -12,6 +12,8 @@ import pathlib
 from contextlib import contextmanager
 from typing import Any, Dict, List
 
+import pytest
+
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros import dialogue_store as ds
 from tests._dialogue import import_all
@@ -50,6 +52,42 @@ def projects(root: pathlib.Path) -> Dict[str, int]:
     bind_task_to_project(root, "bound", alpha["id"], origin={"ref": ref, "text": ORIGIN,
                          "snapshot": {"projectable": True}})
     return {"alpha": int(alpha["chat_id"]), "beta": int(beta["chat_id"])}
+
+
+def _copied_row(minute, text, **fields):
+    return msg(f"2026-09-05T10:{minute:02d}:00+00:00", text, **fields)
+
+
+def copied(root, monkeypatch, delayed, *, opening_ref=None):
+    """A resumed import lands ``delayed`` after its own byte-identical copy: stored O A B A' C at positions 0 3 1 2 4.
+
+    The opening and the task's two answers around it: the copy is stored while the import holds the delayed row
+    reserved, so both copies share one address, which reads the first, stored before the early answer."""
+    from ouroboros import chat_chain
+    from tests._dialogue import resume_import_behind_live_rows
+
+    work = {'task_id': 'writer01', 'root_task_id': 'writer01'}
+    opening = _copied_row(1, 'An opening the task never seals.')
+    early = _copied_row(3, 'Early outbound answer.', direction='out', **work,
+                 **({'origin_message_ref': opening_ref} if opening_ref else {}))
+    closing = _copied_row(4, 'Closing outbound answer.', direction='out', **work)
+    journal = resume_import_behind_live_rows(root, monkeypatch, opening, delayed, [early, dict(delayed)])
+    ds.append(root, 'chat', closing)
+
+    def address_of(row):
+        return chat_chain.format_address(chat_chain.row_address(row))
+
+    observed = [(chat_chain.format_address(address), pos) for address, _row, pos in chat_chain.iter_room_rows(root, '1')]
+    assert observed == [(address_of(opening), 0), (address_of(delayed), 3), (address_of(early), 1),
+                        (address_of(delayed), 2), (address_of(closing), 4)]
+    return journal, (delayed, early, closing), opening
+
+
+@pytest.fixture(name="copied_room")
+def copied_room_fixture(tmp_path, monkeypatch):
+    """The task's delayed answer, stored after its own copy (``copied``)."""
+    work = {'task_id': 'writer01', 'root_task_id': 'writer01'}
+    return copied(tmp_path, monkeypatch, _copied_row(2, 'Delayed outbound answer.', direction='out', **work))
 
 
 def chat(root: pathlib.Path, rooms: Dict[str, int]) -> List[Dict[str, Any]]:

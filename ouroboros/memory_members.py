@@ -616,18 +616,16 @@ def _page_window(root: Path, covers: Mapping[str, Any], wanted: set
               for edge in edges]
     fences = not any(seq is None and named for seq, named, _picked in proved)
     (lower, _named, low), (upper, _also_named, high) = proved[0], proved[-1]
-    if lower is None or upper is None or lower > upper or not all(edge["row_sha256"] in wanted for edge in edges):
-        bounds = (None, None) if None not in (lower, upper) and lower > upper else (lower, upper)
-        return None, fences, bounds, (low, high)
-    return (lower, upper + 1), fences, (lower, upper), (low, high)
+    if lower is not None and upper is not None and lower > upper:
+        lower = upper = None
+    window = (lower, upper + 1) if lower is not None and upper is not None and all(e["row_sha256"] in wanted for e in edges) else None
+    return window, fences, (lower, upper), (low, high)
 
 
-def _asked(record: Mapping[str, Any], room: str) -> List[Tuple[Any, Any, bool, Optional[frozenset], bool]]:
-    """A released record's selectors as ``(from, to, conversation, tasks, own)``, in its writer's order: a telling's saved request (``over.request``)
-    per selector that took rows and may hold rows of ``room`` (not one whose room, or Main's conversation, is another), less one its write recorded
-    as empty (``over.left.empty``); a task page's own, a conversation page's ``{to}`` (``covers.request``). None is an open edge; ``tasks`` read as
-    ``chronicle_task_coverage.task_rows`` strips them; ``own``: it surely read ``room`` (``seen``), named or its writer's own
-    (``tools.chronicle_coverage._room``): the signed focus room (``knowledge.focus_signature``), not a place's; '' unknown; chat id 0 is a room."""
+def _asked(root: Path, record: Mapping[str, Any], room: str) -> List[tuple]:
+    """Ordered nonempty selectors (from, to, conversation, tasks, surely in room); absent room means the signed
+    writer's room, except a place's signature can name the place instead. Main and each Project are standalone
+    conversations; other rooms may share one. Unknown scope constrains a possible choice, never proves one."""
     def tasks(ids: Any) -> frozenset:
         return frozenset(str(t).strip() for t in ids if str(t or "").strip()) if isinstance(ids, (list, tuple)) else frozenset()
 
@@ -641,16 +639,29 @@ def _asked(record: Mapping[str, Any], room: str) -> List[Tuple[Any, Any, bool, O
         own, mode = tasks(request.get("task_ids")) or tasks(covers.get("task_ids")), covers.get("mode")
         return ([(None, None, False, own, True)] if mode == "tasks" and own else
                 [(None, request["to"], True, None, True)] if mode == "conversation" and request.get("to") else [])
-    over = record.get("over") if record.get("kind") == "telling" and isinstance(record.get("over"), Mapping) else {}
-    left = over.get("left") if isinstance(over.get("left"), Mapping) else {}
-    empty = {item.get("selector") for item in left.get("empty") or () if isinstance(item, Mapping)}
-    return [((None, None, False, tasks(item["task_ids"])) if item.get("task_ids") is not None else
-             (item.get("from"), item.get("to"), bool(item.get("conversation")), None)) + (bool(item.get("conversation")) or seen == room,)
-            for item in (over.get("request") if isinstance(over.get("request"), list) else ())
-            if isinstance(item, Mapping) and {"from", "to", "task_ids"} & set(item)  # records, notes: no row
-            for seen in [str("" if item.get("room_id") is None else item["room_id"]).strip() or signed]  # the room it read, or ''
-            if ((not seen or (seen == _MAIN) == (room == _MAIN)) if item.get("conversation") else (seen or room) == room)  # Main's alone
-            and json.dumps(item, ensure_ascii=False, sort_keys=True) not in empty]
+    if record.get("kind") != "telling" or not isinstance(over := record.get("over"), Mapping):
+        return []
+    left, scope, requests = (over.get(key) for key in ("left", "scope", "request"))
+    empty = {item.get("selector") for item in left.get("empty") or () if isinstance(item, Mapping)} if isinstance(left, Mapping) else set()
+    asked = []
+    for item in requests if isinstance(requests, list) else ():
+        if not isinstance(item, Mapping) or not {"from", "to", "task_ids"} & item.keys() or json.dumps(item, ensure_ascii=False, sort_keys=True) in empty:
+            continue  # notes, records and selections which took nothing
+        seen = (str(item["room_id"]).strip() if item.get("room_id") is not None else "") or signed
+        own, conversation = seen == room, bool(item.get("conversation"))
+        if seen and not own:
+            if not conversation:
+                continue
+            keys = (scope.get("conversations") or ()) if isinstance(scope, Mapping) else ()
+            projects = memory_inventory.membership_facts(root).project_chat_ids or ()
+            if any(r == _MAIN or f"project:{r}" in keys or r.lstrip("-").isdigit() and int(r) in projects for r in (seen, room)):
+                continue  # either conversation is its own (conversation_of)
+            # If both rooms contributed, their only recorded non-Project conversation can prove the related threads.
+            own = isinstance(scope, Mapping) and {seen, room} <= set(scope.get("rooms") or ()) and len(
+                places := [key for key in keys if key != "main" and not str(key).startswith("project:")]) == 1 and str(places[0]).count(":") == 2
+        asked.append((None, None, False, tasks(item["task_ids"]), own) if item.get("task_ids") is not None else
+                     (item.get("from"), item.get("to"), conversation, None, own))
+    return asked
 
 
 def _holds(tasks: frozenset, row: Mapping[str, Any]) -> Optional[bool]:
@@ -734,10 +745,11 @@ def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals:
         task_holds = True if tasks is None else _holds(tasks, take[1])
         if own and task_holds:
             return sure if not task_copies or task_copies == {take[2]} else None
-        task_copies |= {take[2]} if (task_holds is None if own else not defaulted) else set()  # past that room's first holder: none
+        if task_holds is None if own else not defaulted:
+            task_copies.update(entry[2] for entry in (inside if sure is None else (take,)))
         defaulted = defaulted or not own and task_holds is True and sure is not None
         deferred.append(sure)
-    return deferred[0] if deferred else None
+    return deferred[0] if deferred and len(task_copies) <= 1 else None
 
 
 def _reaching(root: Path, covers: Mapping[str, Any], room: str, edges: tuple, picked: tuple, whole: dict) -> tuple:
@@ -760,23 +772,19 @@ _SEARCHED = {(False, False): "anywhere in the room", (True, True): "between the 
 
 def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], room: str, wanted: set,
                  whole: Dict[str, Any]) -> _Sealed:
-    """Select full digests in the logical room, keeping intervening rows as reader separators, and the copy of each
-    the record took (``_taken``).
+    """Find taken full digests in the logical room (``_taken``); keep intervening rows as reader separators.
 
-    A range page's confirmed coordinate window remains its fence even if an edge's old text is gone, and so does a
-    read between its edges unless an edge's hint is contested (``_page_window``). Any other read stands only when it
-    holds the copy each recorded digest takes, and keeps only the coordinates between the edges the record proves: an
-    address reads a line several archives share at its first copy, and the copy after one revised. When an edge the
-    span alone chose leaves rows out, the read reaches to the page's request there (``_reaching``). A record naming no
-    copy of a row takes the one its request took (``_choose``), never one that request may not have held. Other records
-    can have clipped or reversed legacy bounds: their recorded ordinal span recovers misses, else one search of the
-    room per answer, which finds digests only and cannot tell a missing original from an identical copy.
+    A range page keeps confirmed coordinate fences after text revisions, or its resolved bounds when no hint is
+    contested (``_page_window``). Recover outside tentative bounds only up to proven edges; a span-chosen edge
+    can reach its requested bound (``_reaching``). Row addresses read the first identical copy still present;
+    ``_choose`` uses the original selectors for unpinned copies. For clipped or reversed legacy bounds, recover
+    by the saved ordinal span or search the room once per answer; a matching digest alone cannot prove its copy.
     """
     first, last, named = _bounds(record, room)
     span, gaps = _recorded_span(record), set()
     covers = record.get("covers") or {}
     range_page = record.get("kind") == "page" and isinstance(covers, Mapping) and covers.get("mode") in ("range", "open_to")
-    asked, known = _asked(record, room), {}  # a telling's request, resolved once on first need (``_intervals``)
+    asked, known = _asked(root, record, room), {}
     window, fences, edges, picked = _page_window(root, covers, wanted) if range_page else (None, False, (None, None), (False, False))
     # The intervals whose coordinates a read keeps, as ``_intervals`` gives them.
     proof = [(-inf if edges[0] is None else edges[0], inf if edges[1] is None else edges[1])] if edges != (None, None) else []
@@ -812,43 +820,36 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                 if settled:  # a missing edge cannot displace the sole recorded digest in an uncontested slot
                     from ouroboros.dialogue_store import ROW_SHA_KEY  # D15->D17 is lazy-only
                     slots = whole["(first copies)"]["slots"]
-                    unseen = {a["row_sha256"] for a, row, _ in matched
-                              if gaps or ROW_SHA_KEY in row or len(slots.get(chat_chain.row_slot(row), ())) != 1}
+                    unseen = {a["row_sha256"] for a, row, _ in matched if gaps or ROW_SHA_KEY in row
+                              or not (seqs := slots.get(chat_chain.row_slot(row))) or not kept.issuperset(seqs)}
                 choice = (asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
                           {entry[0]["row_sha256"] for entry in matched if entry[2] in firsts}, unseen)
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
         return (*_taken(matched, firsts, named_here, settled, choice), firsts)
 
     stored, index = [], None
-    where = "within the record's stored row bounds" if window is not None else "between the record's first and last row"
-    if window is not None:
+    where = "within the record's stored row bounds" if window else "between the record's first and last row"
+    if window:
         stored = list(chat_chain.iter_room_rows(root, room, lower=window[0], upper=window[1], gaps=gaps))
     elif first is not None and last is not None:
         try:
             stored = list(chat_chain.iter_room_rows(root, room, from_addr=first, to_addr=last, gaps=gaps))
         except (chat_chain.RowAddressError, ValueError):  # a bound that no longer resolves
-            stored = []
+            pass
 
     # A resolved window fences an address-only range's interior; without one, each proven edge bounds this read.
     fenced = window is not None or (fences and bool(stored))
     held, copies, firsts = members(stored, fenced, [] if window is not None else proof)
     if not fenced and {entry[0]["row_sha256"] for entry in held} != wanted:
-        if span is not None:
-            key = f"(span) {room}"  # one span read per room is kept, so spans never pile up overlapping windows
-            if key not in whole or whole[key][0] != span:
-                lacks: set = set()
-                entries = memory_inventory._room_entries(root, store, room, (span[0], span[1] + 1), lacks,
-                                                         crossings=set())
-                whole[key] = span, entries, _position_map(entries), lacks
-            _span, stored, index, read_gaps = whole[key]
-            gaps, where = gaps | read_gaps, f"at the record's positions {span[0]}–{span[1]}"
-        else:
-            if room not in whole:
-                seen: set = set()
-                entries = memory_inventory._room_entries(root, store, room, (0, None), seen)
-                whole[room] = entries, _position_map(entries), seen
-            stored, index, read_gaps = whole[room]
-            gaps, where = gaps | read_gaps, _SEARCHED[edges[0] is not None, edges[1] is not None]
+        key = f"(span) {room}" if span is not None else room  # keep one bounded recovery and one full search per room
+        if key not in whole or whole[key][0] != span:
+            lacks: set = set()
+            limits = (span[0], span[1] + 1) if span is not None else (0, None)
+            entries = memory_inventory._room_entries(root, store, room, limits, lacks, crossings=set() if span else None)
+            whole[key] = span, entries, _position_map(entries), lacks
+        _span, stored, index, read_gaps = whole[key]
+        gaps |= read_gaps
+        where = f"at the record's positions {span[0]}–{span[1]}" if span else _SEARCHED[edges[0] is not None, edges[1] is not None]
         held, copies, firsts = members(stored, True, proof)
         bounds = (known.get("intervals") or _intervals(root, room, asked, known, whole)) if asked else []
         if not range_page and (any(all(abs(pair[n]) < inf for pair in bounds) for n in (0, 1)) if asked else edges != (None, None)):
@@ -892,12 +893,10 @@ def _recorded_span(record: Mapping[str, Any]) -> Optional[Tuple[int, int]]:
     """The least and greatest stream position of a record's rows where its write kept them: a telling's
     ``over.scope.stream_span``, a task or conversation page's ``covers.stream_span``. Older range and open_to spans
     name only edge ordinals, which can clip or reverse physical order, so they never filter members."""
-    if record.get("kind") == "telling":
-        scope = (record.get("over") or {}).get("scope")
-        span = scope.get("stream_span") if isinstance(scope, Mapping) else None
-    else:
-        covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
-        span = covers.get("stream_span") if covers.get("mode") in STREAM_ORDER else None
+    covers = record.get("covers")
+    scope = ((record.get("over") or {}).get("scope") if record.get("kind") == "telling" else
+             covers if isinstance(covers, Mapping) and covers.get("mode") in STREAM_ORDER else None)
+    span = scope.get("stream_span") if isinstance(scope, Mapping) else None
     ok = isinstance(span, list) and len(span) == 2 and all(type(pos) is int for pos in span) and span[0] <= span[1]
     return (span[0], span[1]) if ok else None
 

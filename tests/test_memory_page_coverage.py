@@ -15,7 +15,7 @@ from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.tools import chronicle
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue
-from tests._bindings import save_bindings
+from tests._bindings import _bindings, _owner_ref
 from tests._chronicle_pages import read_everything
 
 
@@ -72,26 +72,8 @@ def test_task_and_period_reads_agree_and_a_period_alone_keeps_the_honest_walk(tm
     assert alone == ["kept as child"]
 
 
-def _bindings(root, project, refs):
-    """The stored bindings of ``{task: the reference naming the owner message that opened it}``."""
-    held = {task: {"task_id": task, "project_id": project["id"], "project_chat_id": project["chat_id"], "source_ref": ref}
-            for task, ref in refs.items()}
-    save_bindings(root, {"bindings": held})
-
-
 def _whole(root, room):
     return list(cc.iter_room_rows(root, str(room)))  # the room's own read: the rule every narrower read answers as
-
-
-def _owner_ref(row, *, exact=True):
-    from ouroboros.owner_relay import owner_row_identity, source_words
-    from ouroboros.project_dialogue import _text_sha256
-
-    ref = {"chat_id": row["chat_id"], "client_message_id": row.get("client_message_id") or "",
-           "ts": row["ts"], "text_sha256": _text_sha256(source_words(row))}
-    if exact:
-        ref["row_sha256"] = owner_row_identity(row)["row_sha256"]
-    return ref
 
 
 def _checksum_ref(row):

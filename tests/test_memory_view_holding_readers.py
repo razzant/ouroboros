@@ -92,7 +92,7 @@ def test_a_bound_copy_a_project_does_not_hold_keeps_identity_and_no_reader(tmp_p
     the other by its ``copy:``; the Project's row and its repeat line emit nothing that reads the twin instead."""
     from ouroboros.projects_registry import create_project
     from tests._dialogue import confirm_first_use, resume_import_behind_live_rows
-    from tests.test_memory_page_coverage import _bindings, _owner_ref
+    from tests._bindings import _bindings, _owner_ref
 
     confirm_first_use(tmp_path)
     project = create_project(tmp_path, 'opened-twice')

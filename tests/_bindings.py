@@ -45,3 +45,21 @@ def heal_bindings(root: Any) -> None:
     with store.open_store(root, write=True) as txn:
         txn.set_meta(sb.IMPORT, {"state": "done"})
     sb.forget(root)
+
+
+def _bindings(root, project, refs):
+    """The stored bindings of ``{task: the reference naming the owner message that opened it}``."""
+    held = {task: {"task_id": task, "project_id": project["id"], "project_chat_id": project["chat_id"], "source_ref": ref}
+            for task, ref in refs.items()}
+    save_bindings(root, {"bindings": held})
+
+
+def _owner_ref(row, *, exact=True):
+    from ouroboros.owner_relay import owner_row_identity, source_words
+    from ouroboros.project_dialogue import _text_sha256
+
+    ref = {"chat_id": row["chat_id"], "client_message_id": row.get("client_message_id") or "",
+           "ts": row["ts"], "text_sha256": _text_sha256(source_words(row))}
+    if exact:
+        ref["row_sha256"] = owner_row_identity(row)["row_sha256"]
+    return ref

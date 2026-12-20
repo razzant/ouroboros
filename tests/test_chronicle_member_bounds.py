@@ -15,6 +15,8 @@ from ouroboros.tools.registry import ToolContext
 from tests import _dialogue
 from tests import _memory_inventory_shared as shared
 from tests._dialogue import resume_import_behind_live_rows
+from tests._memory_inventory_shared import copied as _copied
+from tests._memory_inventory_shared import copied_room_fixture  # noqa: F401 (pytest fixture)
 
 _ROOM = '1'
 _WORK = 'writer01'
@@ -262,31 +264,6 @@ def _stored(root, *rows):
     journal = ChronicleStore(root)
     journal.ensure_activated()
     return journal
-
-
-def _copied(root, monkeypatch, delayed, *, opening_ref=None):
-    """A resumed import lands ``delayed`` after its own byte-identical copy: stored O A B A' C at positions 0 3 1 2 4.
-
-    The opening and the task's two answers around it: the copy is stored while the import holds the delayed row
-    reserved, so both copies share one address, which reads the first, stored before the early answer."""
-    work = {'task_id': _WORK, 'root_task_id': _WORK}
-    opening = _row(1, 'An opening the task never seals.')
-    early = _row(3, 'Early outbound answer.', direction='out', **work,
-                 **({'origin_message_ref': opening_ref} if opening_ref else {}))
-    closing = _row(4, 'Closing outbound answer.', direction='out', **work)
-    journal = resume_import_behind_live_rows(root, monkeypatch, opening, delayed, [early, dict(delayed)])
-    dialogue_store.append(root, 'chat', closing)
-    observed = [(chat_chain.format_address(address), pos) for address, _row, pos in chat_chain.iter_room_rows(root, _ROOM)]
-    assert observed == [(_address(opening), 0), (_address(delayed), 3), (_address(early), 1),
-                        (_address(delayed), 2), (_address(closing), 4)]
-    return journal, (delayed, early, closing), opening
-
-
-@pytest.fixture
-def copied_room(tmp_path, monkeypatch):
-    """The task's delayed answer, stored after its own copy (``_copied``)."""
-    work = {'task_id': _WORK, 'root_task_id': _WORK}
-    return _copied(tmp_path, monkeypatch, _row(2, 'Delayed outbound answer.', direction='out', **work))
 
 
 def test_a_retained_task_page_reads_each_recorded_answer_once_despite_the_copy_within_its_bounds(
@@ -703,7 +680,7 @@ def test_a_released_telling_takes_the_copy_its_first_selector_to_hold_one_yielde
 def test_owner_words_no_task_names_are_read_at_the_copy_the_range_held(tmp_path, monkeypatch, bound):
     """A mixed telling remembers the copy it took: the range's first copy (3), or the task's other copy (2)
     when bound owner words were actually read there. Following the printed reader credits only that occurrence."""
-    from tests.test_memory_page_coverage import _owner_ref
+    from tests._bindings import _owner_ref
 
     owner = _row(2, 'Owner words delivered twice.')
     journal, (_, early, closing), opening = _copied(tmp_path, monkeypatch, owner,
@@ -874,11 +851,11 @@ def test_a_task_selector_of_another_room_binds_no_owner_words_here(tmp_path, mon
 
 
 @pytest.mark.parametrize('home', ['writer', 'project'])
-def test_mains_conversation_holds_no_copy_of_another_rooms_row(tmp_path, monkeypatch, home):
-    """A Project holds an answer twice: a resumed import stores it first (position 4) before the opening, the early
-    answer and its copy (position 2). A writer in Main reads each row alone, then tells Main's conversation up to its
-    question, the Project from the opening to the early answer and its closing. Main's conversation is Main alone, so
-    the Project's range read the answer at position 4 (its address's own copy), never the copy at position 2."""
+@pytest.mark.parametrize('foreign_project', [False, True], ids=['main', 'other-project'])
+def test_a_foreign_conversation_holds_no_copy_of_another_rooms_row(tmp_path, monkeypatch, home, foreign_project):
+    """A resumed import stores a Project's answer at position 4 before its copy at position 2. The writer takes an
+    independent conversation, then includes the Project from its opening to its early answer and its closing. The
+    foreign conversation holds neither copy. The Project range took the first one in physical order (position 4)."""
     from ouroboros.projects_registry import create_project
 
     room = str(create_project(tmp_path, 'Outside Main')['chat_id'])
@@ -886,14 +863,15 @@ def test_mains_conversation_holds_no_copy_of_another_rooms_row(tmp_path, monkeyp
     opening, answer, early, closing = (_row(minute, text, **work) for minute, text in (
         (1, 'Project opening.'), (2, 'Project answer.'), (3, 'Project early answer.'), (4, 'Project closing.')))
     resume_import_behind_live_rows(tmp_path, monkeypatch, opening, answer, [early, dict(answer), closing])
-    question = _row(5, 'Main question.')
+    other = str(create_project(tmp_path, 'Independent conversation')['chat_id']) if foreign_project else _ROOM
+    question = _row(5, 'Another conversation’s question.', chat_id=int(other))
     dialogue_store.append(tmp_path, 'chat', question)
     observed = [pos for _address_row, _row_data, pos in chat_chain.iter_room_rows(tmp_path, room)]
     assert observed == [0, 4, 1, 2, 3], observed
     ctx = _context(tmp_path)
     for row in (opening, answer, early, closing, question):
         _credit(ctx, row=row)
-    over = [{'room_id': _ROOM, 'conversation': True, 'to': _address(question)},
+    over = [{'room_id': other, 'conversation': True, 'to': _address(question)},
             {'room_id': room, 'from': _address(opening), 'to': _address(early)},
             {'room_id': room, 'from': _address(closing), 'to': _address(closing)}]
     node = _write(ctx, 'telling', over=over, **({'room_id': room} if home == 'project' else {}))['node_id']
@@ -1006,9 +984,10 @@ def test_a_tellings_single_ranges_resolve_nothing_when_no_read_copy_is_contested
     assert counts[0] == counts[1], counts
 
 
-def test_a_revised_telling_end_leaves_its_unique_interior_readable(tmp_path):
+@pytest.mark.parametrize('shared_time', [False, True], ids=['own-times', 'one-time'])
+def test_a_revised_telling_end_leaves_its_unique_interior_readable(tmp_path, shared_time):
     """A revised edge no longer proves the selector's endpoint, but cannot replace an unchanged interior member."""
-    first, middle, last = (_row(n, word) for n, word in enumerate(('Opening.', 'Interior.', 'Old ending.'), 1))
+    first, middle, last = _row(1, 'Opening.'), _row(1 if shared_time else 2, 'Interior.', direction='out'), _row(3, 'Old ending.')
     journal = _stored(tmp_path, first, middle, last)
     ctx = _context(tmp_path)
     _follow(ctx, _ROOM, _address(first), _address(last))

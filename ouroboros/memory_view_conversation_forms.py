@@ -118,20 +118,26 @@ def fold_drawn(room):
     newest, earlier = held[-1], held[:-1]
     display = newest["from"], newest["to"]
     first, last = newest.get("reader_bounds") or newest.get("stored_bounds") or display
-    span = row_range(*display)
+    def reader(first, last):
+        return f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')"
+
+    bounds = (first, last) if newest.get("reader") != "" else ("", "")
     # The header makes every printed range a reader. Imported send times can reverse its bounds.
-    if display != (first, last) or any(
-            address.partition("@")[0] != "row:" + str(room["room_id"]) for address in (first, last)):
-        span = f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')"
-    drawn = [(f"[{span}] «{newest['sentence']}»: {newest['count']} words read and folded", (first, last))]
+    if not bounds[0]:
+        span = "no row reader: this room holds none of these copies"
+    elif display != bounds or any(address.partition("@")[0] != "row:" + str(room["room_id"]) for address in bounds):
+        span = reader(*bounds)
+    else:
+        span = row_range(*display)
+    drawn = [(f"[{span}] «{newest['sentence']}»: {newest['count']} words read and folded", bounds)]
     if earlier:
-        span = [fold.get("stored_rank") or fold.get("stream_span") or (n, n) for n, fold in enumerate(earlier)]
-        low = earlier[min(range(len(earlier)), key=lambda n: span[n][0])]
-        high = earlier[max(range(len(earlier)), key=lambda n: span[n][1])]
-        lo = (low.get("reader_bounds") or low.get("stored_bounds") or (low["from"],))[0]
-        hi = (high.get("reader_bounds") or high.get("stored_bounds") or (None, high["to"]))[1]
+        edges = [(fold.get("reader_ranks") or fold.get("stored_rank") or fold.get("stream_span") or (n, n),
+                  fold.get("reader_bounds") or fold.get("stored_bounds") or (fold["from"], fold["to"]))
+                 for n, fold in enumerate(earlier) if fold.get("reader") != ""]
+        bounds = (min(edges, key=lambda e: e[0][0])[1][0], max(edges, key=lambda e: e[0][1])[1][1]) if edges else ("", "")
+        detail = reader(*bounds) if edges else "no row reader: this room holds none of these copies"
         drawn.append((f"{len(earlier)} earlier folds of {sum(int(f['count']) for f in earlier)} words read and folded; "
-                      f"memory_read(room_id='{room['room_id']}', rows=true, from='{lo}', to='{hi}')", (lo, hi)))
+                      + detail, bounds))
     return drawn
 
 

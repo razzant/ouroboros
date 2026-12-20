@@ -31,7 +31,7 @@ from ouroboros.tools.registry import ToolContext
 from tests import _dialogue as dialogue_test
 from tests._store_shared import result_exists, seed_result
 from tests._chronicle_pages import read_everything
-from tests._memory_inventory_shared import MIND, msg
+from tests._memory_inventory_shared import MIND, copied_room_fixture, msg  # noqa: F401 (pytest fixture)
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 LIMIT = tool_result_limit("memory_read")
@@ -1755,12 +1755,10 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
 
 # --- the bound a rows page prints reads its own row back (#5697) -------------------------------------
 
-from tests.test_chronicle_member_bounds import copied_room  # noqa: E402,F401  (stored A3, B1, A2, C4)
-
 _PRINTED = re.compile(r"^\[(?:(copy:\d+#[0-9a-f]{64}); )?[^\n]*?; (row:-?\d+@[^\s;\]]+#[0-9a-f]{12})\] ([^\n]*)", re.M)
 
 
-def test_a_later_copy_whose_first_copy_is_off_the_page_prints_the_bound_that_reads_it(copied_room, tmp_path):  # noqa: F811
+def test_a_later_copy_whose_first_copy_is_off_the_page_prints_the_bound_that_reads_it(copied_room, tmp_path):
     """From the early answer B to the closing one C the page shows the delayed answer's later copy A2: its row
     address reads its first copy A3, stored before B and off this page. Its header keeps that row identity for
     quotes and prints beside it the copy's own bound, so B to that bound returns B and A2, the bound alone A2, and a

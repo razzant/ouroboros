@@ -447,7 +447,7 @@ def test_documents_by_ids_keys_each_document_by_its_stored_row(tmp_path):
     assert admitted["good"]["root_task_id"] == "good" and admitted["zbad"] is None  # a body naming another task is refused
 
 
-def _bridge_in_main(root, *, indexed_first, again="bridge", at="2026-11-01T11:00:00Z"):
+def _bridge_in_main(root, *, indexed_first, again="bridge", at="2026-11-01T11:00:00Z", between=(), speaker=None):
     """Main's own message O0 and two bridge rows written in a Project's chat and shown in Main: B1, indexed as Main's
     appearance only where ``indexed_first``, then B2, always indexed (by default the same row delivered twice; ``again``
     and ``at``: its text and time). Returns ``(B1, B2)`` as ``iter_rows`` entries."""
@@ -458,7 +458,11 @@ def _bridge_in_main(root, *, indexed_first, again="bridge", at="2026-11-01T11:00
     bridge = {"ts": "2026-11-01T11:00:00Z", "direction": "out", "chat_id": room, "logical_room_chat_id": 1,
               "source": "skill:telegram", "transport": {"kind": "telegram", "conversation_id": str(room), "bot_id": "1"},
               "text": "bridge"}
+    if speaker:
+        bridge.update(task_id=speaker, root_task_id=speaker, delegation_role="root")
     ds.append(root, "chat", dict(bridge), appearances=["room:1"] if indexed_first else None)
+    for row in between:
+        ds.append(root, "chat", row)
     ds.append(root, "chat", {**bridge, "text": again, "ts": at}, appearances=["room:1"])
     return tuple(entry for entry in cc.iter_rows(root) if entry[0]["chat_id"] == room)
 
@@ -540,6 +544,31 @@ def test_a_copy_shown_while_an_earlier_one_is_unindexed_reads_from_what_the_view
     assert asks == ([] if others else [(1, 2, 1)])  # one row asked: two transactions, B1's body alone
 
 
+def test_earlier_folds_combine_only_their_held_reader_extents(tmp_path):
+    """The first advertised fold's reachable row precedes the second's only reachable copy, though its rank does not."""
+    from ouroboros.memory_view_conversation_forms import _fold_line
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    middle = {"ts": "2026-11-01T12:00:00Z", "direction": "out", "chat_id": 1, "text": "Middle.",
+              "task_id": "speaker01", "root_task_id": "speaker01", "delegation_role": "root"}
+    b1, b3 = _bridge_in_main(tmp_path, indexed_first=False, between=(middle,), speaker="speaker01")
+    ds.append(tmp_path, "chat", {**middle, "ts": "2026-11-01T13:00:00Z", "text": "Newest."})
+    for n, (lo, hi) in enumerate(((2, 2), (1, 3), (4, 4)), 1):
+        ds.append(tmp_path, "chat", {"ts": f"2026-11-02T10:0{n}:00Z", "chat_id": 1, "direction": "system",
+                  "type": "task_summary", "task_id": f"fold0{n}", "status": "completed", "wake_summary": f"Fold {n}.",
+                  "fold_read": True, "summary_kind": "terminal_root_projection", "wake_summary_own": True,
+                  "read_spans": {"room": "1", "spans": [[lo, hi]], "events": [], "messages": []}})
+    assert b1[2] == 1 and b3[2] == 3
+    assert _positions(cc.iter_room_rows(tmp_path, "1"))[:4] == [0, 2, 3, 4]
+    snap = _capture_room_view(tmp_path, 999, other_conversations=True)
+    room = next(room for group in snap.conversations for room in group["rooms"] if room["room_id"] == "1")
+    assert [fold["count"] for fold in room["folds"]] == [1, 2, 1], room["folds"]
+    line = next(line for line in _fold_line(room).splitlines() if "earlier folds" in line)
+    match = re.search(r"from='([^']+)', to='([^']+)'", line)
+    assert match and _positions(cc.iter_room_rows(tmp_path, "1", from_addr=match[1], to_addr=match[2])) == [2, 3], line
+
+
 @pytest.mark.parametrize("others", [False, True], ids=["narrow", "full"])
 def test_a_pending_copy_behind_a_later_frontier_prints_the_address_that_reads_it(tmp_path, monkeypatch, others):
     """The same with B1 behind a later frontier: no capture holds it, and B2's line names B2's copy."""
@@ -560,11 +589,12 @@ def test_a_project_rooms_pending_reply_copy_reads_from_what_its_view_names(tmp_p
     from ouroboros import room_appearances
     from ouroboros.tools import chronicle
     from tests._dialogue import confirm_first_use
-    from tests.test_room_appearances import _born_in, _project
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import write_task_result
 
     confirm_first_use(tmp_path)
-    room = _project(tmp_path, "nova")
-    _born_in(tmp_path, "nova-root", room)
+    room = int(create_project(tmp_path, "nova", name="Nova")["chat_id"])
+    write_task_result(tmp_path, "nova-root", "running", chat_id=room, title="nova-root")
     ds.append(tmp_path, "chat", {"ts": "2026-11-01T10:00:00Z", "direction": "out", "chat_id": room,
                                  "task_id": "nova-root", "text": "question"})
     reply = {"ts": "2026-11-01T11:00:00Z", "direction": "in", "chat_id": 1, "text": "yes",
@@ -648,7 +678,8 @@ def test_a_folded_range_no_read_of_the_room_holds_names_the_gap(tmp_path):
     from ouroboros import memory_floor as mf
     from ouroboros.projects_registry import create_project
     from tests._dialogue import confirm_first_use
-    from tests.test_memory_view_readers import _read_unit
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
 
     confirm_first_use(tmp_path)
     room = int(create_project(tmp_path, "alpha")["chat_id"])
@@ -667,10 +698,13 @@ def test_a_folded_range_no_read_of_the_room_holds_names_the_gap(tmp_path):
         return next(line for line in mv.render_room(snap, level).splitlines() if "earlier rows, oldest first" in line)
 
     line = folded(elsewhere)
-    assert "memory_read(" not in line, _read_unit(tmp_path, line)[0]
+    assert "memory_read(" not in line, line
     assert line.startswith("1 earlier rows, oldest first (1 my replies, ") and "holds none of them" in line
-    observed, args = _read_unit(tmp_path, folded(elsewhere, main))
+    line = folded(elsewhere, main)
+    args = dict(re.findall(r"(\w+)='([^']*)'", line.partition("memory_read(")[2].partition(")")[0]))
     assert args == {"room_id": "1", "from": main["address"], "to": main["address"]}
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    observed = _memory_read(ctx, rows=True, **args)
     assert "Said in Main." in observed and "Said elsewhere." not in observed
 
 
