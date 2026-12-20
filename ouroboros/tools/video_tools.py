@@ -15,7 +15,7 @@ from ouroboros.model_concurrency import limit_physical_send
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec
 from ouroboros.gateways import video_api
 from ouroboros.observability import persist_call, read_call_payload
-from ouroboros.store import StoreError
+from ouroboros.store import StoreError, read_file_bytes
 from ouroboros.transport_custody import ProviderNotDispatched
 from ouroboros.tools.media import _resolve_local_file
 from ouroboros.tools.registry import ToolContext, ToolEntry
@@ -237,8 +237,7 @@ def _inspect_video(ctx: ToolContext, file_path: str, prompt: str) -> str:
     if path is None:
         return _result(ctx, "PATH_BLOCKED" if "PATH_BLOCKED" in refusal else "VIDEO_INPUT_INVALID", refusal)
     try:
-        with path.open("rb") as stream:
-            data = stream.read(video_api.MAX_INPUT_BYTES + 1)
+        data = read_file_bytes(path, limit=video_api.MAX_INPUT_BYTES + 1)
     except OSError:
         return _result(ctx, "VIDEO_INPUT_INVALID", "Could not read the file. Nothing was sent.")
     mime, kind = media_kind(data[:64], path.name)
@@ -391,12 +390,15 @@ def _generation_result(ctx, route, attempt, model, job, custody_errors):
         data = video_api.download_video(route.target, job, timeout_sec=deadline_clamped_timeout_sec(ctx, 40))
         name = f"video-{hashlib.sha256(data).hexdigest()}.mp4"
         artifact = store_task_artifact_bytes(ctx.drive_root, ctx.task_id, name, data, kind="generated_video")
-        _retain(ctx, attempt, model, "artifact", artifact)
     except (OSError, ValueError, StoreError, ProviderNotDispatched, video_api.VideoAPIError):
         note = "The provider receipt could not be saved. " if custody_errors else ""
         return _result(ctx, "VIDEO_ARTIFACT_UNAVAILABLE", "Generation completed but the video has not been retained. "
                        + note + "Use recover_video for the same attempt; do not generate it again.", request_id=attempt,
                        model=model, response_custody_errors=custody_errors)
+    try:
+        _retain(ctx, attempt, model, "artifact", artifact)
+    except (OSError, ValueError, StoreError) as exc:
+        custody_errors.append(f"artifact: {type(exc).__name__}")
     return _saved_clip(ctx, attempt, model, artifact, custody_errors)
 
 

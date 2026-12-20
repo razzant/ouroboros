@@ -431,20 +431,36 @@ def test_actual_settings_choose_two_independent_routes_and_refuse_substitution(i
     assert video_routes.selected_video_route('generate', install.parent).model == _CHOICES[_GEN]
 
 
-@pytest.mark.parametrize('kind', ['openrouter', 'gemini'])
-def test_original_reaches_only_the_approved_wire(world, install, monkeypatch, kind):
+def test_video_refuses_a_store_index_before_reading_media(world):
+    from ouroboros.store import is_wal_index
+
+    registry, ctx, *_ = world
+    # Even if the bytes look like MP4, a SQLite sibling's index isn't a media source.
+    (ctx.workspace_root / 'state.sqlite').write_bytes(b'SQLite format 3\x00')
+    index = ctx.workspace_root / 'state.sqlite-shm'
+    index.write_bytes(_MP4)
+    assert is_wal_index(index)
+    result = registry.execute_result('inspect_video', {'file_path': index.name, 'prompt': 'Read this file'})
+    assert result.code == 'VIDEO_INPUT_INVALID' and 'Could not read the file' in result.text
+    assert not owner_quiz.quiz_states(ctx.drive_root, ctx.task_id)
+
+
+@pytest.mark.parametrize('kind,state', [('openrouter', 'completed'), ('gemini', 'completed'), ('gemini', 'incomplete')])
+def test_original_reaches_only_the_approved_wire(world, install, monkeypatch, kind, state):
     import base64
     registry, ctx, connections, *_ = world
     connections.append(('openai-compatible', 'google'))
     selected = _CHOICES[_READ] if kind == 'openrouter' else _GOOGLE + 'gemini-helium'
     install.write_text(json.dumps({_READ: selected, 'OUROBOROS_MODEL_VISION': ''}), encoding='utf-8')
     seen = []
+    gemini_reply = {'status': state, 'steps': [{'type': 'model_output',
+        'content': [{'type': 'text', 'text': 'One bird'}]}]}
+
     def respond(request):
         seen.append((str(request.url), json.loads(request.content)))
         if kind == 'openrouter':
             return httpx.Response(200, json={'choices': [{'message': {'content': 'One bird'}}]})
-        return httpx.Response(200, json={'status': 'completed', 'steps': [{'type': 'model_output',
-            'content': [{'type': 'text', 'text': 'One bird'}]}]})
+        return httpx.Response(200, json=gemini_reply)
     monkeypatch.setattr(video_api, '_client', lambda timeout: httpx.Client(transport=httpx.MockTransport(respond)))
     from ouroboros.artifacts import task_artifact_dir_path
     staged = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / 'attachments' / 'bird.mp4'
@@ -458,9 +474,20 @@ def test_original_reaches_only_the_approved_wire(world, install, monkeypatch, ki
         option_index=0, request_id='approved')['ok']
     ctx._owner_wait_requested = ''
     result = registry.execute_result('inspect_video', args)
-    assert 'One bird' in result.text and _facts(result)['model'] == selected, result
+    attempt = _facts(result)['request_id']
+    assert _facts(result)['model'] == selected, result
+    if state == 'completed':
+        assert result.code == 'OK' and 'One bird' in result.text
+    else:
+        from ouroboros.observability import read_blob_ref
+
+        assert result.code == 'VIDEO_RESULT_INVALID' and 'One bird' not in result.text
+        with usage_store.read(ctx.drive_root) as txn:
+            failure = txn.attempt(attempt)['physical_failure']
+        assert failure['stage'] == 'response_body_error'
+        assert read_blob_ref(ctx.drive_root, failure['evidence_ref'])['body'] == gemini_reply
     ((url, body),) = seen
-    _assert_sealed(ctx, _facts(result)['request_id'], body)
+    _assert_sealed(ctx, attempt, body)
     assert body['model'] == selected.split('::')[1]
     encoded = base64.b64encode(_MP4).decode()
     if kind == 'openrouter':
@@ -670,7 +697,8 @@ def test_operator_job_survives_unrelated_save_but_not_key_rotation(install, tmp_
         assert row['provider_job_status'] == 'failed' and row['physical_failure']
 
 
-@pytest.mark.parametrize('stage,status', [('submission', 'completed'), ('terminal', 'failed'), ('submission', 'pending')])
+@pytest.mark.parametrize('stage,status', [('submission', 'completed'), ('terminal', 'failed'), ('submission', 'pending'),
+                                         ('artifact', 'completed')])
 def test_generation_custody_gap_does_not_discard_a_terminal_bill(world, monkeypatch, stage, status):
     from ouroboros.tools import video_tools
     registry, ctx, *_ = world
@@ -710,6 +738,11 @@ def test_generation_custody_gap_does_not_discard_a_terminal_bill(world, monkeypa
     else:
         assert row['state'] == 'settled' and row['cost_final'] and row['cost_usd'] == 0.41
         assert result.code == ('OK' if status == 'completed' else 'VIDEO_GENERATION_ENDED')
+        if status == 'completed':
+            from ouroboros.artifacts import registered_task_artifact
+            clip = _facts(result)['video']
+            assert Path(clip['absolute_path']).read_bytes() == _MP4
+            assert registered_task_artifact(ctx.drive_root, ctx.task_id, clip['path'], strict=True)['sha256'] == clip['sha256']
     assert registry.execute_result('generate_video', args).code == 'VIDEO_UPLOAD_NOT_APPROVED'
     assert calls.count('POST') == 1
 

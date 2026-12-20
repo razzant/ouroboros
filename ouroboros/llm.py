@@ -287,17 +287,20 @@ class LLMClient(
                 **({"provider": provider_policy} if provider_policy else {})}
 
     @staticmethod
-    def send_sealed_chat(base: str, headers: dict, body: dict, *, request_json: Callable, timeout_sec: float | None) -> dict:
-        """Inside the caller's physical attempt, send one sealed Chat body using its bounded, redirect-free transport.
+    def send_sealed_unary(base: str, headers: dict, body: dict, *, protocol: str,
+                          request_json: Callable, timeout_sec: float | None) -> dict:
+        """Inside the physical attempt, send one sealed inference body over its bounded transport.
 
         No SDK defaults, wire repairs, account re-resolution or fallback: only this exact upload has approval.
         Return even an unusable envelope intact for custody and settlement before admitting its text.
         """
         from ouroboros.transport_custody import ProviderNotDispatched
 
-        if body.get("stream") is not False or body.get("tools") or body.get("functions"):
-            raise ProviderNotDispatched("Sealed unary Chat requires a non-streaming, tool-less request.")
-        return request_json("POST", base + "/chat/completions", headers, body=body, timeout_sec=timeout_sec)
+        endpoint = {"openrouter": "/chat/completions", "gemini": "/interactions"}.get(protocol)
+        if (not endpoint or body.get("stream") is not False or body.get("tools") or body.get("functions")
+                or (protocol == "gemini" and body.get("store") is not False)):
+            raise ProviderNotDispatched("Sealed unary inference requires a known, non-streaming, tool-less request without native storage.")
+        return request_json("POST", base + endpoint, headers, body=body, timeout_sec=timeout_sec)
 
     @staticmethod
     def one_shot_chat_text(body: dict) -> str | None:

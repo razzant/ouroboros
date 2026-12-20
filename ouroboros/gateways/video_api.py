@@ -260,20 +260,24 @@ def analysis_body(target, model, prompt, data, mime, provider_policy=None):
 
 def read_video(target, body, *, timeout_sec=None, retain=None):
     """Send the sealed body; leave completion and error evidence intact for accounting."""
+    from ouroboros.llm import LLMClient
+
     backend, base, headers = _wire_target(target)
     try:
-        if backend == "openrouter":
-            from ouroboros.llm import LLMClient
-
-            response = LLMClient.send_sealed_chat(base, headers, body, request_json=request_json, timeout_sec=timeout_sec)
-        else:
-            response = request_json("POST", base + "/interactions", headers, body=body, timeout_sec=timeout_sec)
+        response = LLMClient.send_sealed_unary(base, headers, body, protocol=backend,
+                                             request_json=request_json, timeout_sec=timeout_sec)
     except VideoAPIError as exc:
         if retain and exc.body:
             retain(exc.body)
         raise
     if retain:
         retain(response)
+    if backend == "gemini" and not analysis_text(backend, response):
+        # A native interaction is not a Chat completion. Preserve its response for accounting.
+        error = VideoAPIError("VIDEO_RESULT_INVALID", "No usable analysis was returned. No retry.")
+        error.body = response
+        error.response_body_error = True
+        raise error
     return response
 
 
@@ -282,7 +286,7 @@ def analysis_text(backend, response):
         from ouroboros.llm import LLMClient
 
         return LLMClient.one_shot_chat_text(response)
-    parts = _gemini_parts(response, "text") if response.get("status") == "completed" else []
+    parts = _gemini_parts(response, "text") if response.get("status") == "completed" and not response.get("error") else []
     text = "\n".join(part["text"] for part in parts if isinstance(part.get("text"), str))
     return text if text.strip() else None
 
