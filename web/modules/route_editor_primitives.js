@@ -195,6 +195,13 @@ export function apiProviderLabel(id, providerProfiles = {}, connections = []) {
     return name ? `${base} · ${name}` : base;
 }
 
+/** `apiProviderLabel` without what pays, for a line that says it itself (the model list's facts): a Kimi key's label
+ *  ends with its plan's payment words (`apiConnections`), which such a line must not say twice. */
+export function apiBareLabel(id, providerProfiles = {}, connections = []) {
+    const bare = (connections || []).find((entry) => entry?.id === String(id || ''))?.bareLabel;
+    return bare ? String(bare) : apiProviderLabel(id, providerProfiles, connections);
+}
+
 export function namedConnectionConfigured(row) {
     const plan = kimiRowPlan(row);
     if (plan) return row.base_url?.trim() === plan.baseUrl && Boolean(row.api_key?.trim());
@@ -211,7 +218,8 @@ export function namedConnectionConfigured(row) {
  * such as `***set***` is a stored credential, an absent or blank value is not.
  * @returns {Array<{id:string, kind:string, name:string, label:string, builtin:boolean,
  *   enabled:boolean, configured:boolean, source:string}>} `source`: where the credential comes from
- *   (`settings`, `environment`, `none`; '' when the document does not say).
+ *   (`settings`, `environment`, `none`; '' when the document does not say). A Kimi key's `label` ends with what pays;
+ *   its `bareLabel` is the same label without it.
  */
 export function apiConnections(settings = {}, providerProfiles = {}) {
     const listed = settings?._meta?.connections;
@@ -227,9 +235,8 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
                 : !name && Array.isArray(settings.OUROBOROS_CONNECTIONS) && !stored ? true : entry.enabled !== false;
             return { id, kind, name, builtin: entry.builtin === true || !name, enabled,
                 configured: entry.configured === true, source: String(entry.source || ''),
-                ...kimiFacts(name ? stored : null, providerProfiles),
                 ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
-                label: kimiLabel(String(entry.display || '') || apiProviderLabel(id, providerProfiles), name ? stored : null) };
+                ...kimiKey(name ? stored : null, providerProfiles, String(entry.display || '') || apiProviderLabel(id, providerProfiles)) };
         });
     }
     const present = (key) => String(settings?.[key] ?? '').trim() !== '';
@@ -238,17 +245,18 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         configured: API_PROVIDER_CREDENTIALS[id].some((group) => group.every(present)), source: '',
         label: apiProviderLabel(id, providerProfiles) }, ...rows.filter((row) => row?.kind === id && row.name && row.name !== 'default')
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
-            enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '', ...kimiFacts(row, providerProfiles),
-            label: kimiLabel(`${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}`, row) }))]);
+            enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
+            ...kimiKey(row, providerProfiles, `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}`) }))]);
 }
 
 // A Kimi key (kimi_code_preset.js) names its plan and, from the setup contract, carries its effort rules; its label ends
 // with what pays (`membership key`, `pay as you go`), so every picker and summary says it whatever the key is called.
-function kimiFacts(row, providerProfiles) {
+// `bareLabel` is that label without it (apiBareLabel), for the model list, whose facts say what pays on their own. Any
+// other key's entry is its label alone.
+function kimiKey(row, providerProfiles, label) {
     const plan = kimiRowPlan(row), effort = plan && kimiEffortRules(providerProfiles, plan.profile);
-    return plan ? { profile: plan.profile, ...(effort ? { effort } : {}) } : {};
+    return plan ? { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label } : { label };
 }
-const kimiLabel = (label, row) => (kimiRowPlan(row) ? `${label} · ${kimiRowPlan(row).pay}` : label);
 
 /** The document's own `OUROBOROS_CONNECTIONS` rows, saved as a list or its JSON text; [] for anything else. A QwenCloud
  *  key's kind and name are read without surrounding blanks, as provider_connections.find_row / connection_routes read

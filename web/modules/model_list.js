@@ -34,10 +34,13 @@ const NAMED_SOURCES = 2;
 // Words composed into lines the translation overlay leaves alone (they name models and sources): each is asked for
 // by its own code, the composed ones by their template. Words standing alone in the page are the overlay's.
 const payWords = (said) => tr(`model.pay.${said.payKind || said.lane}`, said.pay);
+// A rate can replace the generic “paid by key”, but never a specific plan. Translate payment apart from the name.
+const sourceFacts = (said, typed = false) => [said.bareLabel,
+    said.payKind !== said.lane || (!typed && !said.price) ? payWords(said) : '', typed ? '' : said.price];
 
 /** A route's facts in the owner's words: its source, how that source is paid, its window when one is known. */
 export function routeFacts(said) {
-    return [said.sourceLabel, said.price || payWords(said), said.window ? fmt('{window} window', { window: said.window }) : '']
+    return [...sourceFacts(said), said.window ? fmt('{window} window', { window: said.window }) : '']
         .filter(Boolean).join(' · ');
 }
 
@@ -94,7 +97,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             + (said ? sourceMark(said) : SHELL_ICONS.search)
             + `<span class="chat-model-row-id" data-i18n-skip>${esc(name || said.id)}</span>`
             + (tag ? `<span class="chat-model-row-tag">${esc(tag)}</span>` : '')
-            + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts || (said ? [said.window, said.sourceLabel, said.price || payWords(said)].filter(Boolean).join(' · ') : ''))}`
+            + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts || (said ? [said.window, ...sourceFacts(said)].filter(Boolean).join(' · ') : ''))}`
             // A route on a server engine names that computer whatever facts its row tells (Main's, a typed one's).
             + `${said?.computer ? ` · ${remoteMark(said)}` : ''}</span>${extra}</span>${pinCell}</div>`;
     };
@@ -190,7 +193,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 const said = describe(typed);
                 picks.set(`typed:${said.key}`, { route: typed });
                 parts.push(rowMarkup(`typed:${said.key}`, said, { kind: 'typed', name: fmt('Use “{model}” as typed', { model: search.query }),
-                    facts: said.sourceLabel }));
+                    facts: sourceFacts(said, true).filter(Boolean).join(' · ') }));
             } else if (search.query && !typed && !found.length) {
                 note('No model matches. Choose a source to use a model as typed.');
             }

@@ -4,8 +4,8 @@
 // lists stays a route of its own source, never dropped or rewritten. A route's identity is its whole string, source
 // included, so one model through two sources is two rows.
 import {
-    API_PROVIDER_ORDER, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, parseModelSource, modelPriceWords,
-    unavailableConnectionState,
+    API_PROVIDER_ORDER, apiBareLabel, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, parseModelSource,
+    modelPriceWords, unavailableConnectionState,
 } from './route_editor_primitives.js';
 import { fmt } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
@@ -254,7 +254,8 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
             sources.set(id, {
                 id, lane, payKind: payment === KIMI_CODE_PAY ? 'membership' : payment ? 'payg' : lane, pay: payment || PAY_WORDS[lane],
                 leads: false, count: 0, problems: [],
-                label: lane === 'local' ? 'Local' : presented ? presented.label : apiProviderLabel(id, {}, connections || []),
+                // The source's name, never what pays: the list's facts say that once, from `pay`, whoever named the source.
+                label: lane === 'local' ? 'Local' : presented ? presented.label : apiBareLabel(id, {}, connections || []),
                 // The program whose mark presents it: never the id's spelling.
                 harness: presented ? presented.harnessId : '',
                 kind: lane === 'api' ? kind : '', named: lane === 'api' && Boolean(name),
@@ -491,11 +492,12 @@ export function describeRoute(index, raw, { tier } = {}) {
     const cannotSend = lane === 'api' && Array.isArray(index?.connections)
         && !index.connections.some((entry) => entry.id === id && entry.enabled && entry.configured);
     const base = lane === 'local' ? 'Local' : presented ? presented.label
-        : own?.label || apiProviderLabel(id, {}, index?.connections || []);
+        : own?.label || apiBareLabel(id, {}, index?.connections || []);
     // An engine's source is its own source's word (`Codex`) with the engine beside it, never a key that cannot send.
     const remote = lane === 'remote' ? remoteParts(id) : null;
-    const sourceLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})`
-        : remote ? own?.label || base : base;
+    // Details and the capsule use sourceLabel alone. The list translates the plan separately. Both keep key status.
+    const bareLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})` : base;
+    const sourceLabel = payment ? `${bareLabel} · ${payment}` : bareLabel;
     const window = windowWords(listed?.window);
     // A catalog figure is Standard's: a context on another tier is told neither its price, nor the condition its
     // published entry prices it under, nor its cache write.
@@ -511,7 +513,7 @@ export function describeRoute(index, raw, { tier } = {}) {
     return {
         route, key: routeKey(route), id: modelPart(route), short: shortName(route), source: id, lane,
         // Said only while the settings name the cache tier the figure is of (`cacheTier`, model_catalog_store.js).
-        sourceLabel, cannotSend, pay, payKind, price,
+        sourceLabel, bareLabel, cannotSend, pay, payKind, price,
         cacheWrite: !showCatalogRate || omitted ? '' : cacheWriteWords(listed?.price, index?.cacheTier),
         window, listed: Boolean(listed),
         available: listed?.available ?? null,
@@ -520,7 +522,7 @@ export function describeRoute(index, raw, { tier } = {}) {
         harness: lane === 'remote' ? own?.harness || '' : presented ? presented.harnessId : own?.harness || '',
         kind: lane === 'api' ? own?.kind || connectionParts(id).kind : '',
         computer: remote?.engine || '', computerLabel: own?.computerLabel || remote?.engine || '',
-        facts: [sourceLabel, price || pay, window ? `${window} window` : '', own?.computerLabel || remote?.engine || '']
+        facts: [sourceLabel, price || (payment ? '' : pay), window ? `${window} window` : '', own?.computerLabel || remote?.engine || '']
             .filter(Boolean).join(' · '),
     };
 }
