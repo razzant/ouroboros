@@ -50,9 +50,7 @@ def _sentence_gave_name(task: dict, result: dict, metadata) -> bool:
 
 def answer_row(root, row: dict, *, answer: str = "") -> dict:
     """``{project_row_address}``: the saved row that delivered the answer of ``row``'s task, where its Main copy's
-    door lands (DESIGN "Project completion mirror"; ``terminal_projection.delivered_answer_address``), else ``{}``."""
-    from ouroboros.terminal_projection import delivered_answer_address
-
+    door lands (DESIGN "Project completion mirror"; ``delivered_answer_address``), else ``{}``."""
     try:
         address = delivered_answer_address(root, row, answer=answer)
     except Exception:
@@ -69,6 +67,36 @@ def copied_answer_row(root, entry: dict) -> dict:
     if (entry.get("system_type") or entry.get("type")) != "project_completion_summary" or entry.get("project_row_address"):
         return {}
     return answer_row(root, {"task_id": tid}, answer=answer) if tid and isinstance(answer, str) and answer else {}
+
+
+def delivered_answer_address(root, row: dict, *, answer: str = "") -> str:
+    """The saved address of the one chat row that delivered an authored answer of ``row``'s task, else ``""``: the row
+    whose ``delivery_id`` is the answer's own id. The answer is the task's current one (``current_answer``) if the
+    model wrote it, an adopted recovery too, whatever the status (a Stop receipt or host text is none), or ``answer``,
+    the trimmed text a Main copy kept (``projects_registry.mirrored_answer``), by its bytes' id as the task's one final.
+    Two saved rows leave it unknown; one, or none, while the store still imports raises."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import format_address, row_address
+    from supervisor.terminal_delivery import delivery_id_for
+
+    tid = str(row.get("task_id") or "")
+    answer_id = tid and (answer or row.get("terminal_origin") == "model_final") and (
+        delivery_id_for(tid, answer) if answer else current_answer(root, row, recorded_attempt(row))[0])
+    if not answer_id or answer_id.startswith(("cancel:", "cascade:")):
+        return ""
+    key = f"final:{tid}:" if answer else answer_id  # a kept copy's: the task's finals, of which it must be the one
+    with ds.transaction(root, write=False) as conn:
+        # An answer's own rows only: its custody notice and retained work extend its id (``bundled_rows``).
+        found = conn.execute("SELECT seq, json_extract(body, '$.delivery_id') FROM dialogue INDEXED BY dialogue_task WHERE "
+                             "stream='chat' AND task_id=? AND substr(json_extract(body, '$.delivery_id'), 1, ?)=? "
+                             "AND instr(substr(json_extract(body, '$.delivery_id'), ?), ':')=0 LIMIT 2",
+                             (tid, len(key), key, len(key) + 1)).fetchall()
+        # Judged in this same snapshot (``dialogue_store.owner_exchange``): another final, or this id's second
+        # delivery, may wait in a pending segment. Two rows saved already are two whatever still imports.
+        missing = "" if len(found) > 1 else ds._unimported(conn, root, "chat", 0, ds._bound(None))
+    ds._raise_unimported(missing)
+    seq = found[0][0] if len(found) == 1 and found[0][1] == answer_id else None
+    return "" if seq is None else format_address(row_address(ds.rows_at(root, "chat", [seq])[seq].row))
 
 
 def recorded_attempt(row):
@@ -587,6 +615,121 @@ def with_stated_finish(drive_root, row: dict, *, rooms=None) -> dict:
     objective = dict(axes.get("objective") or {}) if isinstance(axes.get("objective"), dict) else {}
     _merge_objective_warning(objective, stated)
     return {**row, "outcome_axes": {**axes, "objective": objective}}
+
+
+def live_answer_held_ending(drive_root, frame: dict, result: dict) -> dict:
+    """The reply can release this card's publication before its first live frame.
+
+    Reuse the stored conclusion (or a recovered answer's binding that already
+    repainted it); a receipt by itself does not settle any other hold.
+    """
+    from ouroboros.late_review_marks import current_card_outcome
+    from ouroboros.store import StoreError, acquisition_budget
+    from ouroboros.task_results import load_task_result
+    from ouroboros.terminal_projection import _open, _publication_inputs, recovered_answer_identity
+
+    tid, attempt = frame.get("task_id"), recorded_attempt(result)
+    if not tid or attempt is None or recorded_attempt(frame) not in (None, attempt) or _open(result):
+        return frame
+    recovery = result.get("finalization_recovery")
+    if isinstance(recovery, dict) and recovery.get("attempt") == attempt:
+        frame = {**frame, "task_attempt": attempt, "revision": result.get("updated_at") or "",
+                 "_result_text_present": bool(result.get("result"))}
+    try:
+        with acquisition_budget(0):
+            latest = load_task_result(drive_root, tid, strict=True) or {}
+            if (latest.get("task_id") != tid or recorded_attempt(latest) != attempt or _open(latest)
+                    or latest.get("status") != result.get("status") or latest.get("reason_code") != result.get("reason_code")):
+                return frame
+            bound = latest.get("finalization_recovery")
+            rebound = (isinstance(recovery, dict) and isinstance(bound, dict) and bound.get("delivery_bound") is True
+                       and (identity := recovered_answer_identity(result, recovery)) is not None
+                       and identity == recovered_answer_identity(latest, bound))
+            if not rebound and (recovery != bound or latest.get("result") != result.get("result")):
+                return frame
+            marker, ready = publication_for_attempt(latest), latest.get("canonical_terminal_projection_ready")
+            published = (marker.get("summary_id") == f"task-terminal:{tid}"
+                         and (not isinstance(ready, dict) or marker.get("token") == ready.get("token")))
+            if not published and (not rebound or _publication_inputs(drive_root, tid, None, latest)[0]):
+                return frame
+            outcome = current_card_outcome(drive_root, latest)
+    except (OSError, StoreError):
+        return frame  # cannot prove closure now; keep the held view
+
+    ending = {**frame, "outcome_final": True}
+    ending.pop("task_phase", None)
+    ending.pop("terminal_delivery", None)
+    ending.update({key: outcome[key] for key in (
+        "task_attempt", "revision", "outcome_axes", "outcome_phase", "terminal_delivery", "completion_notice",
+        "finalization_recovery", "terminal_origin", "_result_text_present") if key in outcome})
+    return ending
+
+
+def child_answer_debts(registry) -> frozenset:
+    """``(task_id, attempt)`` of every child answer the outbox still owes. A Restart keeps the child's ``child_completion``
+    on its pending, or retired but unreconciled, row, and its ending waits behind that answer. One pass over one registry
+    snapshot, so a page asks it of all its children at once; an unreadable registry names none."""
+    try:
+        data = registry()
+        rows = [*data.get("pending", {}).values(), *data.get("exhausted", {}).values()]
+    except Exception:
+        return frozenset()
+    return frozenset((row.get("task_id"), done["task_attempt"]) for row in rows if isinstance(row, dict)
+                     and isinstance(done := row.get("child_completion"), dict) and type(done.get("task_attempt")) is int)
+
+
+def exhausted_delivery(root, tid: str, receipt: dict, exhausted, chat_id) -> dict:
+    """One retained give-up (a row of ``terminal_answer_receipts(...)["exhausted"]``) as a card states its delivery. The
+    saved copy is the path ``terminal_projection._answer_copy`` proves to hold this answer's bytes, None where a reused
+    filename cannot be; at most that one file is read. Every exhausted disposition is built here, a child's Restart and
+    retired endings included."""
+    from ouroboros.terminal_outbox import FIRST_SEND_UNCONFIRMED
+    from ouroboros.terminal_projection import _answer_copy
+
+    return {"state": "exhausted", "delivery_id": receipt["delivery_id"], "chat_id": chat_id,
+            **({"reason": FIRST_SEND_UNCONFIRMED} if receipt.get("reason") == FIRST_SEND_UNCONFIRMED else {}),
+            "preserved_path": _answer_copy(root, tid, receipt, exhausted, receipt.get("text"))}
+
+
+def detail_ending_facts(drive_root, task_id: str, row: dict, payload: dict) -> dict:
+    """What a task detail says beside the stored axes, the reading a card closes from after a missed update:
+    ``task_phase`` finalizing while the answer its card waits behind is held (``terminal_answer_page_view``), else the
+    answer's delivery as ``current_card_outcome`` reads it now. Exhausted or unknown: the top-level
+    ``terminal_delivery`` and the objective's ``terminal_delivery_<state>`` warning; else an unsigned finish's sending
+    (``stated_finish_delivery``). A saved ``terminal_delivery`` is evidence for that reading only, so ``payload`` drops
+    it. The stored result and the detail's review fields stay as they are; one registry snapshot."""
+    from functools import cache
+
+    from ouroboros.task_status import FINAL_STATUSES
+    from ouroboros.terminal_projection import (
+        current_answer_delivery, provider_completion_fields, terminal_answer_page_view, terminal_delivery_card_fields,
+    )
+    from supervisor.terminal_delivery import _read_registry, terminal_answer_receipts
+
+    if payload.pop("terminal_delivery", None):  # its copy may be an earlier answer's: rebuild the notice without it
+        payload.update(provider_completion_fields(payload))
+    registry = cache(lambda: _read_registry(drive_root))
+    if terminal_answer_page_view(drive_root, registry=registry)(task_id, row):
+        return {"task_phase": "finalizing"}
+    if row.get("status") not in FINAL_STATUSES:
+        return {}
+    try:
+        delivery = current_answer_delivery(drive_root, {**row, "task_id": task_id}, row.get("terminal_delivery"),
+                                           receipts=terminal_answer_receipts(drive_root, task_id, registry=registry))
+    except Exception:  # the projection failed: unknown, as ``current_card_outcome`` states it
+        delivery = {"state": "unknown"}
+    delivery = terminal_delivery_card_fields(delivery)
+    if delivery.get("state") in ("exhausted", "unknown"):
+        shown, warning = {"terminal_delivery": delivery}, f"terminal_delivery_{delivery['state']}"
+    else:
+        shown, warning = {}, stated_finish_delivery(drive_root, {**row, "task_id": task_id})
+    if not warning:
+        return {}
+    axes = payload["outcome_axes"]
+    objective = dict(axes["objective"])
+    _merge_objective_warning(objective, warning)
+    shown["outcome_axes"] = {**axes, "objective": objective}
+    return {**shown, **provider_completion_fields({**payload, **shown})}
 
 
 def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, rooms=None, drive_root=None) -> dict:

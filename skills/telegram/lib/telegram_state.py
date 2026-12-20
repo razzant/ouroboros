@@ -220,6 +220,20 @@ def _native_reply_id(api, bot: str, chat_id: int, event: dict) -> int:
     address = str(reply.get("address") or "")
     if not address:
         return 0
+    # A decided Project Reply's ACK already binds the accepted row and its bot/chat.
+    # Use that submission's number without reopening the dialogue or binding older rows.
+    transport = event.get("transport")
+    if (event.get("annotation_type") == event.get("routing_notice_carrier") == "routing_ack"
+            and isinstance(transport, dict) and transport.get("kind") == "telegram"
+            and transport.get("host_address") == "reply" and _carried_here(bot, transport, chat_id)
+            and reply.get("chat_id") == chat_id and event.get("source_row_address") == address):
+        client_id = str(event.get("client_message_id") or "")
+        try:
+            mid = int(client_id.rsplit(":", 1)[-1])
+        except ValueError:
+            mid = 0
+        if mid > 0 and client_id == _owner_client_id(bot, chat_id, mid):
+            return mid
     with _MESSAGE_REFS_LOCK:
         owners = [(int(key.split(":", 1)[1]), record) for key, record in _message_refs(api, bot).items()
                   if key.startswith(f"{chat_id}:") and record.get("direction") == "in"]

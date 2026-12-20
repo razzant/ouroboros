@@ -362,8 +362,12 @@ def _annotate_terminal_task_truth(
         from ouroboros.owner_continue import continuation_offer
         from ouroboros.projects_registry import task_presentation_name
         from ouroboros.task_status import FINAL_STATUSES
-
+        from ouroboros.terminal_projection import terminal_answer_page_view
         cache, rooms = (result_cache if result_cache is not None else {}), PageRooms(data_dir)
+        live = LIVE.get()
+        held = None if live is None else {tuple(pair) for pair in (
+            live.get("held_terminal_answers", ()) if live.get("custody_root") == str(data_dir) else ())}
+        terminal_answer_pending = terminal_answer_page_view(data_dir, held=held)
         ending_rows = {} if ending_rows is None else ending_rows
         summary_anchors, child_row_task_ids = set(), set()
         result_task_ids = set(ending_rows)
@@ -483,7 +487,7 @@ def _annotate_terminal_task_truth(
             synthesis = checkpoint.get("post_task_synthesis") if isinstance(checkpoint, dict) else None
             # An open post-task checkpoint still finalizes: plain roots may say completed; split-drive roots wait for copy-back.
             # Cancellation is terminal immediately; without a checkpoint the legacy semantics stand.
-            checkpoint_open = post_task_synthesis_is_open(synthesis)
+            checkpoint_open = post_task_synthesis_is_open(synthesis) or terminal_answer_pending(task_id, result)
             if checkpoint_open and (status in {"completed", "failed"} or status not in FINAL_STATUSES):
                 finalizing_tasks.add(task_id)
             elif status in FINAL_STATUSES:
@@ -492,9 +496,7 @@ def _annotate_terminal_task_truth(
                 unfinished_tasks.add(task_id)
                 if isinstance(result.get("review_overrides"), dict):
                     running_gate_by_task[task_id] = dict(result["review_overrides"])
-            open_phase = "unfinished" if task_id in unfinished_tasks or not result else None
-            if task_id in finalizing_tasks:
-                open_phase = "finalizing"
+            open_phase = "finalizing" if task_id in finalizing_tasks else "unfinished" if task_id in unfinished_tasks or not result else None
             # A receipt lookup may need the answer this compact view omitted. The page's own effective
             # read names where those words live (canonical, or the replica that lent them, at the revision
             # its view was read at; ``current_answer``); the row carries no address, and the page reads

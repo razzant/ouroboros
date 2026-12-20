@@ -601,9 +601,9 @@ def _open_delegated_custody(tmp_path, task_id):
 def test_open_custody_is_its_own_card_row_live_and_on_history_replay(tmp_path, monkeypatch, base):
     """Issue #1006: open delegated execution is a typed row OF the task card.
 
-    It rides its own field on the send event, is owed before the answer is
-    sent, never carries the answer's phase, and replays under the same
-    placement identity. Without a base notice it is the ONLY extra row.
+    The registered answer carries the complete debt before transport. The
+    companion is minted after the answer, never carries its phase, and
+    replays under the same placement identity.
     """
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.utils import append_jsonl
@@ -633,14 +633,18 @@ def test_open_custody_is_its_own_card_row_live_and_on_history_replay(tmp_path, m
     owed_while_sending = []
 
     def send(chat_id, text, **kwargs):
-        owed_while_sending.append({row["delivery_id"] for row in pending_deliveries(tmp_path)})
+        owed_while_sending.append({row["delivery_id"]: row for row in pending_deliveries(tmp_path)})
         return message_bus.send_with_budget(chat_id, text, **kwargs)
 
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl,
                           send_with_budget=send)
     delivery._handle_send_message(event, ctx)
     delivery._handle_send_message(event, ctx)
-    assert row_id in owed_while_sending[0], "the custody row is owed before the answer is sent"
+    parent_id = event["delivery_id"]
+    assert parent_id in owed_while_sending[0] and row_id not in owed_while_sending[0]
+    bundled, = delivery.bundled_rows(owed_while_sending[0][parent_id])[1]
+    assert bundled["delivery_id"] == row_id and bundled["text"] == custody
+    assert row_id in owed_while_sending[1]  # the split had durable custody before its own first send
     # With or without a stored host notice the custody row is the ONLY extra row.
     expected = [("assistant", ANSWER), ("system", custody)]
     chats = [row for row in frames if row.get("type") == "chat"]
@@ -806,21 +810,33 @@ def test_a_custody_split_never_mints_a_task_independent_row_id(tmp_path, monkeyp
 
     real = ecd._handle_send_message
     sent = []
-    monkeypatch.setattr(ecd, "_handle_send_message", lambda evt, ctx: sent.append(dict(evt)))
+    lineages = []
+
+    def capture(evt, received_ctx, *, progress_lineage):
+        assert received_ctx is ctx
+        sent.append(dict(evt))
+        lineages.append(progress_lineage)
+
+    monkeypatch.setattr(ecd, "_handle_send_message", capture)
     monkeypatch.setattr("supervisor.terminal_delivery.register_pending_delivery", lambda root, row: True)
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path)
     custody = "Open delegated execution: run-x."
+    lineage = ("t1", "parent")
     real({"type": "send_message", "chat_id": 1, "task_id": "t1", "text": "the answer",
-          "terminal_custody_notice": custody}, ctx)
+          "terminal_custody_notice": custody}, ctx, progress_lineage=lineage)
     answer, row = sent
+    assert lineages == [lineage, lineage]
     assert row["delivery_id"] == delivery_id_for("t1", "the answer") + ":custody_notice"
     assert row["progress_meta"]["card_row_id"] == row["delivery_id"]
     assert row["system_type"] == "custody_notice" and row["text"] == custody
     assert "terminal_custody_notice" not in answer and "delivery_id" not in answer
     sent.clear()
+    lineages.clear()
     real({"type": "send_message", "chat_id": 1, "text": "the answer",
-          "terminal_host_notice": "Budget stop retained.", "terminal_custody_notice": custody}, ctx)
+          "terminal_host_notice": "Budget stop retained.", "terminal_custody_notice": custody}, ctx,
+         progress_lineage=None)
     answer, custody_row = sent
+    assert lineages == [None, None]
     assert answer["text"] == "the answer" and "terminal_custody_notice" not in answer
     assert custody_row["system_type"] == "custody_notice" and custody_row["text"] == custody
     assert custody_row["role"] == "system" and "delivery_id" not in custody_row

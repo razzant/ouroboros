@@ -209,9 +209,18 @@ def test_memory_send_fact_repairs_receipt_at_cap_after_emitted_write_failed(tmp_
     change_row(tmp_path, event["delivery_id"], dispatch_attempts=td._PENDING_MAX_REPLAYS - 1)
     _age(tmp_path)
     register, capture = td.register_pending_delivery, td._capture_emitted_answer
-    monkeypatch.setattr(td, "register_pending_delivery", lambda root, row: False if row.get("emitted") else register(root, row))
+    refused = []
+
+    def refuse_emitted(root, row, **options):
+        if row.get("emitted"):
+            refused.append(row["delivery_id"])
+            return False
+        return register(root, row, **options)
+
+    monkeypatch.setattr(td, "register_pending_delivery", refuse_emitted)
     monkeypatch.setattr(td, "_capture_emitted_answer", lambda *_: None)
     assert sweep(tmp_path, dispatch) == []
+    assert refused and set(refused) == {event["delivery_id"]}
     assert "emitted" not in td.pending_deliveries(tmp_path)[0]
     monkeypatch.setattr(td, "register_pending_delivery", register)
     monkeypatch.setattr(td, "_capture_emitted_answer", capture)

@@ -16,7 +16,7 @@ import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
 import { addsOnlyRetry, attestedOutcome, bindStandardRetry, noteStandardRetry, saysStandardRetry } from './standard_retry.js';
 import { measure } from './layout_batch.js';
-import { observeChildStart } from './task_phase_chip.js';
+import { captureLiveCardPhaseState, observeChildStart, restoreLiveCardPhaseState, setLiveCardPhase } from './task_phase_chip.js';
 import { fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
 
 function handoverAttempt(detail) {
@@ -143,14 +143,18 @@ const settledOrCancelling = detail => isTerminalTaskDetail(detail) || taskCancel
 // The census may already be reading this card's detail when the terminal frame arrives. Wait for its
 // application, not just the GET: only the stored terminal fact for this attempt satisfies the disclosure.
 // `report('error' | 'idle')` hands the read's outcome to the Details' one status owner (the hydrator): an open card's
-// failed read shows its ordinary Retry, and an applied read retires a failure an earlier read left.
+// failed read shows its ordinary Retry, and an applied read retires a failure an earlier read left. It joins no GET
+// sent before the card's latest busy fact (`markBusy`): that ending would be late (`lateEnding`) and put the close off
+// to the next census. It joins one sent since, yet an ending such a GET brings is late too when the GET left before the
+// departure: one read sent after it follows. A portal keeps its own proof fence.
 export function readMissingCardDetail(record, shown, apply, report = () => {}) {
-    const after = record.portalProof?.epoch ?? 0;
+    const portal = portalCard(record), after = Math.max(record.portalProof?.epoch ?? 0, portal ? 0 : record.busyAfter ?? 0);
+    const satisfied = detail => settledOrCancelling(detail) && (portal || !lateEnding(record, detail));
     const prior = record.managedDetail;
     if (prior?.current() && prior.after >= after) return;
     const attempt = record.handoverAttempt ?? 1;
     const current = () => shown() && (record.handoverAttempt ?? 1) === attempt;
-    const read = { after, current, done: readCardDetail(record, { after, satisfied: settledOrCancelling, deliver: (detail, epoch) => {
+    const read = { after, current, done: readCardDetail(record, { after, satisfied, deliver: (detail, epoch) => {
             if (record.managedDetail === read && current() && detail !== undefined && (detail === null || (handoverAttempt(detail) ?? 1) >= attempt)) {
                 apply(detail, epoch); report('idle');
             }
@@ -425,6 +429,96 @@ export function adoptCardAttempt(record, attempt) {
     bindStandardRetry(record, attempt);
     record.cardAttempt = attempt;
     return true;
+}
+
+/** P5 Stop authority (chat.js `cancelableTaskIds`): task ids whose progress carried supervisor's host-attested
+ *  `cancelable` marker (queue tasks the cancel endpoint reaches), from live frames or replay, maybe before the card,
+ *  each with the newest attempt that granted it. An unnumbered marker speaks for the card's own attempt. Neither an
+ *  older attempt's marker nor one of an attempt whose Stop census or detail already retired (`revokeStop`) grants it. */
+export function grantStop(grants, record, id, attempt) {
+    const at = attempt ?? record?.cardAttempt ?? 0;
+    if (attempt < record?.cardAttempt || at <= (record?.stopRevokedAt ?? -1)) return false;
+    grants.set(id, Math.max(at, grants.get(id) ?? 0));
+    return true;
+}
+
+/** A read for a task the census no longer lists retires its Stop when it is missing or holds the outcome for
+ *  publication (Finalizing…); a pending cancel keeps its own presentation. */
+export const retiresStop = detail => detail === null || detail?.task_phase === 'finalizing' && !taskCancelPending(detail);
+
+/** A live fact about the card's task (a census listing, a held queue, its own live frame) is newer than every detail
+ *  read sent before it (`busyAfter`, as `admittedAfter` is for an admission), and takes back an earlier departure
+ *  (`leftAfter`, `revokeStop`). Returns the record for its caller. */
+export function markBusy(record) {
+    if (record) Object.assign(record, { busyAfter: record.readEpoch ?? 0, leftAfter: null });
+    return record;
+}
+
+const portalCard = record => record.root?.dataset?.portal === '1';
+const isEnding = detail => taskDoneIsTerminal(detail) || detail?.task_phase === 'finalizing';
+
+/** A stored ending (an outcome, or one held for publication) that a read sent before such a fact returns, or one whose
+ *  task its caller vouches is still active, cannot settle an open card: its reviews attach, while its Continue, files,
+ *  model waits and close wait for a later read. A first direct launch (physical 0) and the attempt that goes on with
+ *  it share one handover attempt, and the store may still hold the first one's ending after the census lists the
+ *  other's work: a read sent after that listing cannot tell them apart, so the listing vouches for the census read and
+ *  the review hydrator's alike. Nor can a read sent after that listing and before the task's departure (`leftAfter`):
+ *  only a read sent after the departure settles the card (a child settles through its own readers). An ending of an
+ *  attempt older than the one the card knows is late whenever it was read. A pending cancellation is no ending, and a
+ *  live frame (no read number) is never late. */
+export const lateEnding = (record, detail, vouched) => !record?.finished && !taskCancelPending(detail)
+    && (vouched || detail?.[READ_EPOCH] <= (attemptOf(detail) < record?.cardAttempt ? Infinity
+        : (record?.isSubagent ? null : record?.leftAfter) ?? record?.busyAfter)) && isEnding(detail);
+
+/** A Stop answered 404 stopped nothing, and the card has newer work than that press: a live fact since the 404 took its
+ *  grant (`markBusy` cleared `leftAfter`), one that left again before the read that follows returned (its ending is
+ *  late, `lateEnding`), or a Stop granted since (`granted`) to an attempt that read does not end. What that read holds
+ *  then says nothing about this work, unless it is a pending cancellation. */
+export const outlivesStop = (record, granted, detail) => !portalCard(record) && !taskCancelPending(detail)
+    && (record.leftAfter === null || lateEnding(record, detail) || granted > (isEnding(detail) ? attemptOf(detail) ?? -1 : -1));
+
+/** Taken at a Stop press: says later whether a live fact has named a newer attempt since (the card's own, its grant's or
+ *  its census listing's), or its controls became another attempt's. A 404 then speaks of the attempt the press named, so
+ *  it is no departure of the work that goes on. Only a rise counts: a listing already there may be the queue's 1 over a
+ *  first launch's 0 (`first_launch_continued`), which its own ending still closes. A portal keeps its own proof fence. */
+export function newerSince(record, grants, activity) {
+    const { controlEpisode } = record;
+    const newest = () => portalCard(record) ? 0
+        : Math.max(record.cardAttempt ?? 0, grants.get(record.groupId) ?? 0, attemptOf(activity(record)) ?? 0);
+    const asked = newest();
+    return () => record.controlEpisode !== controlEpisode || newest() > asked;
+}
+
+/** Take back the Cancelling… a press put on an open card: `prior` is the phase to restore. Another mark since (the next
+ *  attempt's own press, or a cancellation its record proved) is not this press's to take (`stopMark`). */
+export function releaseStop(record, btn, mark, prior = captureLiveCardPhaseState(record)) {
+    if (record.finished || record.stopMark !== mark) return false;
+    if (btn) btn.disabled = false;
+    const view = restoreLiveCardPhaseState(record, prior);
+    return setLiveCardPhase(record, view.phase, view.text, view.className, view.secondary);
+}
+
+/** Census absence or a read that `retiresStop` retires the grant. A read that ends nothing keeps it, and so does a
+ *  grant newer than the attempt that read ended: it is its successor's own. The card keeps the newest of the attempt
+ *  it was granted for and the one the read names; without a numbered read, the attempt it shows, else its grant's,
+ *  else the state body's queue number (`controlQueueAttempt`), which otherwise counts only above 1, where it is the
+ *  physical attempt: a first direct launch (physical 0) shares queue 1 with the attempt that goes on with it
+ *  (`first_launch_continued`), whose Stop must stay. A card that opened mid-run may know its attempt only from the
+ *  grant or the census, and one restored from history only from that read: a delayed echo of that attempt, numbered or
+ *  not, on either live channel, cannot grant Stop again, while a newer attempt or a census listing the task can. A
+ *  read that names no attempt cannot tell an older attempt's stored document from the newer one's, so it keeps a
+ *  grant newer than the card's last revocation (after a Stop answered 404: the one granted during the read). Without a
+ *  read it is the departure itself (a census miss, a Stop answered 404): a card seen live keeps the first one's place
+ *  among its reads (`leftAfter`), so a later miss never outdates the read that departure sent. */
+export function revokeStop(grants, record, id, detail) {
+    if (detail !== undefined && !retiresStop(detail)) return record;
+    if (detail === undefined && record?.busyAfter != null) record.leftAfter ??= record.readEpoch ?? 0;
+    const granted = grants.get(id), ended = attemptOf(detail), queue = record?.controlQueueAttempt ?? 0;
+    if (granted > ended || ended === undefined && detail && granted > record?.stopRevokedAt) return record;
+    if (record) record.stopRevokedAt = Math.max(record.stopRevokedAt ?? 0, granted ?? 0,
+        ended ?? Math.max(record.cardAttempt ?? granted ?? queue, queue > 1 ? queue : 0));
+    grants.delete(id);
+    return record;
 }
 
 // Either the worker's chat note or the log start can arrive first. A numbered start rules out earlier

@@ -563,6 +563,142 @@ def test_real_child_replays_project_evidence_managed_wait_and_paused_review_owne
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("surface", ["detail", "child"])
+def test_real_reader_and_detail_keep_the_root_open_while_its_answer_is_held(
+    isolated_runtime, reader, monkeypatch, surface,  # noqa: F811
+):
+    from collections import OrderedDict
+
+    from ouroboros import dialogue_retry, store
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.task_finalization import OWED_UNREGISTERED, UNREGISTERED_FINAL_DELIVERY, register_final_answer_owed
+    from ouroboros.task_results import load_task_result, new_task_id, write_task_result
+    from ouroboros.terminal_time import task_attempt_witness
+    from supervisor import progress_delivery, terminal_delivery
+    from supervisor.event_observation import ObservedEventQueue
+    from tests._store_shared import seed_result
+
+    root = isolated_runtime.resolve()
+    confirm_first_use(root)
+    import_all(root)
+    monkeypatch.setattr(progress_delivery, "_fences", {})
+    for key, value in {"_rows": OrderedDict(), "_bytes": 0, "_in_flight": None,
+                       "_offer_seq": 0, "_requested": threading.Event(), "_wake": None}.items():
+        monkeypatch.setattr(dialogue_retry, key, value)
+    uninsured, legacy, historical, retired, stale, registered, skipped = (new_task_id() for _ in range(7))
+
+    def answer(tid):
+        return {"task_id": tid, "task_attempt": 7, "chat_id": 1, "type": "send_message",
+                "role": "assistant", "text": "Final words", "delivery_id": terminal_delivery.delivery_id_for(tid, "Final words")}
+
+    fields = {"chat_id": 1, "task_attempt": 7, "result": "Final words", "delegation_role": "root",
+              "terminal_origin": "model_final", "root_phase_checkpoint": {"post_task_synthesis": "completed"}}
+    usage = {}
+    with store.name_lock(root, "terminal_deliveries.json.lock", timeout_sec=0), store.acquisition_budget(0):
+        assert register_final_answer_owed({"id": uninsured}, answer(uninsured), env_drive_root=root,
+                                          result_usage=usage) == OWED_UNREGISTERED
+    assert usage[UNREGISTERED_FINAL_DELIVERY]["delivery_id"] == answer(uninsured)["delivery_id"]
+    write_task_result(root, uninsured, "completed", **fields, **usage)
+    write_task_result(root, legacy, "completed", **fields)
+    # Old markers without publication debt, and the marker of a prior attempt on a real transition.
+    seed_result(root, historical, {**fields, "status": "completed", UNREGISTERED_FINAL_DELIVERY: {
+        "delivery_id": answer(historical)["delivery_id"], "task_attempt": 7}})
+    seed_result(root, retired, {**fields, "status": "completed", "canonical_terminal_projection_origin": "terminal_transition",
+        "canonical_terminal_projection": {"summary_id": f"task-terminal:{retired}"}, UNREGISTERED_FINAL_DELIVERY: {
+        "delivery_id": answer(retired)["delivery_id"], "task_attempt": 7}})
+    write_task_result(root, stale, "completed", **fields, **{UNREGISTERED_FINAL_DELIVERY: {
+        "delivery_id": answer(stale)["delivery_id"], "task_attempt": 6}})
+    # The worker can register and queue F before task_done or even its own live send is dispatched.
+    assert terminal_delivery.register_pending_delivery(root, answer(registered))
+    assert terminal_delivery.register_pending_delivery(root, answer(skipped))
+    write_task_result(root, registered, "completed", **fields)
+    write_task_result(root, skipped, "completed", **{key: value for key, value in fields.items() if key != "root_phase_checkpoint"})
+    assert not load_task_result(root, registered).get("canonical_terminal_projection_ready")
+    assert not load_task_result(root, skipped).get("canonical_terminal_projection_ready")
+    assert terminal_delivery.register_pending_delivery(root, answer(retired))  # cannot reopen an already published legacy card
+    tasks = (uninsured, legacy, historical, retired, stale, registered, skipped)
+    for tid in tasks:
+        dialogue_store.append(root, "progress", {"chat_id": 1, "task_id": tid, "task_attempt": 7,
+                              "text": "Existing step", "role": "assistant", "ts": "2026-12-01T00:00:00Z",
+                              "direction": "out", "is_progress": True, "narration": True})
+
+    # A markerless legacy send kept behind a real retained step, with no registry handoff yet.
+    earlier = {"chat_id": 1, "task_id": legacy, "text": "Owed step", "role": "assistant", "direction": "out",
+               "is_progress": True, "ts": "2026-12-01T00:00:01Z"}
+    assert dialogue_retry.retain_progress(root, earlier, lineage=(legacy,))
+    key = progress_delivery.delivery_key(root, answer(legacy))
+    assert progress_delivery.hold(key, answer(legacy), {}, (legacy,), root=root)
+    assert {row["task_id"] for row in terminal_delivery.pending_deliveries(root)} == {registered, skipped, retired}
+    endpoint, wire = make_chat_history_endpoint(root), ObservedEventQueue()
+
+    async def history_phase(expected, path):
+        used = []
+        token = history_reader.READ_PATH.set(used.append)
+        try:
+            response = await endpoint(SimpleNamespace(query_params={"chat_id": "1"}))
+        finally:
+            history_reader.READ_PATH.reset(token)
+        assert (response.status_code, used) == (200, [path])
+        steps = {row["task_id"]: row for row in json.loads(response.body)["messages"] if row.get("text") == "Existing step"}
+        assert set(steps) == set(tasks)
+        assert {tid for tid, row in steps.items() if row.get("task_phase") == "finalizing"} == expected
+        for tid, row in steps.items():
+            if tid in expected:
+                assert row["outcome_final"] is False
+            else:
+                # An older progress row may carry status without the complete ending facts of the newest carrier.
+                assert row["task_terminal_status"] == "completed" and row.get("outcome_final") is not False
+
+    async def detail_phase(expected):
+        for tid in tasks:
+            req = SimpleNamespace(path_params={"task_id": tid}, query_params={},
+                                  app=SimpleNamespace(state=SimpleNamespace(drive_root=root)))
+            response = await api_task_get(req)
+            assert response.status_code == 200
+            body = json.loads(response.body)
+            assert body["status"] == "completed" and UNREGISTERED_FINAL_DELIVERY not in body
+            assert body.get("task_phase") == ("finalizing" if tid in expected else None)
+
+    async def read_phase(expected):
+        if surface == "detail":
+            await detail_phase(expected)
+        else:
+            await history_phase(expected, "child")
+
+    async def exercise():
+        held = {uninsured, legacy, registered, skipped}
+        if surface == "child":
+            reader.start(root, Path(__file__).resolve().parents[1])
+            assert await asyncio.to_thread(reader.ready.wait, 8), reader._failure
+        await read_phase(held)  # no producer-side or bus-side globals in the history child
+        wire.put(answer(uninsured))
+        assert wire.delivery_outstanding(answer(uninsured)["delivery_id"])
+        await read_phase(held)
+        wire.release_delivery(wire.get_nowait()["delivery_id"])
+        capture = history_live.capture
+        if surface == "child":
+            with monkeypatch.context() as bad:
+                bad.setattr(history_live, "capture", lambda *args: {**capture(*args), "held_terminal_answers": []})
+                await history_phase(held - {legacy}, "child")  # only the legacy fence needs the actual IPC witness
+
+        # A frozen live observation may predate this confirmed Project publication of the same attempt.
+        # Seed just that receipt; the real sender and first-effect closure have their own progress-writer tests.
+        assert dialogue_retry.drain() == 1
+        progress_delivery.forget(key, answer(legacy))
+        for tid in held:
+            event = answer(tid)
+            dialogue_store.append(root, "chat", {**event, "direction": "out", "ts": "2026-12-01T00:00:02Z"})
+            result = load_task_result(root, tid)
+            seed_result(root, tid, {**result, "canonical_terminal_projection": {
+                "attempt": task_attempt_witness(result), "summary_kind": "terminal_root_projection",
+                "summary_id": f"task-terminal:{tid}", "token": "fixture-delivery"}})
+        with monkeypatch.context() as old:
+            old.setattr(history_live, "capture", lambda *args: {**capture(*args), "held_terminal_answers": [(legacy, 7)]})
+            await read_phase(set())
+
+    asyncio.run(exercise())
+
+
 def test_ingress_witnesses_are_the_same_in_the_reader_and_server(isolated_runtime, reader, monkeypatch):  # noqa: F811
     from ouroboros.process_custody import current_custody_session_id
     from supervisor import message_bus

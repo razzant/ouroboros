@@ -5,15 +5,39 @@ The delivery seam records visible model narration; the loop publishes its existi
 counter. Each is one row-only merge (count never down, newest line wins) that reads and writes no
 body and moves no document signature; it waits at most the acquisition slice, so a worker loop or
 the supervisor's delivery consumer never queues behind a long store hold for a display fact, and
-a busy or refusing store keeps the previous card. The census reads the card from the hot row it
-already reads. Old tasks without these facts keep an empty narration line. The display join
-uses recorded titles and revisioned waits from the same captured result and queue actor.
+a busy or refusing store keeps the previous card (a narration line stays owed). The census reads
+the card from the hot row it already reads. Old tasks without these facts keep an empty narration
+line. The display join uses recorded titles and revisioned waits from the same captured result and
+queue actor.
+
+Narration lines of a task are ordered in this process by stamp, then position: the row's dialogue
+``seq`` when its writer passes it (including ordered slot retries), then a line without one (by arrival),
+then a legacy retry (``owe_late_narration``: its later ``seq`` does not establish order against rows
+written meanwhile, so at the held stamp it replaces only a late line this process installed there). A line not
+newer than the task's newest is dropped; the newest one not yet written is owed, one per task, never
+appended or shown again. Lines are written one write at a time: a narration writes its own store's
+owed lines, waiting the slice; the delivery duty's pass (``dialogue_retry.drain``, ``write_owed``)
+tries every store's without waiting and requests no wake. A process exit loses owed lines.
 """
 from __future__ import annotations
 
 import logging
+import os
+import threading
+import time
+from collections import OrderedDict
+
+from ouroboros.dialogue_retry import dialogue_root
 
 log = logging.getLogger(__name__)
+MAX_TASKS = 4096  # tasks whose newest line key is kept; evicting one drops its owed line
+_LATE = -2  # the rank of a late-saved row: below an unsequenced line (-1) and every seq (>= 0)
+_lock = threading.Lock()  # the maps and the arrival counter
+_writing = threading.RLock()  # one line write at a time: a write takes the owed lines it finds
+_newest: OrderedDict = OrderedDict()  # (root, task_id) -> (stamp, rank, arrival) of its newest line
+_owed: OrderedDict = OrderedDict()  # (root, task_id) -> (write root, line, stamp, rank): its newest, unwritten
+_late: dict = {}  # (root, task_id) -> (line, stamp) of the late line this process installed and still sees held
+_arrivals = 0
 
 
 def _record(root, task_id, facts):
@@ -32,17 +56,114 @@ def _record(root, task_id, facts):
         log.warning("Task card display facts of %s not recorded", task_id, exc_info=True)
 
 
-def record_narration(root, row):
-    """Only an appended, explicitly model-authored progress row of visible speech supplies this line;
-    the model's display reasoning (``reasoning``) stays in the card's details."""
-    if row.get("narration") is not True or row.get("reasoning") is True:
-        return
+def _owe(root, row, rank):
+    """Owe ``row``'s line when it is a narration line newer than its task's newest: its owner, else None."""
+    global _arrivals
+    if row.get("narration") is not True or row.get("reasoning") is True or not root or not row.get("task_id"):
+        return None
     text = str(row.get("content", row.get("text", "")) or "")
     # The worker's presentation prefix is removed by the room card as well.
     if text.startswith("💬"):
         text = text[1:].lstrip()
-    if text.strip():
-        _record(root, row.get("task_id"), {"last_line": text, "last_line_at": str(row.get("ts") or "")})
+    if not text.strip():
+        return None
+    owner, stamp = (dialogue_root(root), str(row["task_id"])), str(row.get("ts") or "")
+    with _lock:
+        _arrivals += 1
+        key = (stamp, rank, _arrivals)
+        if owner in _newest and key < _newest[owner]:
+            return None
+        _newest[owner] = key
+        _newest.move_to_end(owner)
+        _owed[owner] = (root, text, stamp, rank)
+        _owed.move_to_end(owner)
+        while len(_newest) > MAX_TASKS:
+            gone = _newest.popitem(last=False)[0]
+            _owed.pop(gone, None)
+            _late.pop(gone, None)
+    return owner
+
+
+def record_narration(root, row, *, seq=None, defer: bool = False):
+    """Only an appended, explicitly model-authored progress row of visible speech supplies this line;
+    the model's display reasoning (``reasoning``) stays in the card's details. ``seq`` is the row's
+    dialogue position (its receipt's), which orders two lines of one stamp. A drain sets ``defer`` to
+    owe the line at that position and write the batch with ``write_owed``."""
+    owner = _owe(root, row, seq if type(seq) is int and seq >= 0 else -1)
+    if owner is not None and not defer:
+        from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+
+        _write(owner[0], ACQUISITION_SLICE_SEC)
+
+
+def owe_late_narration(root, row) -> None:
+    """Owe the line of a narration row the dialogue retry buffer saved late; its caller writes it (``write_owed``)."""
+    _owe(root, row, _LATE)
+
+
+def write_owed(*, deadline=None, may_continue=None) -> None:
+    """Every store's owed lines, once, without waiting for the store or a running write; never raises or wakes."""
+    if _owed:  # read without the lock: a line owed meanwhile is written by its own narration or the next pass
+        _write(None, 0, deadline=deadline, may_continue=may_continue)
+
+
+def _write(name, wait_sec, *, deadline=None, may_continue=None) -> None:
+    """The owed lines of the store at bound root ``name`` (every store for None), grouped in one pass: one
+    transaction per store; a running write and each store are waited for at most ``wait_sec``."""
+    if not _writing.acquire(timeout=wait_sec):  # left owed for the next narration or pass
+        return
+    try:
+        stores: dict = {}
+        with _lock:
+            for owner, entry in _owed.items():
+                if name is None or owner[0] == name:
+                    stores.setdefault(owner[0], []).append((owner, entry, _late.get(owner)))
+        for root, lines in stores.items():
+            if deadline is not None and not os.path.isdir(root):
+                continue  # shutdown does not create vanished drives to update a display fact
+            if (deadline is not None and time.monotonic() >= deadline) or (may_continue is not None and not may_continue()):
+                break
+            _write_store(lines, wait_sec)
+    finally:
+        _writing.release()
+
+
+def _write_store(lines, wait_sec) -> None:
+    from ouroboros import store, store_task_cards
+
+    def held(txn, task_id):
+        row = store_task_cards.read(txn, task_id)
+        return None if row is None else (row["last_line"], row["last_line_at"])
+
+    mine = {}
+    try:
+        with store.acquisition_budget(wait_sec), store.open_store(lines[0][1][0], write=True) as txn:
+            for owner, (_root, text, stamp, rank), late in lines:  # none for a task without its row
+                if rank != _LATE:
+                    store_task_cards.merge(txn, owner[1], {"last_line": text, "last_line_at": stamp},
+                                           equal_replaces=True)
+                    continue
+                before = held(txn, owner[1])
+                store_task_cards.merge(txn, owner[1], {"last_line": text, "last_line_at": stamp},
+                                       over=late[0] if late and late[1] == stamp else None)
+                after = held(txn, owner[1])  # a witness only of a line installed here: an equal held one may be another's
+                mine[owner] = after if after == (text, stamp) != before or after == late else None
+    except store.StoreError:
+        log.debug("Owed task card lines kept: the store is busy or unavailable", exc_info=True)
+        return
+    except Exception:  # not a passing refusal: these lines are not owed again
+        log.warning("Owed task card lines not recorded", exc_info=True)
+    else:
+        with _lock:
+            for owner, *_rest in lines:
+                if mine.get(owner) is None:
+                    _late.pop(owner, None)
+                else:
+                    _late[owner] = mine[owner]
+    with _lock:
+        for owner, entry, _held in lines:
+            if _owed.get(owner) is entry:
+                del _owed[owner]
 
 
 def record_tool_count(ctx, activity):

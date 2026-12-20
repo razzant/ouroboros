@@ -742,18 +742,17 @@ def list_reserved_projects(drive_root: Any, *, strict: bool = False,
     return _registry_projects_snapshot(drive_root, strict=strict, require_readable=require_readable)[0]
 
 
-def list_projects(drive_root: Any, *, strict: bool = False,
-                  closed: Optional[bool] = None, oldest_first: bool = False) -> List[Dict[str, Any]]:
-    """Active, routable Projects; optional closure filter and oldest activity first."""
-    from ouroboros import dialogue_store as ds
+def list_projects(drive_root: Any, *, strict: bool = False, closed: Optional[bool] = None,
+                  oldest_first: bool = False, dialogue_facts: bool = True) -> List[Dict[str, Any]]:
+    """Active, routable Projects; ``dialogue_facts=False`` uses only registry fields and activity for ordering."""
+    projects = [project for project in list_reserved_projects(drive_root, strict=strict)
+                if project.get("lifecycle") == PROJECT_ACTIVE]
+    if dialogue_facts and projects:
+        from ouroboros import dialogue_store as ds
 
-    projects = [
-        project for project in list_reserved_projects(drive_root, strict=strict)
-        if project.get("lifecycle") == PROJECT_ACTIVE
-    ]
-    facts = {room["chat_id"]: room for room in ds.rooms(drive_root)} if projects else {}
-    return select_projects((_with_dialogue_facts(project, facts.get(project["chat_id"])) for project in projects),
-                           closed=closed, oldest_first=oldest_first)
+        facts = {room["chat_id"]: room for room in ds.rooms(drive_root)}
+        projects = [_with_dialogue_facts(project, facts.get(project["chat_id"])) for project in projects]
+    return select_projects(projects, closed=closed, oldest_first=oldest_first)
 
 
 def list_sidebar_projects(drive_root: Any, *, require_readable: bool = False, with_coverage: bool = False,
@@ -881,13 +880,15 @@ def stamp_project_thread(drive_root: Any, payload: Dict[str, Any]) -> None:
         log.debug("Project thread lens failed", exc_info=True)
 
 
-def get_project(drive_root: Any, project_id: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
+def get_project(drive_root: Any, project_id: str, *, strict: bool = False,
+                dialogue_facts: bool = True) -> Optional[Dict[str, Any]]:
+    """Read an active Project, optionally without its dialogue activity and visible revision."""
     project = get_reserved_project(drive_root, project_id, strict=strict)
     if not project or project.get("lifecycle") != PROJECT_ACTIVE:
         return None
     from ouroboros import dialogue_store as ds
 
-    return _with_dialogue_facts(project, ds.room(drive_root, project["chat_id"]))
+    return _with_dialogue_facts(project, ds.room(drive_root, project["chat_id"])) if dialogue_facts else project
 
 
 def get_reserved_project(drive_root: Any, project_id: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
