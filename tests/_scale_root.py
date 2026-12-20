@@ -688,6 +688,7 @@ def heartbeats(root: pathlib.Path) -> float:
 def build(root: Any, k: int) -> Dict[str, Any]:
     """Build the published root (see the module docstring); returns its facts."""
     from ouroboros.startup_migrations import prepare_startup_state
+    from ouroboros.usage_store import migrate_from_journal
     from supervisor import state
 
     started = time.monotonic()
@@ -696,13 +697,16 @@ def build(root: Any, k: int) -> Dict[str, Any]:
     (root / "state").mkdir(parents=True, exist_ok=True)
     limit = spend_limit_usd(k)  # the budget the history's money is settled under, so a turn still has room
     state.init(root)
-    state.init_state()  # a first boot's state, before any history exists
+    facts: Dict[str, Any] = {"k": k, "consciousness_roots": _consciousness_journal(root, k)}
+    # A previous boot published the seeded money, including archive/usage_import, before dialogue
+    # stamped the archive. Do this explicitly: init_state's diagnostic used to open the ledger.
+    if migrate_from_journal(root)["status"] != "completed":
+        raise RuntimeError("the fixture's seeded usage journal was not imported")
+    state.init_state()  # first state, while task and dialogue history are still absent
     # No fallback model: the turn law (B10) ends a turn at its first model request, which the driver refuses.
     (root / "settings.json").write_text(json.dumps({"TOTAL_BUDGET": limit, "OUROBOROS_MAX_WORKERS": 2,
                                                     "OUROBOROS_MODEL_FALLBACKS": []}), encoding="utf-8")
-    facts: Dict[str, Any] = {"k": k}
     steps: Dict[str, float] = {}
-    facts["consciousness_roots"] = _consciousness_journal(root, k)  # before the first money write opens the store
 
     def step(name: str, call):
         begun = time.monotonic()

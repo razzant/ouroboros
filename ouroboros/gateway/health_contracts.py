@@ -48,8 +48,8 @@ class BootDocument(TypedDict):
 
     ``phase``: ``starting`` (socket not serving yet), ``serving`` (boot steps run while requests
     are answered), ``ready``, ``failed`` (the generation cannot become ready; ``error`` says why).
-    ``dialogue_ready``: an owner message is accepted durably. ``tasks_ready``: pooled task starts
-    are admitted. ``steps``: the boot coordinator's and the supervisor init's named steps.
+    ``dialogue_ready``: an owner message is accepted durably. ``tasks_ready``: startup task recovery
+    reached readiness; the task POST still checks pool availability. ``steps``: named boot and supervisor init steps.
     ``jobs``: the store's named background jobs as the last state publication read them (``{}`` while the
     store is unpublished or before the first publication).
     """

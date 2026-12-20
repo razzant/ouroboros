@@ -195,14 +195,44 @@ async def api_consciousness(request: Request) -> JSONResponse:
     return JSONResponse(await asyncio.to_thread(describe), headers={"Cache-Control": "no-store"})
 
 
+def _state_costs(drive_root, configured_limit):
+    """Share the display wait across totals, Evolution's fallback and its at-limit classification."""
+    from ouroboros.usage_accounting import usage_projection, usage_writer_snapshot
+    from ouroboros.usage_store import published_display_reads
+    from supervisor import state as supervisor_state
+    from supervisor.queue import get_evolution_status_snapshot
+
+    with published_display_reads():
+        available = True
+        try:
+            # Only scalar accounting and physical_calls go on the wire; skip grouped axes and roots.
+            breakdown = {key: value for key, value in usage_writer_snapshot(drive_root, allow_stale=True).items()
+                         if not str(key).startswith("_")}
+            accounting = (usage_projection(drive_root, global_limit_usd=configured_limit,
+                                           include_roots=False, allow_stale=True)
+                          if configured_limit is not None else dict(breakdown))
+        except Exception:
+            log.exception("Physical-attempt accounting unavailable for /api/state")
+            available, breakdown, accounting = False, {}, {}
+        # Evolution uses the supervisor's ledger, so reuse only a successful read of that same root.
+        budget_projection = None
+        if available and configured_limit is not None:
+            try:
+                if pathlib.Path(supervisor_state.DRIVE_ROOT).resolve() == pathlib.Path(drive_root).resolve():
+                    budget_projection = accounting
+            except (OSError, RuntimeError, TypeError, ValueError):
+                pass
+        evolution = (get_evolution_status_snapshot() if budget_projection is None
+                     else get_evolution_status_snapshot(budget_projection=budget_projection))
+    return available, breakdown, accounting, _evolution_state_public(evolution)
+
+
 def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: Optional[tuple] = None,
                     authors: Optional[dict] = None, folder_waits: Optional[dict] = None) -> Dict[str, Any]:
-    """Collect every heavy synchronous input for the ``/api/state`` payload: the publication's production.
+    """Collect every heavy synchronous input for ``/api/state`` in the publisher's executor job after its probe.
 
-    Runs inside the state publication's one executor job (``state_publication.Publisher.refresh``), after
-    the revision probe, so state.json reads, the usage-ledger projection, the evolution snapshot and the
-    projects/bindings reads never run per request or on the event loop. The census uses the probe's direct turns,
-    Presence authors, checkout identities and folder waits; callers without a probe read them here.
+    The census uses the probe's direct turns, Presence authors, checkout identities and folder waits;
+    callers without a probe read them here.
     """
     from ouroboros.tools.github import github_token_from_env_or_settings
     from ouroboros.config import load_settings
@@ -210,78 +240,25 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     from ouroboros.model_slots import processing_tiers
     from ouroboros.route_choice import configured_references
     from ouroboros.subagent_runtime import subagents_availability
-
-    settings = load_settings()
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
-    from ouroboros.usage_accounting import usage_projection, usage_writer_snapshot
-    from supervisor.queue import get_evolution_status_snapshot
+    from ouroboros.server_liveness import job_facts
     from supervisor.state import control_value, load_state
     from supervisor.workers import PENDING, RUNNING
 
+    settings = load_settings()
     st = load_state()
     bg_known, bg_value = control_value(st, "bg_consciousness_enabled")
     bg_enabled = bool(bg_value) if bg_known else None  # unknown is never shown as off (#1307)
-    # One read of the live global limit per snapshot. ``None`` (no limit) goes out as the wire's unbounded ``0``;
-    # the projections below decide on the resolved value, so an unreadable run cap (``0.0``) is a zero allowance.
+    # The wire's unbounded 0 comes from None; a resolved 0.0 is a finite zero allowance.
     configured_limit = resolve_total_budget_usd()
     drive_root = request_drive_root(request)
-    from ouroboros.server_liveness import job_facts
-
     jobs = job_facts(drive_root)  # one indexed read that never waits: the published ``boot.jobs``
-    accounting_available = True
-    try:
-        # The writer's slim snapshot (totals, marker, OpenRouter bucket): this response
-        # serializes ``physical_calls`` and scalar accounting fields only, so the five
-        # grouped axes of ``usage_breakdown`` would be rendered per poll and thrown away.
-        # Its private provenance keys stay off the wire even when the unbounded-budget
-        # branch reuses the mapping directly as its accounting projection.
-        # /api/state is polled: both reads are display reads (a short wait, then the
-        # accounting is reported unavailable) instead of parking this worker thread.
-        breakdown = {
-            key: value
-            for key, value in usage_writer_snapshot(drive_root, allow_stale=True).items()
-            if not str(key).startswith("_")
-        }
-        # include_roots=False: /api/state serializes named scalars only, so the
-        # per-root map would be built per poll and thrown away (O(N×roots) work
-        # with zero readers on this path). The slim projection still carries
-        # limit_usd/remaining_known_usd for the evolution budget snapshot below.
-        accounting = (
-            usage_projection(drive_root, global_limit_usd=configured_limit, include_roots=False, allow_stale=True)
-            if configured_limit is not None
-            else dict(breakdown)
-        )
-    except Exception:
-        log.exception("Physical-attempt accounting unavailable for /api/state")
-        accounting_available = False
-        breakdown, accounting = {}, {}
+    accounting_available, breakdown, accounting, evolution_state = _state_costs(drive_root, configured_limit)
+    evolution_pause_unconfirmed = evolution_state.pop("_pause_unconfirmed", False)
     # Compatibility header/bar shows the dispatch authority's own number: KNOWN
     # spend (settled: confirmed + estimated, #1487). Reservations and unresolved
     # upper bounds stay separately visible in the accounting block.
     spent = float(accounting.get("settled_usd") or 0.0) if accounting_available else None
-    # De-triplication: hand the evolution snapshot the projection this request
-    # already computed, so budget_remaining does not replay the ledger again —
-    # but ONLY when this request's drive root IS the supervisor's root and the
-    # computation SUCCEEDED. A failed computation passes nothing, so the
-    # snapshot computes (and fails) itself and the "accounting unavailable =>
-    # evolution paused" disclosure keeps coming from its own strict attempt.
-    budget_projection = None
-    if accounting_available and configured_limit is not None:
-        try:
-            from supervisor import state as supervisor_state
-
-            if (
-                pathlib.Path(supervisor_state.DRIVE_ROOT).resolve(strict=False)
-                == pathlib.Path(drive_root).resolve(strict=False)
-            ):
-                budget_projection = accounting
-        except Exception:
-            budget_projection = None
-    evolution_state = _evolution_state_public(
-        get_evolution_status_snapshot(budget_projection=budget_projection)
-        if budget_projection is not None
-        else get_evolution_status_snapshot()
-    )
     activity_availability = {"complete": True, "explained": False}  # what each means: ``_gap``
     task_bindings = _task_bindings_safe(request, availability=activity_availability)
     bindings_complete = activity_availability["complete"]
@@ -398,9 +375,10 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "active_direct_turns": [row for row in direct_turns if row.get("kind") != "presence"],
         "active_chat_activities": activities,
         "active_chat_activities_complete": census_complete,
-        # Post-probe reads can fail independently of their revision; their reuse witness stays off the wire.
+        # A failed Evolution read does not become reusable just because the independent census succeeded.
         "census_reusable": (publication.get("reusable", False) and activity_availability["complete"]
-                            and not close_unconfirmed and accounting_available),
+                            and not close_unconfirmed and accounting_available and not evolution_pause_unconfirmed
+                            and evolution_state.get("cost_accounting_status") != "unavailable"),
         "park_clock_range": (max((limit for limit in park_limits if limit <= observed_at), default=None),
                              min((limit for limit in park_limits if limit > observed_at), default=None)),
         "panic_recovery": panic_recovery,
