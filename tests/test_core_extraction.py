@@ -201,8 +201,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # set-aside position at its strongest, when to wait, V13, one card for a shared cause and an applicable answer
     # already in view (owner 15.11), the closing duty and the Presence line (#2811); action gains what ask and close
     # do, wait_for_answer the wait mechanics and late answers; 0 structure drift (22e79504... before).
+    # Rolled for #5761: only the escalate.request_id description changed (aa39f275... before).
+    # The key deduplicates root cards. Check delivery before resending mail to a parent.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "aa39f275fc69bc2bb30e8c74fd5da423a73ecfccce0c6ff08acfc3ed470a89b5"
+        "bf875031961eace537161b3f3620b24d90268defd94658c04db4936ac5284c69"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
