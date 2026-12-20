@@ -20,7 +20,7 @@ from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
 from ouroboros.chronicle_store import ChronicleStore, PublishResult, capture, source_time_span, verify_quotes
-from ouroboros.chronicle_task_coverage import task_rows
+from ouroboros.chronicle_task_coverage import selected_tasks, task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
 from ouroboros.memory_coverage import STREAM_ORDER, RowEntry, reader_ends
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -352,7 +352,7 @@ def _select_coverage(root: Path, room: str, lineage: Dict[str, Any], *, from_add
         raise ValueError(f"covers resolve to no {'open ' if mode in ('open_to', 'conversation') else ''}row of "
                          f"{'the conversation of ' if mode == 'conversation' else ''}room {room}")
     tasks = list(dict.fromkeys([str(row.get("task_id")) for _a, row, _p in rows if row.get("task_id")]
-                               + (list(request.get("task_ids") or []))))
+                               + list(selected_tasks(request.get("task_ids") or ()))))
     store = _existing_store(root)
     notes: List[str] = []
     for each in (rooms or {room: ()}) if store is not None else ():  # a task's notes go with its rows, in their room

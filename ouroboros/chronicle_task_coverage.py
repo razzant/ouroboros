@@ -14,6 +14,11 @@ from typing import Any, Iterable, Optional
 from ouroboros import chat_chain
 
 
+def selected_tasks(task_ids: Iterable[Any]) -> tuple[str, ...]:
+    """Interpret a task selector without changing its recorded request."""
+    return tuple(dict.fromkeys(str(task).strip() for task in task_ids if str(task or "").strip()))
+
+
 def task_rows(root: Path, room: str, task_ids: Iterable[Any]) -> list:
     """``(address, row, pos)`` of the tasks' rows (own, parent or root lineage) and the owner words bound to them, in
     stream order. An empty selection never comes from unreadable history: the task read refuses an unimported range."""
@@ -22,7 +27,7 @@ def task_rows(root: Path, room: str, task_ids: Iterable[Any]) -> list:
     from ouroboros.project_dialogue import owner_message_ref_is_valid
     from ouroboros.projects_registry import project_task_bindings  # D15->D17 is lazy-only
 
-    wanted = {str(task).strip() for task in task_ids if str(task or "").strip()}
+    wanted = set(selected_tasks(task_ids))
     if not wanted:
         raise ValueError("covers.task_ids names at least one task")
     upper = ds.stream_end(root, "chat")  # one bound for the task rows and their owner words

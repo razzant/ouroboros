@@ -826,24 +826,37 @@ def test_a_selector_naming_no_room_yields_a_copy_only_where_its_writers_room_may
     assert journal.log_path.read_bytes() == before
 
 
-@pytest.mark.parametrize('legacy', [False, True], ids=['new', 'legacy'])
-@pytest.mark.parametrize('related', [True, False], ids=['one-conversation', 'two-conversations'])
-def test_a_place_telling_distinguishes_a_room_range_from_a_conversation(tmp_path, monkeypatch, legacy, related):
+def _place_row(conversation, thread, minute, text):
     from ouroboros.presence_bindings import conversation_key
     from ouroboros.presence_runner import presence_chat_id
 
-    def row(conversation, thread, minute, text):
-        transport = dict(provider='github', account_id='me', conversation_id=conversation, thread_id=thread,
-                         actor={'platform_actor_id': 'u7'})
-        room = presence_chat_id(conversation_key('github', 'me', conversation, thread))
-        return _row(minute, text, chat_id=room, source='presence:github', transport=transport)
+    transport = dict(provider='github', account_id='me', conversation_id=conversation, thread_id=thread,
+                     actor={'platform_actor_id': 'u7'})
+    room = presence_chat_id(conversation_key('github', 'me', conversation, thread))
+    return _row(minute, text, chat_id=room, source='presence:github', transport=transport)
 
+
+def _omit_new_copy_pins(monkeypatch):
+    publish = ChronicleStore.publish_telling
+
+    def without_pins(self, **kwargs):
+        for bounds in kwargs['scope'].get('rooms', {}).values():
+            bounds.pop('copies', None)
+        return publish(self, **kwargs)
+
+    monkeypatch.setattr(ChronicleStore, 'publish_telling', without_pins)
+
+
+@pytest.mark.parametrize('case', ['new', 'legacy', 'legacy-revised'])
+@pytest.mark.parametrize('related', [True, False], ids=['one-conversation', 'two-conversations'])
+def test_a_place_telling_distinguishes_a_room_range_from_a_conversation(tmp_path, monkeypatch, case, related):
+    legacy = case.startswith('legacy')
     conversation = 'repo.1' if related else 'repo.2'
-    opening, start, end = (row('repo.1', 'a', minute, text) for minute, text in (
+    opening, start, end = (_place_row('repo.1', 'a', minute, text) for minute, text in (
         (1, 'Opening in A.'), (4, 'Start of the room range.'), (6, 'End of the room range.')))
-    first = row(conversation, 'b', 2, 'One message with two stored occurrences.')
-    closing = row(conversation, 'b', 7, 'Separate closing.')
-    anchor = first if related else row(conversation, 'q', 3, 'Bound of the other conversation.')
+    first = _place_row(conversation, 'b', 2, 'One message with two stored occurrences.')
+    closing = _place_row(conversation, 'b', 7, 'Separate closing.')
+    anchor = first if related else _place_row(conversation, 'q', 3, 'Bound of the other conversation.')
     rows = [opening, first, *([] if related else [anchor]), start, dict(first), end, closing]
     store = _stored(tmp_path, *rows)
     a, b = str(opening['chat_id']), str(first['chat_id'])
@@ -859,16 +872,9 @@ def test_a_place_telling_distinguishes_a_room_range_from_a_conversation(tmp_path
         if pos != len(rows) - 3:
             _credit(writer, row=message)
     if legacy:
-        publish = store.publish_telling
-
-        def without_pins(**kwargs):  # the earlier format kept the scope and its rows, not the chosen copies
-            for bounds in kwargs['scope']['rooms'].values():
-                bounds.pop('copies', None)
-            return publish(**kwargs)
-
         from ouroboros.tools.chronicle_telling import write_telling
 
-        monkeypatch.setattr(store, 'publish_telling', without_pins)
+        _omit_new_copy_pins(monkeypatch)
         saved = json.loads(write_telling(writer, tmp_path, store, _author('place'),
                                          {'text': 'A retained Place telling.', 'room_id': a, 'over': over}))
         assert saved['ok'], saved
@@ -876,6 +882,9 @@ def test_a_place_telling_distinguishes_a_room_range_from_a_conversation(tmp_path
         saved = _write(writer, 'telling', room_id=a, over=over)
     record = store.get(saved['node_id'])
     assert record['over']['scope']['stream_span'] == [0, len(rows) - 1], record['over']
+    if case == 'legacy-revised':
+        dialogue_store.revise_text(tmp_path, 'chat', dialogue_positions.row_at_position(tmp_path, 1).seq,
+                                   'The first occurrence was edited after the telling.')
     before = store.log_path.read_bytes()
     reader = _context(tmp_path, task='reader03', room=b)
     listing = _memory_read(reader, node_id=saved['node_id'], members=True)
@@ -886,6 +895,75 @@ def test_a_place_telling_distinguishes_a_room_range_from_a_conversation(tmp_path
     copies = record['over']['scope']['rooms'][b].get('copies', {})
     assert copies == ({} if legacy else {chat_chain.source_row_id(first): 1})
     assert store.log_path.read_bytes() == before
+
+
+@pytest.mark.parametrize('case', ['new', 'legacy', 'one-room'])
+def test_plain_place_ranges_keep_the_first_copy_the_writer_took(tmp_path, monkeypatch, case):
+    a0, b0, x, a1, a2, b3 = (_place_row('repo.1', thread, minute, text) for thread, minute, text in (
+        ('a', 1, 'Opening in A.'), ('b', 2, 'Opening in B.'), ('b', 3, 'Stored twice.'),
+        ('a', 4, 'First in A.'), ('a', 6, 'Last in A.'), ('b', 7, 'Closing in B.')))
+    store = _stored(tmp_path, a0, b0, x, a1, dict(x), a2, b3)
+    a, b = str(a0['chat_id']), str(b0['chat_id'])
+    home = b if case == 'one-room' else a
+    writer = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=_WORK, current_chat_id=int(home),
+                         task_metadata={'focus': {'place_id': 'place01', 'room_chat_id': b}})
+    over = [{'room_id': b, 'from': _address(b0), 'to': _address(x)},
+            {'room_id': b, 'from': _address(b3), 'to': _address(b3)}]
+    if case != 'one-room':
+        over.insert(0, {'from': _address(a1), 'to': _address(a2)})
+        for row in (a1, a2):
+            _credit(writer, row=row)
+    for row in (b0, x, b3):
+        _credit(writer, row=row)
+    if case == 'legacy':
+        _omit_new_copy_pins(monkeypatch)
+    node = _write(writer, 'telling', room_id=home, over=over)['node_id']
+    saved = store.get(node)['over']
+    sha = chat_chain.source_row_id
+    assert saved['request'] == over
+    assert saved['rooms'][b] == [sha(b0), sha(x), sha(b3)]
+    before = store.log_path.read_bytes()
+    reader = _context(tmp_path, task='reader03', room=b)
+    listing = _memory_read(reader, node_id=node, members=True)
+    for room, first, last in _ROW_ARGS.findall(listing):
+        _follow(reader, room, first, last)
+    read = memory_reading.record_of(reader)['rooms'][b]['read']
+    missing = int(case == 'legacy')
+    assert {pos for pos in range(7) if memory_reading.inside(read, pos)} == ({1, 6} if missing else {1, 2, 6}), listing
+    assert f'room:{b} 3 recorded, {3 - missing} found, {missing} missing' in listing, listing
+    assert saved['scope']['rooms'][b].get('copies', {}) == ({sha(x): 2} if case == 'new' else {})
+    assert store.log_path.read_bytes() == before
+
+
+@pytest.mark.parametrize('case', ['retained-conversation', 'retained-range', 'new-open-to'])
+def test_conversation_sources_do_not_take_a_copy_before_the_legacy_frontier(tmp_path, monkeypatch, case):
+    opening, repeated, closing = (_row(minute, text) for minute, text in (
+        (1, 'Before the frontier.'), (2, 'Both sides of the frontier.'), (3, 'After the frontier.')))
+    journal = _stored(tmp_path, opening, repeated, dict(repeated), closing)
+    assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 2}}).ok
+    writer = _context(tmp_path, task=_WORK)
+    addr0, addr3 = _address(opening), _address(closing)
+    _follow(writer, _ROOM, addr0, addr3)  # both copies are readable; the selector must decide
+    chosen = {'room_id': _ROOM, 'to': addr3}
+    if case == 'retained-conversation':
+        chosen['conversation'] = True
+    elif case == 'retained-range':
+        chosen['from'] = addr0
+    if case.startswith('retained'):
+        _omit_new_copy_pins(monkeypatch)
+    node = _write(writer, 'telling', over=[chosen, {'room_id': _ROOM, 'from': addr0, 'to': addr0}])['node_id']
+    record = journal.get(node)
+    saved = record['over']
+    assert saved['scope']['stream_span'] == [0, 3]  # the legacy span alone cannot distinguish the copies
+    assert saved['request'][0] == chosen
+    before = journal.log_path.read_bytes()
+    follower = _context(tmp_path, task='reader03')
+    listing = _memory_read(follower, node_id=node, members=True)
+    _, read = _follow_all(follower, listing)
+    assert {pos for pos in range(4) if memory_reading.inside(read, pos)} == (
+        {0, 1, 3} if case == 'retained-range' else {0, 2, 3}), listing
+    assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    assert journal.log_path.read_bytes() == before
 
 
 @pytest.mark.parametrize('who', ['own', 'unknown', 'foreign'])

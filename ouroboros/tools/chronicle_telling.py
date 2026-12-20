@@ -37,6 +37,7 @@ from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_recei
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.memory_view_telling import UNKNOWN_KEY
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
+from ouroboros.chronicle_task_coverage import selected_tasks
 from ouroboros.dialogue_provenance import owner_speech, row_class
 from ouroboros.memory_reading import read_revision, record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
@@ -199,15 +200,15 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
                           for room, held in bounded.items()}} if entries else {})}
 
 
-def _pinned(selectors: List[Dict[str, Any]], entries: List[Entry], filed: Mapping[Any, Any]) -> set:
-    """Name a selected copy when a mixed request's historical scope may not decide it. Conversation selectors can
-    cover several rooms; a task can hold owner words through a binding. Reuse ``first_copies``' slots: an extra row
-    can be a rival copy, or another text at the same time."""
-    conversations = any(selector.get("conversation") for selector in selectors)
-    if len(selectors) < 2 or not conversations and all(selector.get("task_ids") is None for selector in selectors):
+def _pinned(selectors: List[Dict[str, Any]], entries: List[Entry], filed: Mapping[Any, Any], *,
+            mixed_rooms: bool) -> set:
+    """Name a selected copy whose historical scope, open membership or task binding might be lost. Reuse
+    ``first_copies``' slots: an extra row in a slot can be a rival copy or another text at the same time."""
+    wide = mixed_rooms or any(selector.get("to") and not selector.get("from") for selector in selectors)
+    if len(selectors) < 2 or not wide and all(selector.get("task_ids") is None for selector in selectors):
         return set()
     here = Counter(chat_chain.row_slot(row) for row in {pos: row for _address, row, pos in entries}.values())
-    return {entry[0]["row_sha256"] for entry in entries if (conversations or entry[1].get("direction") == "in")
+    return {entry[0]["row_sha256"] for entry in entries if (wide or entry[1].get("direction") == "in")
             and len(filed.get(slot := chat_chain.row_slot(entry[1]), ())) > here[slot]}
 
 
@@ -247,6 +248,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     picked: Dict[Tuple[str, str], Dict[int, Entry]] = {}  # room and digest -> selected physical copies
     notes: Dict[Tuple[str, str], None] = {}
     selected: Dict[str, set[str]] = {}  # a running task protects its opening in every room
+    asked_rooms: set[str] = set()
     for selector in selectors:
         room = _room(ctx, root, selector.get("room_id"))
         try:
@@ -262,7 +264,9 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                                                  "why": str(exc)})
             continue
         where = {str(ref): str(each) for each, refs in (covers.get("rooms") or {}).items() for ref in refs}
-        tasks = {str(task) for task in selector.get("task_ids") or ()}
+        if occurrences:
+            asked_rooms.add(room)
+        tasks = selected_tasks(selector.get("task_ids") or ())
         for entry in occurrences:
             ref = entry[0]["row_sha256"]
             key = where.get(ref, room), ref
@@ -413,7 +417,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
         scope=_scope(root, rooms_out, taken, held_records, bounded, first,
                      {ref for (_room, ref), copies in picked.items() if len(copies) > 1}
-                     | _pinned(selectors, entries, memo.get("slots", {}))),
+                     | _pinned(selectors, entries, memo.get("slots", {}), mixed_rooms=len(asked_rooms) > 1)),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
         metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries),
                   "terminal_after_pos": ends, **chronicle_lead_metadata()})

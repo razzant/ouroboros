@@ -571,17 +571,11 @@ class _Sealed(NamedTuple):
 
 
 def _page_edge(root: Path, address: Mapping[str, Any], span: Any) -> Tuple[Optional[int], bool, bool]:
-    """Recover an original range edge, without resolving its old digest to a later copy: ``(its coordinate or None,
-    whether its hint names rows of its slot, whether the span alone chose it among several)``.
-
-    A text revision preserves the row's coordinate and address metadata. An edge with a different digest must
-    still name that slot and fall within the saved edge ordinals (legacy) or ordinal extrema. This corroborates
-    the fence only: the current text still needs its recorded full digest to count. Ambiguous hints prove no edge,
-    and a hint that names rows of its slot yet proves none leaves its address to whichever copy answers it. The span
-    can name another copy than the write read: the fallback writer's positions came from its segment.
-    """
+    """Recover a range edge as (coordinate or None, hint names its slot, span chose among several).
+    Revisions keep coordinates and metadata: a differing digest must match its slot and the saved ordinal span to
+    corroborate a fence, never membership. Ambiguous hints leave address resolution to another copy. The fallback
+    writer recorded its segment's positions, which can differ from the copies it read."""
     from ouroboros import dialogue_positions, dialogue_store  # D15->D17 is lazy-only
-
     hint = address.get("hint") if isinstance(address.get("hint"), Mapping) else {}
     if type(seq := hint.get("seq")) is int:
         rows = dialogue_store.rows_at(root, "chat", [seq]).values()
@@ -605,10 +599,9 @@ def _page_edge(root: Path, address: Mapping[str, Any], span: Any) -> Tuple[Optio
 
 def _page_window(root: Path, covers: Mapping[str, Any], wanted: set
                  ) -> Tuple[Optional[Tuple[int, int]], bool, Tuple[Optional[int], Optional[int]], Tuple[bool, bool]]:
-    """Physical bounds of a range or open_to page, whether a read between its edges fences it (not when an edge's
-    hint names rows of its slot yet proves none, ``_page_edge``), the coordinates of the edges it does prove, which a
-    search of the room keeps (none of two reversed ones), and whether the span alone chose each of the two. An old
-    ordinal span can clip or reverse that window."""
+    """Return a physical window, whether resolved bounds fence it, individually proven edges (discard two reversed
+    ones), and whether the span alone picked each edge. A disputed hint prevents a resolved fence (``_page_edge``);
+    old ordinal spans may clip or reverse physical bounds."""
     first, last = covers.get("first"), covers.get("last")
     edges = (first,) if first == last else (first, last)
     proved = [_page_edge(root, edge, covers.get("stream_span"))
@@ -687,10 +680,9 @@ def _earliest(root: Path, whole: Dict[str, Any], row: Mapping[str, Any], seq: fl
 
 
 def _intervals(root: Path, room: str, asked: List[tuple], known: Dict[str, Any], whole: Dict[str, Any]) -> List[tuple]:
-    """Each selector of ``asked`` as ``(low, high, surely_low, surely_high)``: the coordinates it may have held and those it surely held,
-    unbounded at an open edge. An edge stood where it resolves (``chat_chain._bound``, each distinct one once: ``known``, seeded from rows
-    read), or from its ``_earliest`` on; one that no longer resolves, anywhere: edges whose places cannot meet surely held nothing. A range
-    surely held what lies between its last edge's earliest place and the latest place either edge may have had."""
+    """Possible and certain coordinate intervals. Open edges are unbounded. Each bound resolves once (``known``,
+    seeded from rows read), then may move back via ``_earliest``; a missing bound could be anywhere. Reversed edges
+    prove nothing. The certain interval runs from the latest possible start to the earliest possible end."""
     def at(edge: Any, where: Optional[str], end: float) -> Tuple[float, float]:
         if not edge:  # an empty edge is open, as its writer read it
             return end, end
@@ -727,13 +719,17 @@ def _unseen(root: Path, entries: List[memory_inventory.Entry], matched: List[mem
 
 
 def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals: List[tuple], at: Mapping[int, int],
-            read: Optional[Tuple[int, int]], present: set, unseen: set) -> Optional[memory_inventory.Entry]:
+            read: Optional[Tuple[int, int]], present: set, frontier: int, earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
     """The first selector that held a copy yielded it. Unproved room selectors share the writer's default room;
     a conversation can hold a copy even if those selectors could not. Different possible choices leave a gap."""
     sha, room_taken = copies[0][0]["row_sha256"], False
     read, below, deferred, task_copies = read if sha in unseen else None, sha not in present, [], set()
-    for (_low, _high, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
-        inside = [entry for entry in copies if low <= at[entry[2]] <= high and (tasks is None or _holds(tasks, entry[1]) is not False)]
+    for (_start, _end, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
+        floor = frontier if conversation else 0  # legacy ordinary {to} selected open digests, not only open copies
+        if (before := earlier.get(sha)) and (before[1] is None or before[1] >= floor) and low <= before[0] <= high:
+            return None  # a possibly revised earlier occurrence could already have met this selector
+        inside = [entry for entry in copies if entry[2] >= floor and low <= at[entry[2]] <= high
+                  and (tasks is None or _holds(tasks, entry[1]) is not False)]
         stream = conversation or tasks is not None
         if read is not None and (tasks is None or inside) and (  # a task selector holding none here holds none at all
                 below and low < read[0] or (stream or not inside) and high > read[1]):
@@ -778,8 +774,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
     contested (``_page_window``). Recover outside tentative bounds only up to proven edges; a span-chosen edge
     can reach its requested bound (``_reaching``). Row addresses read the first identical copy still present;
     ``_choose`` uses the original selectors for unpinned copies. For clipped or reversed legacy bounds, recover
-    by the saved ordinal span or search the room once per answer; a matching digest alone cannot prove its copy.
-    """
+    by the saved ordinal span or search the room once per answer; a matching digest alone cannot prove its copy."""
     first, last, named = _bounds(record, room)
     span, gaps = _recorded_span(record), set()
     covers = record.get("covers") or {}
@@ -822,8 +817,15 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                     slots = whole["(first copies)"]["slots"]
                     unseen = {a["row_sha256"] for a, row, _ in matched if gaps or ROW_SHA_KEY in row
                               or not (seqs := slots.get(chat_chain.row_slot(row))) or not kept.issuperset(seqs)}
+                frontier = legacy_frontier(store).get("pos") if any(selector[2] for selector in asked) else None
+                moved = {sha: seq for a, row, pos in matched if (sha := a["row_sha256"]) in unseen and sha not in named_here
+                         and (seq := _earliest(root, whole, row, at[pos], kept)) < at[pos]}
+                positions = ({a["hint"].get("seq"): pos for a, _, pos in entries if span is None or span[0] <= pos <= span[1]}
+                             if moved else {})
+                earlier = {sha: (seq, positions.get(seq)) for sha, seq in moved.items() if not settled or seq in positions}
                 choice = (asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
-                          {entry[0]["row_sha256"] for entry in matched if entry[2] in firsts}, unseen)
+                          {entry[0]["row_sha256"] for entry in matched if entry[2] in firsts},
+                          frontier if type(frontier) is int else 0, earlier, unseen)
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
         return (*_taken(matched, firsts, named_here, settled, choice), firsts)
 
@@ -867,11 +869,8 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
 
 def _taken(matched: List[memory_inventory.Entry], first: set, named: Mapping[str, int], settled: bool,
            choice: Optional[tuple] = None) -> Tuple[List[memory_inventory.Entry], Dict[str, List[int]]]:
-    """``(members, copies)``: of the copies of each recorded digest ``matched`` holds (in stored order), the one the
-    record took: the copy it names (``named``: a newer record's ``copies``, never another in its place), else the one
-    its saved request took (``choice``: ``_choose``'s facts) where a read holds another copy or not the first, else
-    the copy its row address reads back (``first``), else, once the read settles it (fenced, or the last one), the
-    earliest found; ``copies``, the other copies found, by why no reader here returns them."""
+    """Keep stored order. Per digest, honor an explicit pin even if missing, else reapply the request if contested,
+    else take the first readable copy (earliest found on a settled read). Group other copies by why they stay out."""
     found: Dict[str, List[memory_inventory.Entry]] = {}
     for entry in matched:
         found.setdefault(entry[0]["row_sha256"], []).append(entry)

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from ouroboros import chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, publish_covered_page
@@ -450,12 +452,13 @@ def test_a_humans_answer_that_carries_the_works_id_is_not_the_works_own_row(tmp_
     assert rest["ok"] and store.get(rest["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(answer), sha(typed)]}
 
 
-def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_work_as_its_page_does(tmp_path):
+@pytest.mark.parametrize("running_id", ["run00001", " run00001 "], ids=["exact", "padded"])
+def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_work_as_its_page_does(tmp_path, running_id):
     """The opening a running work was given carries no task of its own: a ``task_ids`` selector finds it through the
     work's binding. A delegated helper that read it still leaves it open, by telling as by page, and both say
     running work; the helper takes the finished work's rows and its opening, and the running root closes its own."""
+    from tests._bindings import _owner_ref
     from tests._store_shared import seed_result
-    from tests.test_memory_page_coverage import _owner_ref
 
     _install(tmp_path)
     store = ChronicleStore(tmp_path)
@@ -469,7 +472,7 @@ def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_w
     seed_result(tmp_path, "done0001", {"status": "completed"})
     kid = ctx_for(tmp_path, "kid00001", meta={**CHILD, "parent_task_id": "run00001", "root_task_id": "run00001"})
     read_rows(kid, 1, opening, weighed)  # it read every row: the read floor is not what keeps the opening open
-    told = tell(kid, text="What the two works did.", over=[{"task_ids": ["run00001"]}, {"task_ids": ["done0001"]}])
+    told = tell(kid, text="What the two works did.", over=[{"task_ids": [running_id]}, {"task_ids": ["done0001"]}])
     assert told["ok"] and told["rows"] == 2, told
     assert store.get(told["node_id"])["over"]["rooms"] == {"1": [sha(asked), sha(weighed)]}  # the finished work's, opening too
     [running] = told["left"]["running"]
@@ -478,13 +481,15 @@ def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_w
     # One rule for both writers: under one selector that names running work, a row without a task of its own is
     # running work for the telling exactly as for the page.
     assert store.decide(told["node_id"], False, shared.MIND, "to compare with its page").ok
-    both = {"task_ids": ["run00001", "done0001"]}
+    both = {"task_ids": [running_id, "done0001"]}
     again = tell(kid, text="The two works, by one selector.", over=[both])
     assert again["ok"] and store.get(again["node_id"])["over"]["rooms"] == {"1": [sha(weighed)]}
+    assert store.get(again["node_id"])["over"]["request"] == [both]
     assert [(item["count"], item["from"], item["to"]) for item in again["left"]["running"]] == [(3, _addr(opening), _addr(asked))]
     assert store.decide(again["node_id"], False, shared.MIND, "to compare with its page").ok
     page = json.loads(_chronicle_write(kid, kind="page", text="The two works, by one selector.", covers=both))
     assert page["ok"] and [ref for ref in store.get(page["node_id"])["covers"]["rows"]] == [sha(weighed)]
+    assert store.get(page["node_id"])["covers"]["request"] == both
     assert store.get(page["node_id"])["metadata"]["coverage_facts"]["left_open"]["running work"]["count"] == 3
     assert store.decide(page["node_id"], False, shared.MIND, "compared").ok
     # A page over the running work's one row alone, which the helper read: refused, and the refusal does not say the

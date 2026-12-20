@@ -85,11 +85,12 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     from ouroboros.task_store import task_facts
 
     from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.chronicle_task_coverage import selected_tasks
 
     rooms = {sha: str(each) for each, refs in (covers.get("rooms") or {}).items() for sha in refs}
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if rows or notes else set()
-    named = set((covers.get("request") or {}).get("task_ids") or ()) & busy
+    named = busy.intersection(selected_tasks((covers.get("request") or {}).get("task_ids") or ()))
     projects = _project_chats(root)
     classified = []
     for entry in rows:
@@ -187,11 +188,12 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     first and last address and their reader ranges by room; the notes left by id. Nothing kept raises ``NotShown``."""
     from ouroboros import chat_chain
     from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.chronicle_task_coverage import selected_tasks
     from ouroboros.task_store import task_facts
 
     rooms = {sha: str(each) for each, refs in (covers.get("rooms") or {}).items() for sha in refs}
     placed = [(rooms.get(entry[0]["row_sha256"], str(room)), entry) for entry in rows]
-    asked = [str(task) for task in (covers.get("request") or {}).get("task_ids") or ()]
+    asked = selected_tasks((covers.get("request") or {}).get("task_ids") or ())
     groups = sort_rows(root, record, author, placed, lineage, opening,
                        selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
     named = {id(entry): name for name, items in groups.items() for _room, entry in items}
