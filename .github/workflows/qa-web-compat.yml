@@ -91,7 +91,7 @@ jobs:
       - name: Sync this checkout's locked dependencies
         shell: pwsh
         run: |
-          $basePython = (Get-Command python -CommandType Application).Source
+          $basePython = (Resolve-Path -LiteralPath (Join-Path $env:pythonLocation 'python.exe')).ProviderPath
           uv sync --locked --extra browser --group dev --no-install-project --python $basePython
 
       - name: Verify the x64 interpreter and actual imports against the runtime lock
