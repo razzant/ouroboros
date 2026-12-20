@@ -2805,21 +2805,23 @@ does not erase the earlier failure, and a comparison without a verdict is
 unconfirmed, not a proven mismatch. On replay, recorded call times place the
 evidence row before its diagnostics; a missing start permits only an
 observed-time or legacy carrier fallback, not a reconstructed first call. Wait
-end and operation settlement are independent: late success retires the
-provisional timeout notice but keeps “wait ended” in the evidence row, and late
-failure keeps its operation error, in either arrival order. A historical start
+end and operation settlement are independent: settlement retires the
+provisional notice; either the journal or the host can attest “wait ended” on
+the evidence row. A late failure keeps its error in either arrival order. A historical start
 alone means outcome unknown, never Running or Failed.
 `web/modules/chat_activity.js::toolEvidenceView` builds the row live and on
 replay. Host invocation IDs join start/wait/settlement; legacy observations
 without sufficient identity stay separate even with matching names and
 arguments. Host metrics fill absent counts field by field; canonical
-per-invocation evidence reconstructs later settlements on history/reconnect
-without resurrecting frozen wait errors. Reads are bounded and carry coverage;
-absent evidence is no proof of success. Start-only (live or legacy) and
-incomplete replay evidence keep a known aggregate error; only complete
-settlement evidence can replace an earlier wait error. Typed tool evidence after
-task terminal updates counts and diagnostics on root and child cards, keeping
-the terminal task phase and controls. The row keeps its live position; history
+per-invocation evidence reconstructs later settlements on history/reconnect.
+Reads are bounded and carry coverage; absent evidence is no proof of success.
+The row and compact line retire a counted wait error on success of the exact
+invocation named in the attempt's `wait_ended_invocation_ids` (inherited calls
+too; `[]` names none). With a complete journal matching the count, all settled,
+the row also discounts superseded host errors and, for older counts without
+that field, successful waits. A numbered attempt's compact line keeps those counts. Typed tool evidence after task
+terminal updates counts and diagnostics on root and child cards, keeping the
+terminal task phase and controls. The row keeps its live position; history
 admits carrier evidence before summaries, progress or references choose their
 presentation. Block presence is consistent across reload and reconnect. A moved
 work lives in its Project, its Main card the work's portal ("Work portal").

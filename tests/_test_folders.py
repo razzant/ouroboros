@@ -176,6 +176,9 @@ def number_once(config) -> None:
     pytest numbers a folder from what the basetemp still holds. With passed tests' folders gone, the
     next test of that name would get the same path, and process-global state keyed by path
     (``install_identity``, ``store``, ``queue_observation``) would take it for the earlier test's.
+    Names that differ only by case are one folder on a case-insensitive volume (Windows, macOS by
+    default), so they share one count: ids such as ``You've`` and ``YOU'VE``, cut to pytest's 30
+    characters, would otherwise both take number 0 while the first folder still waits for release.
     """
     factory, spent = config._tmp_path_factory, collections.Counter()
     mktemp = factory.mktemp
@@ -183,8 +186,9 @@ def number_once(config) -> None:
     def numbered_once(basename, numbered=True):
         if not numbered:
             return mktemp(basename, numbered=False)
-        spent[basename] += 1
-        return mktemp(f"{basename}{spent[basename] - 1}", numbered=False)
+        key = basename.casefold()
+        spent[key] += 1
+        return mktemp(f"{basename}{spent[key] - 1}", numbered=False)
 
     factory.mktemp = numbered_once
 

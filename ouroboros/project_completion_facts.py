@@ -813,6 +813,8 @@ def copy_task_summary_metadata(rec: dict, entry: dict) -> None:
             rec[key] = None if entry[key] is None else int(entry[key])
     if "tool_call_counts" in entry:
         rec["tool_call_counts"] = dict(entry["tool_call_counts"]) if isinstance(entry["tool_call_counts"], dict) else None
+    if isinstance(entry.get("wait_ended_invocation_ids"), list):  # which counted errors were waits (task_tool_metrics)
+        rec["wait_ended_invocation_ids"] = [str(item) for item in entry["wait_ended_invocation_ids"]]
     # The row's own direct-turn fact (pruned-result fallback; the persisted
     # result overrides it) and the typed routing action as `addressing_only`.
     if "_is_direct_chat" in entry:

@@ -812,8 +812,12 @@ def test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action
             save = page.get_by_role("button", name="Save outputs Local preview", exact=True)
             for before, after in ((warning, error), (error, success)):
                 expect(before).to_be_visible()
-                # A modal holds the warning's timer while the owner confirms Save outputs.
-                save.click()
+                # A modal holds the warning's timer while the owner confirms Save outputs. The press is the keyboard's:
+                # the page's notices stand at its top corner and can lie over the button (a wider face wraps them
+                # taller), where a pointer waits for them to leave and their time, the unrelated notice's too, runs out
+                # meanwhile.
+                save.focus()
+                page.keyboard.press("Enter")
                 expect(dialog).to_have_accessible_name("Save outputs Local preview")
                 dialog.locator("[data-confirm-ok]").click()
                 expect(after).to_be_visible()

@@ -453,7 +453,9 @@ export function cardMetricFacts(row) {
         .map(key => knownCount(row[key]));
     const journal = Boolean(evidence?.observations?.length || evidence?.legacy?.calls || toolEvidenceIncomplete(evidence?.coverage));
     if (journal || rounds !== null || calls !== null || errors > 0 || Number.isFinite(duration)) {
-        return { evidence, journal, duration, rounds, calls, errors, routing, completion, counts: row.tool_call_counts };
+        // `waits`: which of the counted errors were waits, by invocation (task_tool_metrics); [] means none, absent means unspecified.
+        const waits = Array.isArray(row.wait_ended_invocation_ids) ? row.wait_ended_invocation_ids : undefined;
+        return { evidence, journal, duration, rounds, calls, errors, routing, completion, counts: row.tool_call_counts, waits };
     }
     return null;
 }

@@ -26,6 +26,7 @@ from ouroboros.extension_reconcile_queue import (
 )
 from ouroboros.skill_loader import save_enabled
 
+from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401 (autouse fixture)
 from tests._extension_loader_shared import (
     _prepare_extension,
     extension_tool_answer,

@@ -91,14 +91,16 @@ def _record_pairs(tool: str, invocation_id: str) -> List[Tuple[str, str]]:
 
 def late_watch_fields(exec_result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     """``{"late_watch": ...}`` for a trace entry whose OUTER wait ended, its wait-end manifest
-    persisted (``_make_timeout_result``), else ``{}``: TOOL_TIMEOUT alone is also a handler's
+    persisted (``_make_timeout_result``). An unsaved outer wait gives the census only its
+    invocation, never a delivery address. TOOL_TIMEOUT alone is also a handler's
     own timely report, which has no wait end to pair and nothing left to settle. It reads the
     record this body just wrote; a trace saved earlier keeps the watch it was given then."""
     invocation_id = str(exec_result.get("invocation_id") or "")
     wait_end = (exec_result.get("trace_ref") or {}).get("manifest_ref") or {}
-    if not (_INVOCATION.fullmatch(invocation_id)
-            and wait_end.get("call_id") == record_call_id("tool_timeout", invocation_id)):
+    if not _INVOCATION.fullmatch(invocation_id):
         return {}
+    if wait_end.get("call_id") != record_call_id("tool_timeout", invocation_id):
+        return {"wait_ended_invocation_id": invocation_id} if exec_result.get("wait_ended") is True else {}
     return {"late_watch": {"task_id": str(getattr(ctx, "task_id", "") or ""), "invocation_id": invocation_id,
                            "task_attempt": exec_result.get("task_attempt")}}
 

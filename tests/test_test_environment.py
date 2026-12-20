@@ -1091,6 +1091,20 @@ def test_a_passed_tests_folder_goes_with_its_processes_and_all_others_wait_for_t
     assert f"{len(gone) + 2} released" in result.stdout, result.stdout  # the second cut name and the witness too
 
 
+def test_tmp_path_numbers_stay_spent_across_case_variants(tmp_path):
+    from _pytest.tmpdir import TempPathFactory
+
+    from tests._test_folders import number_once
+
+    factory = TempPathFactory(tmp_path / "base", 3, "all", lambda *args: None, _ispytest=True)
+    number_once(SimpleNamespace(_tmp_path_factory=factory))
+    first = factory.mktemp("test_You_ve")
+    twin = factory.mktemp("test_YOU_VE")  # the first directory is still held
+    first.rmdir()
+    later = factory.mktemp("test_YOU_VE")  # releasing it does not make its number reusable
+    assert len({path.name.casefold() for path in (first, twin, later)}) == 3
+
+
 # ---- #5072: where a bulky gate or launcher-less safe_test root goes on Linux --------------------------------------
 # A synthetic mount table, the mount each directory opens to (``_mount_id``) and its free bytes, so no host decides
 # these; the host's own by ``test_on_this_linux_host_the_choice_follows_the_mounts_serving_each_folder_and_...``.
