@@ -314,8 +314,9 @@ _RECEIPT = b'{"event":"receipt"}\n'
 
 
 def _foreign_append(target, payload: bytes) -> None:
-    """An independent writer's real bytes on the same file: its own append descriptor, nothing shared."""
-    fd = _REAL_OPEN(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    """Append a foreign writer's bytes verbatim through its own descriptor."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    fd = _REAL_OPEN(str(target), flags, 0o644)
     try:
         os.write(fd, payload)
     finally:
