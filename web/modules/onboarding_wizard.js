@@ -32,8 +32,7 @@ import { createStarterSkillsStep, starterDraftHasKey } from './onboarding_starte
 import { createConsciousnessStep } from './onboarding_consciousness.js';
 import { createSummaryStep, subscriptionQuotaNote } from './onboarding_summary.js';
 import { createConnectionsEditor } from './settings_connections.js';
-import { KIMI_CODE } from './kimi_code_preset.js';
-import { KIMI_PAYG } from './kimi_payg_preset.js';
+import { KIMI, KIMI_CODE, kimiRowPlan } from './kimi_code_preset.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from './settings_provider_cards.js';
 import { bindSecretInputs, resetSecretReveals } from './settings_secrets.js';
 import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './settings_policy.js';
@@ -527,7 +526,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function validateBudgetStep() {
         for (const field of BUDGET_FIELDS) {
-            if (quotaOnly() && state[field.stateKey] === '') continue;  // quota pays alone (subscriptions, Kimi keys): a blank limit takes the server's default
+            if (quotaOnly() && state[field.stateKey] === '') continue;  // quota pays alone (subscriptions, Kimi membership keys): a blank limit takes the server's default
             const value = Number(state[field.stateKey]);
             const min = Number(field.min || 0.01);
             if (!Number.isFinite(value) || value < min) return `${field.title || field.label || 'Budget'} must be greater than zero.`;
@@ -771,7 +770,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     ${providerFields(false).map(providerKeyField).join('')}
                 </div>
             <div data-settings-panel="providers">
-                ${providerSettingsCard({ ...compatibleCard, title: 'Custom OpenAI-compatible servers', presets: [KIMI_CODE, KIMI_PAYG],
+                ${providerSettingsCard({ ...compatibleCard, title: 'Custom OpenAI-compatible servers', presets: [KIMI],
                     open: Boolean(state.compatibleBaseUrl || state.legacyCompatibleBaseUrl || state.connections?.length) })}
             </div>
             <details class="wizard-collapse" data-collapse="more-providers" ${moreProvidersOpen ? 'open' : ''}>
@@ -909,7 +908,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function compatibleSources() {
         const connections = apiConnections(draftSettings(), PROVIDER_PROFILES);
         return configuredApiProviders(draftSettings(), PROVIDER_PROFILES)
-            .filter((entry) => entry.id.split('@')[0] === 'openai-compatible' && !connections.some((key) => key.id === entry.id && [KIMI_CODE.profile, KIMI_PAYG.profile].includes(key.profile)));
+            .filter((entry) => entry.id.split('@')[0] === 'openai-compatible' && !connections.some((key) => key.id === entry.id && kimiRowPlan(key)));
     }
 
     function renderCompatibleModelLoader(sources) {

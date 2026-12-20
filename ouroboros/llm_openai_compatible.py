@@ -446,7 +446,7 @@ class _OpenAICompatibleLaneMixin:
 
                     carry_template_effort(kwargs, requested_effort)
             _stage_effort_clamp_disclosure(requested_effort, applied, resolved_model, reason=reason)
-            if temperature is not None and not kimi_code.fixed_temperature(target):
+            if temperature is not None and not kimi_code.withholds_temperature(target, temperature):
                 kwargs["temperature"] = temperature
             if response_format:
                 kwargs["response_format"] = dict(response_format)
@@ -795,8 +795,11 @@ class _OpenAICompatibleLaneMixin:
         if target.get("connection") or usage["provider"] in PROVIDER_KINDS:
             usage["connection"] = str(target.get("connection") or "default")
         usage["resolved_model"] = str(target.get("usage_model") or target.get("resolved_model") or "")
-        terminal = current_wire_candidate()  # the TTL the terminal candidate carried, after any hint repair
-        prompt_cache_ttl = _applied_payload_cache_ttl(terminal.physical_payload()) if terminal is not None else prompt_cache_ttl
+        if "received_prompt_cache_ttl" in target:  # same accepted physical attempt as received_attempt_id
+            prompt_cache_ttl = target["received_prompt_cache_ttl"]
+            usage.pop("prompt_cache_ttl", None)
+        elif (terminal := current_wire_candidate()) is not None:
+            prompt_cache_ttl = _applied_payload_cache_ttl(terminal.physical_payload())
         if prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
             usage["prompt_cache_ttl"] = prompt_cache_ttl
         if usage.get("cost") is None and not usage.get("cost_invalid"):

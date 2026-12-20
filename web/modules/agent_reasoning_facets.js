@@ -6,7 +6,7 @@ import { awayEngine, localSeat } from './agent_computer_field.js';
 import { agentContextRead } from './agent_model_catalog.js';
 import { computerLabel } from './computers.js';
 import { effortLabel } from './effort_levels.js';
-import { kimiEffortKind, kimiLevel } from './kimi_code_preset.js';
+import { kimiEffort } from './kimi_code_preset.js';
 import { writeHtml, writeText } from './kept_rows.js';
 import {
     EFFORT_CHOICES, ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, parseModelSource, compoundSessionEffort, composeSessionTarget, contextSelectorModel,
@@ -168,36 +168,40 @@ export function contextFieldHtml(row, ordinal, state) {
 // The effort facet's mode: the levels of a window (a saved or drafted one), the level a model name carries, or a select.
 const effortMode = (row, view) => (view && (row._uiContextWindow || (view.saved && view.level)) ? 'context'
     : namedRowEffort(row) ? 'named' : 'select');
+// A Kimi key's rules for an API row's model (kimi_code_preset.js `kimiEffort`); none on the local lane, which a
+// ` (local)` suffix names on an agent's route (subagent_runtime.configured_actor_route).
+function kimiRowEffort(row, state) {
+    const target = String(row.route?.target_id || '').trim();
+    if (row.route?.kind !== ROUTE_KIND_API_MODEL || target.endsWith(' (local)')) return null;
+    const { source, model } = parseModelSource(target);
+    return kimiEffort(state?.connections?.find((key) => key.id === source), model);
+}
 function modeKey(row, mode, state) {
     if (mode === 'named') return `named:${namedRowEffort(row)}`;
-    if (mode !== 'select' || row.route?.kind !== ROUTE_KIND_API_MODEL) return mode;
-    const { source, model } = parseModelSource(row.route.target_id);
-    const kind = kimiEffortKind(state?.connections?.find((key) => key.id === source), model);
-    return kind || mode;
+    const effort = mode === 'select' && kimiRowEffort(row, state);
+    return effort ? `kimi:${effort.fixed ? 'fixed' : effort.levels.map((item) => item.tier).join(',')}` : mode;
 }
 
-// Code's own descriptions: www.kimi.com/code/docs/en/third-party-tools/codex.html (2026-12-20).
-function kimiLevels(row, kind) {
-    const levels = kind === 'fixed' ? [] : ['low', 'high', 'max'];
-    const descriptions = { low: 'Light reasoning', high: 'Enhanced reasoning', max: 'Deep reasoning' };
-    const options = [{ value: '', label: kind === 'fixed' ? 'Fixed by the model' : effortDefaultLabel(row) }];
-    for (const value of levels) options.push({ value, label: kind === 'code' ? `${effortLabel(value)} · ${descriptions[value]}` : effortLabel(value) });
-    if (row.effort && !levels.includes(row.effort)) {
-        const effective = effortLabel(kimiLevel(row.effort));
-        const note = kind === 'fixed' ? 'fixed by model' : `sends ${effective}`;
+// Kimi's levels as the server maps them, each stored as the tier that sends it; an older pin stays shown until changed.
+function kimiLevels(row, effort) {
+    const options = [{ value: '', label: effort.fixed ? 'Fixed by the model' : effortDefaultLabel(row) }];
+    for (const { value, tier } of effort.levels) options.push({ value: tier, label: effortLabel(value) });
+    if (row.effort && !effort.levels.some((item) => item.tier === row.effort)) {
+        const sent = effort.level(row.effort);
+        const note = effort.fixed ? 'fixed by model' : sent ? `sends ${effortLabel(sent)}` : 'not offered';
         options.push({ value: row.effort, label: `${effortLabel(row.effort)} (saved; ${note})`, disabled: true });
     }
     return [{ label: '', options }];
 }
 
-function effortControlHtml(row, ordinal, view, mode, key) {
+function effortControlHtml(row, ordinal, view, mode, key, effort) {
     const named = namedRowEffort(row);
     if (mode === 'named') {
         return `<span class="ui-control available-subagent-readonly" data-subagent-effort-named="${escapeHtml(named)}" aria-label="Reasoning effort for Subagent ${ordinal}">${escapeHtml(effortLabel(named))} · in the model name</span>`;
     }
     const attrs = `data-subagent-field="effort" data-testid="agent-model-effort" aria-label="Reasoning effort for Subagent ${ordinal}"`;
     if (mode === 'select' && key !== mode) {
-        return selectHtml(attrs + (key === 'fixed' && !row.effort ? ' disabled' : ''), kimiLevels(row, key), row.effort || '');
+        return selectHtml(attrs + (effort.fixed && !row.effort ? ' disabled' : ''), kimiLevels(row, effort), row.effort || '');
     }
     return mode === 'context' ? selectHtml(`${attrs} data-subagent-context-level${view.levels.length ? '' : ' disabled'}`,
         levelGroups(row, view), row._uiContextWindow ? '' : view.level)
@@ -209,7 +213,7 @@ export function effortFieldHtml(row, ordinal, state, field) {
     const view = contextFacet(row, state), mode = effortMode(row, view);
     const named = mode === 'named' ? ` data-named="${escapeHtml(namedRowEffort(row))}"` : '';
     const key = modeKey(row, mode, state);
-    return field('Reasoning effort', `<span class="available-subagent-effort-facet" data-subagent-effort-facet data-facet="${escapeHtml(key)}"${named}>${effortControlHtml(row, ordinal, view, mode, key)}</span>`);
+    return field('Reasoning effort', `<span class="available-subagent-effort-facet" data-subagent-effort-facet data-facet="${escapeHtml(key)}"${named}>${effortControlHtml(row, ordinal, view, mode, key, kimiRowEffort(row, state))}</span>`);
 }
 
 // A window: the offer of this model at it, else at the level the row runs at; with neither, a draft waiting for a level.
@@ -302,7 +306,7 @@ export function syncReasoningFacets(el, row, index, state, hooks) {
     if (!facet) return;
     const mode = effortMode(row, view), key = modeKey(row, mode, state);
     if (facet.dataset.facet !== key) {
-        facet.innerHTML = effortControlHtml(row, index + 1, view, mode, key);
+        facet.innerHTML = effortControlHtml(row, index + 1, view, mode, key, kimiRowEffort(row, state));
         facet.dataset.facet = key;
         if (mode === 'named') facet.dataset.named = namedRowEffort(row);
         else { delete facet.dataset.named; bindEffort(el, row, state, hooks); }
@@ -312,9 +316,10 @@ export function syncReasoningFacets(el, row, index, state, hooks) {
         const select = facet.querySelector('[data-subagent-field="effort"]');
         if (!select) return;
         const value = row.effort || '';
-        writeHtml(select, optionsOf(selectHtml('', kimiLevels(row, key), value)));
+        const effort = kimiRowEffort(row, state);
+        writeHtml(select, optionsOf(selectHtml('', kimiLevels(row, effort), value)));
         if (select.value !== value) select.value = value;
-        select.disabled = key === 'fixed' && !value;
+        select.disabled = effort.fixed && !value;
     } else if (mode === 'select') {
         const effortDefault = el.querySelector('[data-subagent-field="effort"] option[value=""]');
         if (effortDefault) writeText(effortDefault, effortDefaultLabel(row));

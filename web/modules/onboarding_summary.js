@@ -70,7 +70,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const [, engine, ...name] = remote ? source.split(':') : [];
         const connections = subscription ? [] : apiConnections(read.draft, profiles);
         const provider = subscription ? sourcePresentation(remote ? name.join(':') : source.slice(13), read.sources).label
-            : kimiPayment(source, connections) ? `${apiProviderLabel(source, profiles, connections)} · ${kimiPayment(source, connections)}`
+            : kimiPayment(source, connections) ? apiProviderLabel(source, profiles, connections)  // its label says what pays
                 : apiProviderLabel(source, profiles);
         const facets = [local ? (localName ? `Local · ${localName}` : 'Local model')
             : [remote && computerLabel(engine), provider, model].filter(Boolean).join(' · ')];

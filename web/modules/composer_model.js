@@ -1,4 +1,5 @@
-import { kimiEffortKind, kimiLevel } from './kimi_code_preset.js';
+import { effortLabel } from './effort_levels.js';
+import { kimiEffort } from './kimi_code_preset.js';
 /**
  * The Model capsule (docs/DESIGN.md "Composer owner controls"): the first capsule of the composer's row, before
  * Subagents, Context and Effort, and one of their family closed. It holds the model the next work in its room starts
@@ -519,11 +520,10 @@ export function createModelControl({
         effortHint(tier) {
             const route = shown();
             if (!route || route.use_local) return '';
-            const connection = store.index()?.connections?.find((key) => key.id === routeSource(route));
-            const kind = kimiEffortKind(connection, describe(route)?.id);
-            if (!kind) return '';
-            if (kind === 'fixed') return 'Kimi: fixed effort.';
-            return `${kind === 'code' ? 'Kimi Code' : 'Kimi PAYG'}: ${kimiLevel(tier)}.`;
+            // What a Kimi key sends for this tier by the server's rules, the model as Main names it (never the local lane's).
+            const effort = kimiEffort(store.index()?.connections?.find((key) => key.id === routeSource(route)), describe(route)?.id);
+            const level = effort?.level(tier);
+            return !effort ? '' : effort.fixed ? 'Kimi: fixed effort.' : level ? `Kimi: ${effortLabel(level)}.` : '';
         },
         /** One `/api/state` body (or a room's own read): what Main is now, this room's own model and tier, and the
          *  server engines (`computers`). A save in flight answers for this room's own model and tier; a body without a

@@ -42,7 +42,7 @@ def test_payg_k3_wire(both, asked, sent, monkeypatch):
     monkeypatch.setattr(llm_attempt, 'effort_request_facts', observe)
     server, _ = both
     server.body = {**BODY, "model": MODEL}
-    _, usage = chat(route=PAYG_ROUTE, reasoning_effort=asked, temperature=.25)
+    _, usage = chat(route=PAYG_ROUTE, reasoning_effort=asked, default_temperature=.25)
     [(request, body)] = server.requests
     assert str(request.url) == f"{BASE_URL}/chat/completions"
     assert request.headers.get_list("authorization") == [f"Bearer {PAYG['api_key']}"]
@@ -76,11 +76,10 @@ def test_refused_effort_is_not_retried_without_it(both, route):
 def test_fixed_effort_models_get_no_effort_carrier(both, route, model):
     server, _ = both
     server.body = {**BODY, "model": model}
-    _, usage = chat(route=f"{route.split('::')[0]}::{model}", reasoning_effort="max", temperature=.5)
+    _, usage = chat(route=f"{route.split('::')[0]}::{model}", reasoning_effort="max", default_temperature=.5)
     assert usage['reasoning_effort_clamped']['applied'] == 'fixed'
-    if route == PAYG_ROUTE:
-        assert 'temperature' not in server.requests[0][1]
     [(_, body)] = server.requests
+    assert ('temperature' in body) is (route == ROUTE)  # no Highspeed inference from the Open Platform's K2.7
     assert "reasoning_effort" not in body and "thinking" not in body
 
 

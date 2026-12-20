@@ -25,7 +25,7 @@ import { writeModelKeys } from '../modules/model_role_values.js';
 import { initSettings } from '../modules/settings.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
-import { KIMI_CODE } from '../modules/kimi_code_preset.js';
+import { KIMI } from '../modules/kimi_code_preset.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
@@ -190,11 +190,12 @@ test('the Accounts summary counts membership keys separately', () => {
     assert.equal(connections([membership, { id: 'openai', configured: true }]), '1 API key, 1 membership key');
 });
 
-test('search finds the Kimi Code key behind More providers and opens its page', () => {
+test('search finds the one Kimi entry behind More providers by either plan’s words and opens its page', () => {
     const entries = searchEntries({ forms: [] });
-    for (const words of ['Kimi Code', 'kimi', 'membership key', 'More providers']) {
-        const hit = searchSettings(words, entries).find((entry) => entry.id === 'door:kimi-code');
-        assert.deepEqual([hit?.to, hit?.name, hit?.where], [KIMI_CODE.path, 'Kimi Code', 'Accounts and keys › More providers'], words);
+    for (const words of ['Kimi', 'Kimi Code', 'membership key', 'Kimi Open Platform', 'PAYG', 'pay as you go', 'Moonshot', 'More providers']) {
+        const hits = searchSettings(words, entries).filter((entry) => entry.id.startsWith('door:kimi'));
+        assert.deepEqual(hits.map((hit) => [hit.id, hit.to, hit.name, hit.where]),
+            [['door:kimi', KIMI.path, 'Kimi', 'Accounts and keys › More providers']], words);
     }
 });
 

@@ -9,10 +9,10 @@ rules could omit a newly supported option. Unlisted IDs stay generic.
 
 PROFILE = "kimi-payg"
 BASE_URL = "https://api.moonshot.ai/v1"
-K3_MODELS = frozenset({"kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"})
+K3_MODELS = ("kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed")
 # Preserved Thinking is always on for both K2.7 variants, but not by default on K2.6.
-K27_MODELS = frozenset({"kimi-k2.7-code", "kimi-k2.7-code-highspeed"})
-K2_MODELS = K27_MODELS | {"kimi-k2.6"}
+K27_MODELS = ("kimi-k2.7-code", "kimi-k2.7-code-highspeed")
+K2_MODELS = ("kimi-k2.6", *K27_MODELS)
 
 
 def kimi_payg_address(value: object) -> str:

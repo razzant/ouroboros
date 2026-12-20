@@ -1102,7 +1102,8 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
                             for text in ((str(settings.get(key, "") or "").split(",") if key in chains or not kimi
                                           else [str(settings.get(key, "") or "")])))
               if route.kind == provider_id and route.valid and route.model.strip()]
-    own = [route for route in routes if route.connection == connection]
+    own = [route for route in routes if route.connection == connection] or (
+        _agent_test_routes(provider_id, settings, connection) if kimi else [])
     # Another key's route only where it proposes the same profile as the key under test: an OpenAI key on
     # Chat Completions never borrows a model its peer runs on Responses (``direct_provider_defaults``).
     profile = direct_provider_defaults(provider_id, settings, connection)
@@ -1113,6 +1114,26 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
         default = OPENROUTER_DEFAULTS if provider_id == "openrouter" else profile  # its connection's own profile
         native = parse_model_route(str(default.get("main") or "").strip()).model.strip()
     return _api_model_value(connection_id(provider_id, connection), native)
+
+
+def _agent_test_routes(provider_id: str, settings: dict, connection: str) -> list:
+    """The first switched-on API Agent of a saved, switched-on list on this very key, read as dispatch reads it
+    (``subagent_runtime.model_visible_subagent_catalog``, ``configured_actor_route``): a `` (local)`` target runs on
+    this computer, never on the key; its target is one complete ID, commas included."""
+    from ouroboros.configured_subagents import SOURCE_UNDECIDED, resolve_configured_subagents
+    from ouroboros.route_spec import ROUTE_KIND_API_MODEL
+    from ouroboros.subagent_runtime import configured_actor_route
+
+    resolution = resolve_configured_subagents(settings)
+    config = resolution.config if resolution.source != SOURCE_UNDECIDED else None
+    for row in config.items if config is not None and config.enabled else ():
+        if not row.enabled or row.route.kind != ROUTE_KIND_API_MODEL:
+            continue
+        model, local = configured_actor_route({"route": {"kind": row.route.kind, "target_id": row.route.target_id}}, {})
+        route = parse_model_route(model, use_local=False)
+        if not local and route.kind == provider_id and route.valid and route.model.strip() and route.connection == connection:
+            return [route]
+    return []
 
 
 def _discover_provider_test_model(source_id: str, settings: dict) -> str:
@@ -1138,6 +1159,9 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
 
 QWENCLOUD_NO_MODEL = ("No model chosen: QwenCloud publishes no model list. In Models, choose this key and enter "
                       "a model ID such as qwen3.8-flash, then Test again")
+# Test reads the saved Models, then the saved API Agents (``_provider_test_model``); the card states the charges.
+KIMI_NO_MODEL = ("No model chosen: in Models or Agents, choose this {key} with a model ID such as {model}, then Test "
+                 "again once that is saved (in setup: after Start Ouroboros)")
 
 
 def _profile_test_refusal(provider_id: str, connection: str, settings: dict, model: str) -> dict | None:
@@ -1151,8 +1175,8 @@ def _profile_test_refusal(provider_id: str, connection: str, settings: dict, mod
         return {"ok": False, "error": "Provider is not configured", "exception_type": "ProviderNotConfigured"}
     reason = {
         qwencloud.PROFILE: QWENCLOUD_NO_MODEL,
-        kimi_code.PROFILE: "No model chosen: in Models, choose this Kimi Code membership key with a model ID such as k3.1-pro, then Test again once that is saved (in setup: after Start Ouroboros)",
-        kimi_payg.PROFILE: "No model chosen: in Models, choose this Kimi Open Platform key with a model ID such as kimi-k3.1-pro, then Test again. Provider charges may apply.",
+        kimi_code.PROFILE: KIMI_NO_MODEL.format(key="Kimi Code membership key", model="k3.1-pro"),
+        kimi_payg.PROFILE: KIMI_NO_MODEL.format(key="Kimi Open Platform key", model="kimi-k3.1-pro"),
     }[profile]
     return None if model else {"ok": False, "error": reason, "exception_type": "ModelNotChosen"}
 

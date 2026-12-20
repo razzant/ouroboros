@@ -76,10 +76,26 @@ class SetupProviderField(TypedDict):
     group: Literal["primary", "more"]
 
 
+class SetupKimiEffortProfile(TypedDict):
+    """One Kimi profile's documented model IDs; an unlisted ID takes ``default``."""
+
+    adjustable: List[str]
+    fixed: List[str]
+    default: Literal["adjustable", "generic"]
+
+
+class SetupKimiEffort(TypedDict):
+    """``kimi_code.effort_contract``: the local tier each Kimi level comes from, per Kimi profile."""
+
+    tiers: Dict[str, Literal["low", "high", "max"]]
+    profiles: Dict[str, SetupKimiEffortProfile]
+
+
 class SetupProviderProfile(TypedDict):
     label: str
     providerCopy: str
     modelCopy: str
+    kimiEffort: NotRequired[SetupKimiEffort]  # on ``openai-compatible`` only
 
 
 class SetupModelSlot(TypedDict):
@@ -1130,7 +1146,8 @@ from ouroboros.gateway.contracts import ProjectEntry  # noqa: E402
 
 __all__ = [
     "ServedUiState",
-    "SetupStep", "SetupProviderField", "SetupProviderProfile", "SetupModelSlot", "SetupModeChoice",
+    "SetupStep", "SetupProviderField", "SetupKimiEffortProfile", "SetupKimiEffort", "SetupProviderProfile",
+    "SetupModelSlot", "SetupModeChoice",
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",

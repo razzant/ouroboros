@@ -369,6 +369,24 @@ test('Kimi Code readiness and subscription defaults require the exact draft conn
     assert.equal(subscriptionSlotDefaults(main.replace('readable-name', 'kimi-code'), '', options), null);
 });
 
+// A Kimi key's label ends with what pays, in the server's list and in a draft alike, whatever the key is called; its
+// effort rules ride only with the setup contract's table (kimi_code.effort_contract).
+test('a Kimi key names what pays in its label and carries effort rules only from the setup contract', () => {
+    const rows = [{ kind: 'openai-compatible', name: 'personal', label: 'Personal', profile: 'kimi-code', base_url: 'https://api.kimi.ai/coding/v1', api_key: 'k' },
+        { kind: 'openai-compatible', name: 'metered', label: 'Team', profile: 'kimi-payg', base_url: 'https://api.moonshot.ai/v1', api_key: 'k' },
+        { kind: 'openai-compatible', name: 'plain', label: 'Plain', base_url: 'https://compatible.example/v1' }];
+    const kimiEffort = { tiers: { low: 'low', high: 'high', max: 'max' }, profiles: { 'kimi-code': { adjustable: ['k3'], fixed: [], default: 'adjustable' } } };
+    const listed = { OUROBOROS_CONNECTIONS: rows, _meta: { connections: rows.map((row) => ({ id: `${row.kind}@${row.name}`, kind: row.kind,
+        name: row.name, configured: true, display: `OpenAI Compatible · ${row.label}` })) } };
+    for (const doc of [listed, { OUROBOROS_CONNECTIONS: rows }]) {
+        const keys = apiConnections(doc, { 'openai-compatible': { kimiEffort } }).filter((key) => key.name);
+        assert.deepEqual(keys.map((key) => [key.profile, key.label.split(' · ').slice(1).join(' · '), key.effort]), [
+            ['kimi-code', 'Personal · membership key', { ...kimiEffort.profiles['kimi-code'], tiers: kimiEffort.tiers }],
+            ['kimi-payg', 'Team · pay as you go', undefined], [undefined, 'Plain', undefined]]);
+        assert.equal(apiConnections(doc).find((key) => key.name === 'personal').effort, undefined, 'no table, no rules');
+    }
+});
+
 test('a subscription Main leaves Light and Fallback off any key', () => {
     assert.deepEqual(subscriptionSlotDefaults('claudexor::claude=opus', 'claudexor::claude=haiku'),
         { light: 'claudexor::claude=haiku', fallback: '' }, 'the preset\'s Light on the same subscription stays');

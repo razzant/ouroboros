@@ -150,7 +150,7 @@ export function routeWords(value, { local = false, account = '', follows = 'Main
     const harness = source.startsWith('subscription:') ? source.slice(13) : '';
     const kind = source.split('@')[0];
     if (!harness) return { name: shortModel(model), mark: '', label: '',
-        source: kimiPayment(source, connections) ? `${apiProviderLabel(source, {}, connections)} · ${kimiPayment(source, connections)}`
+        source: kimiPayment(source, connections) ? apiProviderLabel(source, {}, connections)  // its label says what pays
             : `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
     // The one visual answer of the source's name (harness_presentation.sourcePresentation); the id's spelling
     // alone never picks a brand.

@@ -7,7 +7,7 @@ or a stored document; they are fixtures and nothing is sent anywhere. Main, Ligh
 key when it serves, else the only named one; with several named keys and no built-in one the owner picks Main's,
 and only the lanes the wizard proposed follow it. A saved blank lane stays blank whatever the environment says.
 
-A first start with only a Kimi Code membership: Add Kimi Code in setup, its key once, k3.1-pro as Main, Start.
+A first start with only a Kimi Code membership: Add Kimi in setup, its Membership plan, its key once, k3.1-pro as Main, Start.
 ``/api/onboarding/subagents/preview``, ``/api/onboarding/complete`` (its atomic settings write) and
 ``POST /api/providers/test`` are the real handlers. A key this setup has not saved offers no Test, only the line that
 says where it is tested. The draft's model-list read is the fixture's empty answer: the real one would ask Kimi with
@@ -30,6 +30,7 @@ import pytest
 from tests._wizard_walk import past_quick_steps, step_order, walk
 
 from ouroboros.kimi_code import BASE_URL as KIMI_URL
+from ouroboros.kimi_payg import BASE_URL as KIMI_PAYG_URL
 from ouroboros.provider_models import AIMLAPI_DIRECT_DEFAULTS, CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS
 from ouroboros.test_evidence import diagnostic_directory
 from tests import test_subscription_setup_browser as setup_browser
@@ -514,15 +515,34 @@ def test_kimi_code_only_first_start_reaches_main_without_another_provider(subscr
     _open_compatible_card(page)
     expect(page.locator("[data-connection-row][data-uid]")).to_have_count(0)  # no row to start from
     add = page.locator('[data-connection-add="openai-compatible"][data-connection-preset="kimi-code"]')
-    expect(add).to_have_text("Add Kimi Code")
+    expect(add).to_have_text("Add Kimi")  # one Kimi entry; the new row chooses its plan
     add.click()
     row = page.locator('[data-connection-row][data-profile="kimi-code"]')
     expect(row).to_have_count(1)
-    expect(row.locator("[data-connection-label]")).to_have_value("Kimi Code")
     base, key = row.locator('[data-connection-field="base_url"]'), row.locator('[data-connection-field="api_key"]')
+    expect(key).to_be_focused()
+    expect(row.locator("[data-kimi-plan]").get_by_role("button", name="Membership")).to_have_attribute("aria-pressed", "true")
+    # Pay as you go turns the same new row into an Open Platform key of its own address and key type, and back.
+    key.fill("typed-for-membership")
+    row.locator("[data-kimi-plan]").get_by_role("button", name="Pay as you go").click()
+    metered = page.locator('[data-connection-row][data-profile="kimi-payg"]')
+    expect(metered).to_have_count(1)
+    expect(row).to_have_count(0)
+    expect(metered.locator("[data-connection-label]")).to_have_value("Kimi Open Platform")
+    expect(metered.locator('[data-connection-field="base_url"]')).to_have_value(KIMI_PAYG_URL)
+    expect(metered.locator('[data-connection-field="api_key"]')).to_have_value("")
+    expect(metered.locator('[data-connection-field="api_key"]')).to_have_attribute("placeholder", "sk-...")
+    expect(metered.get_by_role("button", name="Pay as you go")).to_be_focused()
+    expect(page.locator(".wizard-error [role=status]")).to_have_text("Enter your Kimi Open Platform API key.")
+    metered.scroll_into_view_if_needed()
+    _frames(page, "accounts-kimi-pay-as-you-go", report)
+    metered.get_by_role("button", name="Membership").click()
+    expect(row).to_have_count(1)
+    expect(metered).to_have_count(0)
+    expect(row.locator("[data-connection-label]")).to_have_value("Kimi Code")
     expect(base).to_have_value(KIMI_URL)
     expect(base).not_to_be_editable()
-    expect(key).to_be_focused()
+    expect(key).to_have_value("")  # the key typed for one plan never goes to the other
     expect(key).to_have_attribute("placeholder", "sk-kimi-...")
     expect(row.get_by_role("link", name="Kimi Code Console")).to_be_visible()
     # One neutral fact on the card: Kimi's own terms, linked, with no instruction about what to turn off.

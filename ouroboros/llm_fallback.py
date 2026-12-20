@@ -128,7 +128,10 @@ def _rediscovers_on_failure(driver: Any) -> Any:
 def _response_body_error(client: Any, response: Any, *, for_retry: bool = False) -> Optional[Dict[str, Any]]:
     try:
         body = response.model_dump()
-        return _retryable_body_error(client, body) if for_retry else client._provider_body_error(body)
+        if not for_retry:
+            return client._provider_body_error(body)
+        error = _retryable_body_error(client, body)
+        return error if error and not returned_refusal_conflicts(last_physical_attempt_capture(), body, None) else None
     except Exception:
         return None
 
@@ -181,6 +184,9 @@ class _RecoveryLadderMixin:
             return None
         if is_size_refusal(exc) or _is_provider_policy_refusal(exc):
             return None
+        from ouroboros.failure_classification import raised_refusal_conflicts
+        from ouroboros.request_wire_recovery import _UNKNOWN_FIELD, _shape_refusal, _wire_rejection, rebind_registered_source
+
         provider = str(target.get("provider") or "").strip().lower()
         extra_body = payload.get("extra_body")
         param = ""
@@ -202,21 +208,16 @@ class _RecoveryLadderMixin:
             return None
 
         text = str(exc or "").lower()
-        if param not in text:
+        evidence = _wire_rejection(exc)
+        unknown = _UNKNOWN_FIELD.search(evidence.message)
+        allowed_paths = {param} if param == "prompt_cache_key" else {param, f"extra_body.{param}"}
+        if (param not in text or (evidence.typed_param and evidence.typed_param not in allowed_paths)
+                or (unknown and unknown[1] not in allowed_paths)):
             return None
         if param == "cache":
             import re
-            from ouroboros.request_wire_recovery import _UNKNOWN_FIELD, _wire_rejection
 
-            ev = _wire_rejection(exc)
-            unk = _UNKNOWN_FIELD.search(text)
-            if (ev.typed_param and ev.typed_param not in {"cache", "extra_body.cache"}) or (
-                unk and unk.group(1) != "cache"
-            ):
-                return None
-            if ev.typed_param not in {"cache", "extra_body.cache"} and not (
-                unk and unk.group(1) == "cache"
-            ) and not re.search(
+            if not (evidence.typed_param or unknown) and not re.search(
                 r"(?:^|[\s,(\[{])(?:extra_body\.)?cache(?=\s*[:=])"
                 r"|\b(?:parameter|field|property|argument|supplied)[\s:=]+['\"`]?cache\b(?![_-])"
                 r"|['\"`](?:extra_body\.)?cache['\"`]\s*(?:is\s+not|not\s+supported|not\s+permitted|unknown|unexpected|was\s+unexpected|unrecognized|extra|invalid)",
@@ -242,8 +243,9 @@ class _RecoveryLadderMixin:
             )
         ):
             return None
-
-        from ouroboros.request_wire_recovery import rebind_registered_source
+        if ((evidence.status is not None or getattr(exc, "physical_attempt_capture", None) is not None)
+                and not _shape_refusal(evidence)) or raised_refusal_conflicts(exc, evidence.status):
+            return None
 
         def drop(candidate):
             if param == "prompt_cache_key":
@@ -605,7 +607,7 @@ class _RecoveryLadderMixin:
                     _before_dispatch(target, candidate, request),
                 )
                 note_wire_send_succeeded(
-                    last_physical_attempt_capture(), target,
+                    last_physical_attempt_capture(), target, prompt_cache_ttl=request.prompt_cache_ttl,
                     unpriced_add_on=request.unpriced_add_on or (
                         request.provider == "openrouter" and request.has_nontext_input and openrouter_has_conditional_media(request.model)),
                     has_nontext_input=request.has_nontext_input,
@@ -833,7 +835,7 @@ class _RecoveryLadderMixin:
                     _before_dispatch(target, candidate, request),
                 )
                 note_wire_send_succeeded(
-                    last_physical_attempt_capture(), target,
+                    last_physical_attempt_capture(), target, prompt_cache_ttl=request.prompt_cache_ttl,
                     unpriced_add_on=request.unpriced_add_on or (
                         request.provider == "openrouter" and request.has_nontext_input and openrouter_has_conditional_media(request.model)),
                     has_nontext_input=request.has_nontext_input,
@@ -936,7 +938,7 @@ class _RecoveryLadderMixin:
         except Exception as exc:
             # A router's own verdict is re-asked before any repair reads it.
             retry_kwargs = (self._router_reask_kwargs(target, kwargs, failure=exc)
-                            or self._retry_without_prompt_cache_parameter(kwargs, target, exc))
+                            or self._retry_without_prompt_cache_parameter(sent[0] or kwargs, target, exc))
             if retry_kwargs is not None:
                 try:
                     resp = await _send(retry_kwargs)

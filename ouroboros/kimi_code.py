@@ -1,4 +1,5 @@
-"""Kimi Code's documented membership API, selected by a named connection's explicit profile.
+"""Kimi Code's documented membership API, selected by a named connection's explicit profile, and the one source of
+the effort, temperature and reasoning rules both Kimi profiles follow (``kimi_payg`` names the Open Platform's IDs).
 
 Kimi's Hermes guide (https://www.kimi.com/code/docs/en/third-party-tools/hermes.html,
 read 2026-12-09, docs only) names the Chat Completions endpoint and low/high/max
@@ -12,11 +13,24 @@ import json
 from copy import deepcopy
 from urllib.parse import unquote
 
-from ouroboros.kimi_payg import K2_MODELS, K27_MODELS, is_kimi_payg_target, payg_k3
+from ouroboros import kimi_payg
+from ouroboros.kimi_payg import K27_MODELS, is_kimi_payg_target, payg_k3
 
 PROFILE = "kimi-code"
 BASE_URL = "https://api.kimi.ai/coding/v1"
 ECHO_OWNER_KEY = "_kimi_echo_owner"
+# https://www.kimi.com/code/docs/en/kimi-code/models.html (2026-12-20, docs only); recheck when IDs retire. Its
+# Highspeed alias is K2.7 Code, not adjustable K2.8. An unlisted ID keeps its profile's default: adjustable on the
+# membership, generic compatible Chat on the Open Platform. The setup contract publishes this table (``effort_contract``).
+EFFORT_MODELS = {
+    PROFILE: {"adjustable": ("k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k", "kimi-for-coding"),
+              "fixed": ("kimi-for-coding-highspeed",), "default": "adjustable"},
+    kimi_payg.PROFILE: {"adjustable": kimi_payg.K3_MODELS, "fixed": kimi_payg.K2_MODELS, "default": "generic"},
+}
+# The local scale on Kimi's low/high/max. Never 'none' (rejection or model substitution); an unknown explicit tier
+# is max, not an omitted field with a model-dependent default.
+EFFORT_TIERS = {"none": "low", "minimal": "low", "low": "low", "medium": "high", "high": "high",
+                "xhigh": "max", "max": "max", "ultra": "max"}
 
 
 def kimi_code_address(value: object) -> str:
@@ -37,31 +51,50 @@ def uses_kimi_reasoning_echo(target: dict) -> bool:
         is_kimi_payg_target(target) and target.get("resolved_model") in K27_MODELS)
 
 
-# https://www.kimi.com/code/docs/en/kimi-code/models.html (2026-12-20, docs only).
-# Recheck when IDs retire: the Highspeed alias is K2.7 Code, not adjustable K2.8.
-def fixed_effort(target: dict) -> bool:
-    model = target.get("resolved_model")
-    return (is_kimi_code(target) and model == "kimi-for-coding-highspeed"
-            or is_kimi_payg_target(target) and model in K2_MODELS)
+def _effort_kind(target: dict | None) -> str:
+    """``adjustable``, ``fixed`` or ``generic`` for a model on a Kimi profile; '' elsewhere."""
+    if not is_kimi_profile(target):
+        return ""
+    rules, model = EFFORT_MODELS[target["profile"]], target.get("resolved_model")
+    return next((kind for kind in ("adjustable", "fixed") if model in rules[kind]), rules["default"])
 
 
-def fixed_temperature(target: dict) -> bool:
-    # Pro: live "only 1 is allowed" in razzant/ouroboros#2588 (2026-11-04).
-    # Highspeed follows Pro; verify on first live send. Platform sources: kimi_payg.py.
-    if is_kimi_code(target):
-        return target.get("resolved_model") in {"k3.1-pro", "k3.1-pro-highspeed"}
-    return payg_k3(target) or (is_kimi_payg_target(target) and fixed_effort(target))
+def known_adjustable_effort(target: dict) -> bool:
+    """A listed adjustable ID only, never a profile default: the effort a learned wire repair must keep."""
+    return is_kimi_profile(target) and target.get("resolved_model") in EFFORT_MODELS[target["profile"]]["adjustable"]
 
 
 def adjustable_effort(target: dict) -> bool:
-    return (is_kimi_code(target) and not fixed_effort(target)) or payg_k3(target)
+    return _effort_kind(target) == "adjustable"
+
+
+def fixed_effort(target: dict) -> bool:
+    return _effort_kind(target) == "fixed"
+
+
+def effort_contract() -> dict:
+    """``providerProfiles['openai-compatible'].kimiEffort`` of the setup contract: this module's table, as data."""
+    return {"tiers": dict(EFFORT_TIERS), "profiles": {profile: {
+        "adjustable": list(rules["adjustable"]), "fixed": list(rules["fixed"]), "default": rules["default"],
+    } for profile, rules in EFFORT_MODELS.items()}}
 
 
 def kimi_reasoning_effort(tier: str) -> str:
-    """Local scale, not vendor aliases: never send 'none' (rejection or model substitution).
-    Unknown explicit values use Max, not an omitted field with a model-dependent default.
-    """
-    return {"none": "low", "minimal": "low", "low": "low", "medium": "high", "high": "high"}.get(tier, "max")
+    return EFFORT_TIERS.get(tier, "max")
+
+
+def fixed_temperature(target: dict) -> bool:
+    # Code: k3.1-pro answered "only 1 is allowed" live (razzant/ouroboros#2588, 2026-11-04); its Highspeed sibling has
+    # no such evidence. Open Platform: its documented K3 and K2 IDs (``kimi_payg``).
+    if is_kimi_code(target):
+        return target.get("resolved_model") == "k3.1-pro"
+    return is_kimi_payg_target(target) and target.get("resolved_model") in (*kimi_payg.K3_MODELS, *kimi_payg.K2_MODELS)
+
+
+def withholds_temperature(target: dict, temperature: object) -> bool:
+    """Only the host's hint (``request_wire_recovery.resolve_temperature_hint``) yields to a fixed temperature: an
+    explicit value, zero included, is sent and the provider's refusal of it stands."""
+    return temperature is not None and target.get("temperature_hint") == temperature and fixed_temperature(target)
 
 
 def metadata_cache_key(route_fp: str, target: dict | None, model: str) -> str:
@@ -77,11 +110,13 @@ def _echo_owner(target: dict) -> list[str]:
     from ouroboros.context_window import bound_target_scope
     from ouroboros.llm_routing import target_connection_identity
 
-    # Only a bound Kimi reasoning target on the remote lane can produce this witness. The connection identity names no
-    # key: an operator's key replaced under the same name, with no saved revision or document change to show it, is
-    # told apart by the private digest learned limits already use (``bound_target_scope``), never by the key itself.
+    # Only a bound Kimi reasoning target on the remote lane can produce this witness. It names no key: a key replaced
+    # under the same name is told apart by the writer's revision where there is one and by the private digest learned
+    # limits already use (``bound_target_scope``). A document's generation (``connection_document``) is no account:
+    # it moves on every save, so it would drop the reasoning on an unrelated edit of an environment or unrecorded key.
     model = str(target["resolved_model"])
-    return [*target_connection_identity(target), model, bound_target_scope(target, model)]
+    return [*target_connection_identity(target)[:3], str(target.get("dispatch_account") or ""), model,
+            bound_target_scope(target, model)]
 
 
 def stamp_reasoning_echo(message: dict, target: dict) -> dict:
@@ -108,7 +143,11 @@ def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
     return result
 
 
-def auth_hint(status: int) -> str:
+def auth_hint(status: int, target: dict | None = None) -> str:
+    """The owner's next step after a refused key (a 401; on the membership a 403 too): each profile's own console,
+    and the other plan's key named."""
+    if is_kimi_payg_target(target):
+        return "Invalid key. Check the API key in Kimi Open Platform. Kimi Code membership keys cannot be used here."
     return ("Invalid key. Check for an expired or revoked membership key in Kimi Code Console. "
             "Kimi Open Platform keys cannot be used here."
             if status == 401 else "Access denied. Check whether your Kimi Code plan includes the chosen model or feature.")

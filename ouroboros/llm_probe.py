@@ -234,7 +234,7 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
     """Map typed transport facts to one bounded, provider-neutral reason (a QwenCloud key's codes by its reference)."""
     from ouroboros.qwencloud import qwencloud_test_reason
     from ouroboros._usage_response import provider_answer
-    from ouroboros.kimi_code import auth_hint, is_kimi_code, refusal
+    from ouroboros.kimi_code import auth_hint, is_kimi_code, is_kimi_profile, refusal
 
     status, code, error_type = _error_facts(exc)
     credit_codes = BILLING_CREDIT_CODES
@@ -251,8 +251,8 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
         reason = vendor
     elif kimi_refusal == "provider_transient":
         reason = "Kimi Code could not verify your membership. Check that it is active and retry shortly."
-    elif is_kimi_code(target) and status in {401, 403}:
-        reason = auth_hint(status)
+    elif (is_kimi_code(target) and status == 403) or (is_kimi_profile(target) and status == 401):
+        reason = auth_hint(status, target)  # an Open Platform 403 reads as any key's: a credit code there says so
     elif kimi_refusal == "subscription_window_exhausted":
         reason = "Kimi Code membership usage limit reached"
     elif kimi_refusal == "quota_exhausted" or status == 402 or code in credit_codes or error_type in credit_codes:

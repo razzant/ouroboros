@@ -920,9 +920,10 @@ test('the list draws a head per key that exists and a row per provider that has 
     assert.match(heads()[0].textContent, /OpenRouter · Default\s*Main/);
     assert.match(heads()[1].textContent, /OpenRouter · Research credits\s*No role uses it/);
     const more = world.find('[data-more-rows]');
-    assert.equal(more.children.length, 10, 'More providers holds the eight unconfigured kinds and two different Kimi doors');
-    assert.match(more.querySelector('[data-open-path="accounts/key/new/kimi-code"]').textContent, /Kimi Code/);
-    assert.match(more.querySelector('[data-open-path="accounts/key/new/kimi-payg"]').textContent, /Kimi Open Platform/);
+    assert.equal(more.children.length, 9, 'More providers holds the eight unconfigured kinds and one Kimi door');
+    assert.match(more.querySelector('[data-open-path="accounts/key/new/kimi-code"]').textContent, /^\s*Kimi\s*Membership or pay as you go\s*$/,
+        'its words name both plans; its page asks which');
+    assert.equal(more.querySelector('[data-open-path="accounts/key/new/kimi-payg"]'), null);
     assert.equal(world.find('[data-settings-fold]').hidden, false);
     assert.doesNotMatch(world.container.textContent, /sk-or-real|sk-or-second|ghp_real/, 'no key is ever drawn');
     // A head with a switch says where its press leads right after its name, before its chip, and its switch alone ends
@@ -2153,9 +2154,9 @@ test('a key\'s switch whose outcome is unknown is not called saved until a read 
 test('a new key needs its name; saved, it takes a stored name from it and the list says so', async (t) => {
     const world = server(t);
     const page = await world.mount('accounts/key/new');
-    // Every provider kind, and QwenCloud right after OpenAI Compatible, the kind its key is saved as.
+    // Every provider kind, and QwenCloud and Kimi right after OpenAI Compatible, the kind their keys are saved as.
     assert.deepEqual(world.find('[data-key-kind]').children.map((option) => option.attrs.value),
-        PROVIDER_CARDS.flatMap((card) => [card.kind, ...(card.kind === 'openai-compatible' ? ['qwencloud'] : [])]), 'the provider is chosen first');
+        PROVIDER_CARDS.flatMap((card) => [card.kind, ...(card.kind === 'openai-compatible' ? ['qwencloud', 'kimi'] : [])]), 'the provider is chosen first');
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
     assert.equal(world.posts().length, 0);
@@ -2533,44 +2534,65 @@ test('the wizard\'s compatible rows carry the same consent box: it opens by a Te
     for (const each of [wizard, named, loaded]) each.editor.destroy();
 });
 
-test('setup\'s compatible card adds a Kimi Code key: its fixed address and profile ride the draft; a key not saved yet says why it has no Test, a saved one tests', async (t) => {
+test('setup\'s compatible card adds one Kimi key: the new row chooses its plan, whose address, profile and words it takes; a key not saved yet says why it has no Test, a saved one tests and keeps its plan', async (t) => {
     const { createConnectionsEditor } = await import('../modules/settings_connections.js');
-    const { KIMI_CODE } = await import('../modules/kimi_code_preset.js');
+    const { KIMI, KIMI_CODE } = await import('../modules/kimi_code_preset.js');
+    const { KIMI_PAYG } = await import('../modules/kimi_payg_preset.js');
     server(t);
     const element = globalThis.Element;
     globalThis.Element = NodeStub;
     t.after(() => { globalThis.Element = element; });
     const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
-    const { KIMI_PAYG } = await import('../modules/kimi_payg_preset.js');
     const mount = (rows = [], held = []) => {
         const root = new Stub('div');
-        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible, presets: [KIMI_CODE, KIMI_PAYG] })}</div>`;
+        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible, presets: [KIMI] })}</div>`;
         const sent = [];
         let edits = 0;
         const editor = createConnectionsEditor({ root, onChange: () => { edits += 1; },
             test: async (body) => { sent.push(body); return { ok: false, error: 'fixture: the server answers here' }; } });
         editor.load({ OUROBOROS_CONNECTIONS: rows }, { modelSlots: [], saved: held });
         const panel = root.querySelector('[data-settings-panel="providers"]');
-        const kimi = () => root.querySelector('[data-connection-row][data-profile="kimi-code"]');
-        const field = (name) => kimi().querySelector(`[data-connection-field="${name}"]`);
+        const kimi = (profile = 'kimi-code') => root.querySelector(`[data-connection-row][data-profile="${profile}"]`);
+        const field = (name, profile) => kimi(profile).querySelector(`[data-connection-field="${name}"]`);
+        const plans = (profile) => kimi(profile).querySelectorAll('[data-kimi-plan-value]');
         // What stands for Test: the button, or the card's hint.
-        const offered = () => [kimi().querySelector('[data-connection-test]').hidden, kimi().querySelector('[data-connection-test-hint]').hidden];
-        return { root, editor, panel, sent, kimi, field, offered, edits: () => edits };
+        const offered = (profile) => [kimi(profile).querySelector('[data-connection-test]').hidden, kimi(profile).querySelector('[data-connection-test-hint]').hidden];
+        return { root, editor, panel, sent, kimi, field, plans, offered, edits: () => edits };
     };
+    const strip = (plans) => plans.map((plan) => [plan.textContent, plan.getAttribute('aria-pressed'), plan.disabled]);
     const setup = mount();
-    const add = setup.root.querySelector('[data-connection-preset="kimi-code"]');
-    assert.equal(add.dataset.connectionAdd, 'openai-compatible', 'the card\'s own rows take it');
+    const adds = setup.root.querySelectorAll('[data-connection-preset]');
+    assert.deepEqual(adds.map((add) => [add.textContent, add.dataset.connectionAdd]), [['Add Kimi', 'openai-compatible']],
+        'one Kimi entry, which the card\'s own rows take');
     assert.equal(setup.kimi(), null, 'nothing before the press');
-    await setup.panel.fire('click', { target: add });
+    await setup.panel.fire('click', { target: adds[0] });
     const row = setup.kimi();
     assert.deepEqual([row.dataset.draft, setup.edits()], ['1', 1], 'a draft key, collected with the other answers');
+    assert.deepEqual(strip(setup.plans()), [['Membership', 'true', false], ['Pay as you go', 'false', false]], 'a new key starts on Membership');
     assert.deepEqual([row.querySelector('[data-connection-label]').value, setup.field('base_url').value, setup.field('base_url').readOnly],
         ['Kimi Code', KIMI_CODE.baseUrl, true], 'its name and fixed address stand filled; the address is not edited');
     assert.equal(setup.field('api_key').getAttribute('aria-label'), 'Kimi Code Membership key');
     assert.equal(row.querySelector('[data-connection-profile-note]').querySelector('[href]').getAttribute('href'), 'https://www.kimi.com/code/console');
-    // Its Test would need a model saved for a role on this key: the hint stands in its place until it is saved.
+    // Pay as you go on the same new row: it becomes that plan's draft, and a key typed for the membership stays behind.
+    setup.field('api_key').value = 'fixture-membership-key';
+    await setup.panel.fire('input', { target: setup.field('api_key') });
+    await setup.panel.fire('click', { target: setup.plans()[1] });
+    const metered = setup.kimi('kimi-payg');
+    assert.equal(setup.kimi(), null, 'the draft is replaced, not doubled');
+    assert.equal(setup.root.querySelectorAll('[data-connection-row][data-draft="1"]').length, 1);
+    assert.equal(globalThis.document.activeElement, setup.plans('kimi-payg')[1], 'the press keeps its place');
+    assert.deepEqual(strip(setup.plans('kimi-payg')), [['Membership', 'false', false], ['Pay as you go', 'true', false]]);
+    assert.deepEqual([metered.querySelector('[data-connection-label]').value, setup.field('base_url', 'kimi-payg').value,
+        setup.field('base_url', 'kimi-payg').readOnly, setup.field('api_key', 'kimi-payg').value], ['Kimi Open Platform', KIMI_PAYG.baseUrl, true, '']);
+    assert.equal(metered.querySelector('[data-connection-profile-note]').querySelector('[href]').getAttribute('href'), 'https://platform.kimi.ai/console/api-keys');
+    assert.deepEqual(setup.offered('kimi-payg'), [true, false]);
+    assert.deepEqual(setup.editor.validate().map((error) => error.message), ['Enter your Kimi Open Platform API key.']);
+    // And back: the membership draft again, its key field empty.
+    await setup.panel.fire('click', { target: setup.plans('kimi-payg')[0] });
+    assert.deepEqual([setup.kimi('kimi-payg'), setup.field('api_key').value], [null, '']);
+    // Its Test would need a model on this key: the hint stands in its place until it is saved.
     assert.deepEqual(setup.offered(), [true, false]);
-    assert.equal(row.querySelector('[data-connection-test-hint]').textContent,
+    assert.equal(setup.kimi().querySelector('[data-connection-test-hint]').textContent,
         'Choose its model on the Models step. Test it after Start, in Settings → Accounts and keys.');
     // No membership key: Continue names it.
     assert.deepEqual(setup.editor.validate().map((error) => error.message), ['Enter your Kimi Code membership key.']);
@@ -2583,20 +2605,26 @@ test('setup\'s compatible card adds a Kimi Code key: its fixed address and profi
     assert.deepEqual([setup.offered(), setup.sent], [[true, false], []]);
     setup.editor.destroy();
 
-    // Back remounts the draft: the row keeps its profile, its held address, its note and its hint, and collects as it was.
+    // A second Kimi key on the other plan beside the first: its own row and name, the first untouched.
     const platform = mount([saved]);
-    await platform.panel.fire('click', { target: platform.root.querySelector('[data-connection-preset="kimi-payg"]') });
-    const platformRow = (world) => world.root.querySelector('[data-connection-row][data-profile="kimi-payg"]');
-    const token = platformRow(platform).querySelector('[data-connection-field="api_key"]');
+    await platform.panel.fire('click', { target: platform.root.querySelector('[data-connection-preset]') });
+    const fresh = () => platform.root.querySelector('[data-connection-row][data-draft="1"]');
+    await platform.panel.fire('click', { target: fresh().querySelector('[data-kimi-plan-value="kimi-payg"]') });
+    const token = fresh().querySelector('[data-connection-field="api_key"]');
     assert.match(platform.editor.validate()[0].message, /Open Platform/);
     token.value = 'synthetic-metered-key';
     await platform.panel.fire('input', { target: token });
     const rows = platform.editor.collect().OUROBOROS_CONNECTIONS;
     assert.deepEqual(rows[0], saved);
-    assert.deepEqual([rows[1].profile, rows[1].base_url], ['kimi-payg', KIMI_PAYG.baseUrl]);
+    assert.deepEqual([rows[1].profile, rows[1].base_url, rows[1].name], ['kimi-payg', KIMI_PAYG.baseUrl, 'kimi-open-platform']);
+    // Saved, a key keeps its plan: the strip is held and says so; its Test carries its own profile.
     const reopened = mount(rows, rows);
-    assert.ok(platformRow(reopened).querySelector('[data-connection-field="base_url"]').readOnly);
-    await reopened.panel.fire('click', { target: platformRow(reopened).querySelector('[data-connection-test]') });
+    assert.deepEqual(strip(reopened.plans('kimi-payg')).map(([, pressed, disabled]) => [pressed, disabled]), [['false', true], ['true', true]]);
+    assert.match(reopened.kimi('kimi-payg').textContent, /A saved key keeps its plan\. For the other, add another Kimi key\./);
+    await reopened.panel.fire('click', { target: reopened.plans('kimi-payg')[0] });
+    assert.ok(reopened.kimi('kimi-payg'), 'a press on a saved key\'s plan changes nothing');
+    assert.ok(reopened.field('base_url', 'kimi-payg').readOnly);
+    await reopened.panel.fire('click', { target: reopened.kimi('kimi-payg').querySelector('[data-connection-test]') });
     assert.equal(reopened.sent[0].overrides.profile, 'kimi-payg');
     platform.editor.destroy(); reopened.editor.destroy();
     const back = mount([saved]);
@@ -3294,30 +3322,74 @@ const KIMI_ROW = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Co
     api_key: 'fixture-membership-key', profile: 'kimi-code' };
 const PLAIN_ROW = { kind: 'openai-compatible', name: 'plain', label: 'Plain', base_url: 'https://compatible.example/v1', api_key: 'fixture-plain-key' };
 
-test('Kimi Open Platform creates and reopens its own metered key beside Code', async (t) => {
+test('one Kimi page: each link preselects its plan, a new key switches plan in place, and each plan saves its own key that keeps it', async (t) => {
+    const { KIMI_CODE } = await import('../modules/kimi_code_preset.js');
+    const { KIMI_PAYG } = await import('../modules/kimi_payg_preset.js');
     const world = server(t, { values: { OUROBOROS_CONNECTIONS: [KIMI_ROW] } });
-    const draft = await world.mount('accounts/key/new/kimi-payg');
     const field = (name) => world.find(`[data-connection-field="${name}"]`);
-    assert.equal(field('base_url').value, 'https://api.moonshot.ai/v1');
-    assert.equal(field('base_url').readOnly, true);
-    assert.match(world.container.textContent, /Usage is billed per token/);
+    const plans = () => world.container.querySelectorAll('[data-kimi-plan-value]');
+    const press = async (target) => { await world.container.fire('click', { target }); await settle(); };
+    const form = () => [plans().filter((plan) => plan.getAttribute('aria-pressed') === 'true').map((plan) => plan.dataset.kimiPlanValue),
+        world.find('[data-connection-label]').value, field('base_url').value, field('base_url').readOnly, world.find('[data-key-lead]').textContent];
+    // The pay-as-you-go link opens on its plan: its address, key, words, and no Test before the key is saved.
+    const draft = await world.mount('accounts/key/new/kimi-payg');
+    assert.deepEqual(plans().map((plan) => [plan.textContent, plan.disabled]), [['Membership', false], ['Pay as you go', false]]);
+    assert.deepEqual(form(), [['kimi-payg'], 'Kimi Open Platform', KIMI_PAYG.baseUrl, true, 'Connect your Kimi Open Platform API key.']);
+    const says = (...words) => words.forEach((word) => assert.ok(world.container.textContent.includes(word), word));
+    says('Billed per token on Kimi Open Platform.', 'Open Platform API key', 'Test makes one request billed per token', 'Kimi Code membership keys do not work here.');
     assert.equal(world.find('[data-connection-test]'), null);
+    // Another plan on the new key: its own address, name and words; the key typed for the other plan is not carried over.
     field('api_key').value = 'synthetic-platform-key';
     await world.container.fire('input', { target: field('api_key') });
-    await world.container.fire('click', { target: world.find('[data-editor-save]') });
-    await settle();
+    await press(plans()[0]);
+    assert.deepEqual(form(), [['kimi-code'], 'Kimi Code', KIMI_CODE.baseUrl, true, 'Connect your Kimi Code membership key.']);
+    assert.equal(field('api_key').value, '', 'a key typed for one plan never goes to the other');
+    says('Uses your Kimi Code membership and its usage limits.', 'Membership key', 'Test makes one request on your membership', 'official terms');
+    assert.doesNotMatch(world.container.textContent, /billed per token/i);
+    await press(plans()[1]);
+    assert.deepEqual([form()[0], field('api_key').value], [['kimi-payg'], '']);
+    assert.equal(world.posts().length, 0, 'choosing a plan writes nothing');
+    field('api_key').value = 'synthetic-platform-key';
+    await world.container.fire('input', { target: field('api_key') });
+    await press(world.find('[data-editor-save]'));
     const [code, payg] = world.state.values.OUROBOROS_CONNECTIONS;
-    assert.equal(code.profile, 'kimi-code');
-    assert.deepEqual([payg.profile, payg.base_url], ['kimi-payg', 'https://api.moonshot.ai/v1']);
+    assert.deepEqual(code, KIMI_ROW, 'the membership key is untouched');
+    assert.deepEqual([payg.profile, payg.base_url, payg.label, payg.api_key], ['kimi-payg', KIMI_PAYG.baseUrl, 'Kimi Open Platform', 'synthetic-platform-key']);
+    assert.notEqual(payg.name, code.name);
     draft.unmount();
+    // The list says what pays for each key, whatever its name.
+    const list = await world.mount('accounts');
+    const heads = world.find('[data-key-rows]').children;
+    assert.match(heads.find((head) => head.dataset.entryId === `openai-compatible@${code.name}`).textContent, /Kimi membership key/);
+    assert.match(heads.find((head) => head.dataset.entryId === `openai-compatible@${payg.name}`).textContent, /Kimi pay as you go/);
+    list.unmount();
+    // A saved key keeps its plan: the strip says so and a press changes nothing; its Test names that plan's profile.
     const saved = await world.mount(`accounts/key/openai-compatible/${payg.name}`);
-    assert.equal(field('base_url').readOnly, true);
-    assert.match(world.container.textContent, /Provider charges may apply/);
-    world.state.testAnswer = () => ({ ok: true });
-    await world.container.fire('click', { target: world.find('[data-connection-test]') });
-    await settle();
+    assert.deepEqual(plans().map((plan) => plan.disabled), [true, true]);
+    assert.match(world.container.textContent, /A saved key keeps its plan\. For the other, add another Kimi key\./);
+    await press(plans()[0]);
+    assert.deepEqual(form().slice(0, 4), [['kimi-payg'], 'Kimi Open Platform', KIMI_PAYG.baseUrl, true]);
+    world.state.testAnswer = () => ({ ok: true, model: 'kimi-k3' });
+    await press(world.find('[data-connection-test]'));
     assert.deepEqual(world.state.askedTests.at(-1).overrides, { profile: 'kimi-payg' });
+    assert.match(world.find('[data-editor-result]').textContent, /^Works.*· model tested: kimi-k3$/);
     saved.unmount();
+});
+
+// Two keys are never one: a key is removed while a role still names it, then the other plan's key is added. It takes a
+// name of its own, so that role does not land on the other plan's key and its billing.
+test('a new Kimi key never takes a name a role or an agent still holds', async (t) => {
+    const world = server(t, { values: { OUROBOROS_MODEL: 'openai-compatible@kimi-code::k3.1-pro', OUROBOROS_SUBAGENTS: { enabled: true, items: [
+        { subagent_id: 'scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai-compatible@kimi-open-platform::kimi-k3' } }] } } });
+    for (const [path, name] of [['accounts/key/new/kimi-payg', 'kimi-open-platform-2'], ['accounts/key/new/kimi-code', 'kimi-code-2']]) {
+        const page = await world.mount(path);
+        world.find('[data-connection-field="api_key"]').value = 'synthetic-key';
+        await world.container.fire('input', { target: world.find('[data-connection-field="api_key"]') });
+        await world.container.fire('click', { target: world.find('[data-editor-save]') });
+        await settle();
+        assert.equal(world.state.values.OUROBOROS_CONNECTIONS.at(-1).name, name, path);
+        page.unmount();
+    }
 });
 
 /** A server whose read marks the named keys `launch_backed`, as the settings read does for a key the launch holds. */
@@ -3422,7 +3494,7 @@ test('a key the launch holds has no Remove, says why and keeps Turn off; a norma
 
 test('setup\'s key rows: a named key the launch holds has no Remove and says why; a draft, a key only this setup saved and an unmarked key keep it', async (t) => {
     const { createConnectionsEditor, LAUNCH_KEY_NOTE } = await import('../modules/settings_connections.js');
-    const { KIMI_CODE } = await import('../modules/kimi_code_preset.js');
+    const { KIMI } = await import('../modules/kimi_code_preset.js');
     server(t);
     const element = globalThis.Element;
     globalThis.Element = NodeStub;
@@ -3430,7 +3502,7 @@ test('setup\'s key rows: a named key the launch holds has no Remove and says why
     const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
     const mount = (rows, held, launchBacked, answer) => {
         const root = new Stub('div');
-        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible, presets: [KIMI_CODE] })}</div>`;
+        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible, presets: [KIMI] })}</div>`;
         const sent = [];
         const editor = createConnectionsEditor({ root, test: async (body) => { sent.push(body); return answer; } });
         editor.load({ OUROBOROS_CONNECTIONS: rows }, { modelSlots: [], saved: held, launchBacked });
@@ -3521,7 +3593,7 @@ test('links in the key page\'s note and in setup\'s note take the theme ink, not
     assert.match(rule, /font-weight: 600/);
     assert.match(css, /:is\(\.connection-note, \.settings-card-note\) a:not\(\.btn\):focus-visible \{[^}]*outline: 2px solid var\(--focus-accent-border\)/);
     assert.doesNotMatch(rule, /#[0-9a-f]{3,8}\b|rgb\(/i, 'no literal colour that could fail in one theme');
-    const { KIMI_CODE } = await import('../modules/kimi_code_preset.js');
+    const { KIMI } = await import('../modules/kimi_code_preset.js');
     const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
-    assert.ok(providerSettingsCard({ ...compatible, presets: [KIMI_CODE] }).includes('connection-note'), 'setup\'s card draws its note in the container the rule names');
+    assert.ok(providerSettingsCard({ ...compatible, presets: [KIMI] }).includes('connection-note'), 'setup\'s card draws its note in the container the rule names');
 });

@@ -68,7 +68,9 @@ from ouroboros.request_wire_receipts import (
     _reseal_same_route,
     bind_wire_candidate,
     bind_wire_compatibility_receipt,
+    cache_hint_address,
     cache_hint_holders,
+    drop_cache_hint,
     message_reasoning_content_holders,
     observe_wire_semantics,
     rebind_clock_candidate,
@@ -100,9 +102,10 @@ _CAPABILITY_REJECTION_MARKERS = (
     "no endpoints found",
 )
 _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
-# A Go or serde decoder's refusal of one field it does not know (``json: unknown field "x"``, ``unknown field `x```):
-# it names that field, and serde then lists every field it expects, so the wording implicates the named field alone.
-_UNKNOWN_FIELD = re.compile(r"\bunknown field\W+([a-z_][a-z0-9_]*)")
+_FIELD_PATH = r"[a-z_][a-z0-9_]*(?:\[-?\d+\]|\.[a-z0-9_]+)*"
+# A serde refusal names one unknown field; the fields it lists next are not refused.
+_UNKNOWN_FIELD = re.compile(rf"\bunknown field\W+({_FIELD_PATH})")
+_LEADING_FIELD = re.compile(rf"^(?:(?:the |unrecognized request argument supplied:\s*|(?:unknown |unsupported |invalid )?parameter[:\s]+)*)['\"`]?({_FIELD_PATH})")
 # A capability refusal whose object is the model's thinking refuses the standard effort field
 # without naming it (Ollama maps reasoning_effort to think: '"<model>" does not support thinking').
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
@@ -318,6 +321,8 @@ def _bind_with_applications(
     fixed_ordinal: Optional[int] = None,
     bound_field_prefix: WireCandidateManifest | None = None,
 ) -> WireCandidateManifest:
+    bind = functools.partial(bind_wire_candidate, target=target, api_surface=api_surface,
+                             source_payload=source_payload, requested_effort=requested_effort)
     if fixed_spec is not None:
         effort = requested_effort
         dialect = fixed_spec.tool_dialect
@@ -340,59 +345,18 @@ def _bind_with_applications(
             fixed_spec.reason_code,
             fixed_spec.task_local,
         )
-        return bind_wire_candidate(
-            target=target,
-            api_surface=api_surface,
-            source_payload=source_payload,
-            candidate_spec=spec,
-            requested_effort=requested_effort,
-            ladder_ordinal=fixed_ordinal or 1,
-            applied_actions=applications,
-            bound_field_prefix=bound_field_prefix,
-        )
+        return bind(candidate_spec=spec, ladder_ordinal=fixed_ordinal or 1,
+                    applied_actions=applications, bound_field_prefix=bound_field_prefix)
     if bound_field_prefix is not None:
         spec = _candidate_spec_for_action(bound_field_prefix.physical_payload(), applications[-1].action)
-        return bind_wire_candidate(
-            target=target, api_surface=api_surface, source_payload=source_payload,
-            candidate_spec=spec, requested_effort=requested_effort, ladder_ordinal=len(applications) + 1,
-            applied_actions=applications, bound_field_prefix=bound_field_prefix,
-        )
-    if applications:
-        current = bind_wire_candidate(
-            target=target,
-            api_surface=api_surface,
-            source_payload=source_payload,
-            candidate_spec=WireCandidateSpec(
-                infer_tool_dialect(source_payload),
-                requested_effort,
-                "requested_wire_form",
-            ),
-            requested_effort=requested_effort,
-            ladder_ordinal=1,
-        ).physical_payload()
-        for index, item in enumerate(applications, start=1):
-            spec = _candidate_spec_for_action(current, item.action)
-            candidate = bind_wire_candidate(
-                target=target,
-                api_surface=api_surface,
-                source_payload=source_payload,
-                candidate_spec=spec,
-                requested_effort=requested_effort,
-                ladder_ordinal=index + 1,
-                applied_actions=applications[:index],
-            )
-            current = candidate.physical_payload()
-        return candidate
-    return bind_wire_candidate(
-        target=target,
-        api_surface=api_surface,
-        source_payload=source_payload,
-        candidate_spec=WireCandidateSpec(
-            infer_tool_dialect(source_payload), requested_effort, "requested_wire_form",
-        ),
-        requested_effort=requested_effort,
-        ladder_ordinal=1,
-    )
+        return bind(candidate_spec=spec, ladder_ordinal=len(applications) + 1,
+                    applied_actions=applications, bound_field_prefix=bound_field_prefix)
+    candidate = bind(candidate_spec=WireCandidateSpec(infer_tool_dialect(source_payload), requested_effort,
+                                                      "requested_wire_form"), ladder_ordinal=1)
+    for index, item in enumerate(applications, start=1):
+        spec = _candidate_spec_for_action(candidate.physical_payload(), item.action)
+        candidate = bind(candidate_spec=spec, ladder_ordinal=index + 1, applied_actions=applications[:index])
+    return candidate
 
 
 def _first_durable_action(
@@ -516,12 +480,12 @@ def _records_for_step(
         resolution = resolve_wire_actions(
             profile,
             requested_effort=payload_effort(payload) or requested_effort,
-            records=read_wire_action_records(profile),
+            records=(record for record in read_wire_action_records(profile)
+                     if not _changes_kimi_effort(target, record.action)),
         )
         if resolution.effort_conflict:
             continue
-        selected.extend((profile, action) for action in resolution.actions
-                        if not _changes_kimi_effort(target, action))
+        selected.extend((profile, action) for action in resolution.actions)
     return tuple(selected)
 
 
@@ -729,7 +693,8 @@ def registered_source_payload(payload: Mapping[str, Any]) -> Optional[Mapping[st
 
 
 def note_wire_send_succeeded(capture: Any, target: Optional[Dict[str, Any]] = None, *,
-                             unpriced_add_on: bool = False, has_nontext_input: bool = False) -> None:
+                             unpriced_add_on: bool = False, has_nontext_input: bool = False,
+                             prompt_cache_ttl: Optional[str] = None) -> None:
     state = _WIRE_CALL_STATE.get()
     if not isinstance(capture, PhysicalAttemptCapture):
         return
@@ -737,6 +702,8 @@ def note_wire_send_succeeded(capture: Any, target: Optional[Dict[str, Any]] = No
         target["received_attempt_id"] = capture.attempt_id
         target["received_unpriced_add_on"] = unpriced_add_on
         target["received_has_nontext_input"] = bool(has_nontext_input)
+        if prompt_cache_ttl is not None:
+            target["received_prompt_cache_ttl"] = prompt_cache_ttl
     if state.current and capture.candidate_raw_sha256 == state.current.candidate.candidate_sha256:
         _WIRE_CALL_STATE.set(replace(state, settled=(state.current, capture)))
 
@@ -796,6 +763,8 @@ def _wire_rejection(error: Any) -> _WireRejection:
         if locs and len({loc.rsplit(".", 1)[-1] for loc in locs}) == 1:
             param = typed_param = locs[0]
     code = str(node.get("code") or getattr(error, "code", "") or "").lower()
+    if not code or code.isdecimal():
+        code = str(node.get("type") or getattr(error, "type", "") or code).lower()
     metadata = node.get("metadata") if isinstance(node.get("metadata"), Mapping) else {}
     routing_step = str(metadata.get("failed_routing_step") or "").strip().lower()
     values = node.get("allowed_values", node.get("enum"))
@@ -924,9 +893,15 @@ def _field_drop(*fields: str) -> Dict[str, Any]:
 
 
 def _changes_kimi_effort(target, action) -> bool:
-    from ouroboros.kimi_code import adjustable_effort
+    from ouroboros.kimi_code import known_adjustable_effort
 
-    return adjustable_effort(target) and (action.get("field") == "effort" or "reasoning_effort" in action.get("fields", ()))
+    return known_adjustable_effort(target) and (action.get("field") == "effort" or "reasoning_effort" in action.get("fields", ()))
+
+
+def _shape_refusal(evidence: _WireRejection) -> bool:
+    status = evidence.status
+    return (status is not None and 400 <= status < 500 and status not in _NON_COMPATIBILITY_4XX
+            and not any(token in evidence.code for token in _NON_COMPATIBILITY_CODE_TOKENS))
 
 
 def _classify_action(
@@ -934,20 +909,13 @@ def _classify_action(
     *,
     evidence: _WireRejection,
 ) -> Optional[PendingWireAction]:
-    status_code, message = evidence.status, evidence.message
-    if (
-        status_code is None
-        or not 400 <= status_code < 500
-        or status_code in _NON_COMPATIBILITY_4XX
-    ):
+    if not _shape_refusal(evidence):
         return None
-    low = str(message or "").lower()
-    if any(token in evidence.code for token in _NON_COMPATIBILITY_CODE_TOKENS):
-        return None
+    low = evidence.message
     candidate = registered.candidate
     profile = candidate.accepted_profile
     payload = candidate.physical_payload()
-    hint = (_named_cache_hint(payload, evidence, low)
+    hint = (_named_cache_hint(payload, evidence, low)[0]
             or _named_message_reasoning_content(payload, evidence, low, provider=profile.provider))
     if hint:  # before every value guard: a refused part echoes its marker as the refused value
         return PendingWireAction(profile, _field_drop(hint))
@@ -1101,23 +1069,38 @@ _HINT_REFUSAL_MARKERS = (*_CAPABILITY_REJECTION_MARKERS, *_VALUE_REJECTION_MARKE
 _SCHEMA_VALIDATION_MARKERS = ("extra inputs", "extra_forbidden", "input should be")
 
 
-def _named_cache_hint(payload: Mapping[str, Any], evidence: _WireRejection, low: str) -> str:
-    """The narrowest prompt-cache hint carrier a refusal names and the request carries, else ""."""
+def _named_cache_hint(payload: Mapping[str, Any], evidence: _WireRejection, low: str, *, exact=False) -> tuple[str, str]:
+    """A cache field this refusal names, and its location when the provider gives one."""
+    if not any(marker in low for marker in _HINT_REFUSAL_MARKERS):
+        return "", ""
     unknown = _UNKNOWN_FIELD.search(low)
-    if (unknown and unknown.group(1) not in {"cache_control", "ttl"}) or (
-            evidence.typed_param and "cache_control" not in evidence.typed_param):
-        return ""
+    named = evidence.typed_param or (unknown[1] if unknown else "")
+    if exact and not named and (leading := _LEADING_FIELD.match(low)):
+        named = leading[1]
+    if named:
+        named = named.removeprefix("body.")
+        field, at = cache_hint_address(named)
+        if unknown and unknown[1] not in {named, field, named.rsplit(".", 1)[-1]} and cache_hint_address(unknown[1]) != (field, at):
+            return "", ""
+        if named == "prompt_cache_key" and named in payload:
+            return named, ""
+        if field and cache_hint_holders(payload, field, at=at):
+            return field, at
+        if named != "ttl" or exact:  # the legacy bound classifier can still read a contextualized TTL refusal
+            return "", ""
+    if exact:
+        return "", ""
     named = f"{evidence.param} {low}"
-    if "cache_control" not in named or not any(marker in low for marker in _HINT_REFUSAL_MARKERS):
-        return ""
+    if "cache_control" not in named:
+        return "", ""
     for field, implicated in (
         ("cache_control.ttl", "ttl" in _error_tokens(named)),
         ("tools.cache_control", re.search(r"\btools\W+(?:\d+\W+)?cache_control\b", named) is not None),
         ("cache_control", True),
     ):
         if implicated and _field_is_present(payload, field):
-            return field
-    return ""
+            return field, ""
+    return "", ""
 
 
 def _field_less_hint_drop(
@@ -1220,7 +1203,7 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
         phys_cur = registered.candidate.physical_payload()
         speculative_cache = (
             pending.action.get("fields") == ("cache_control",)
-            and not _named_cache_hint(phys_cur, evidence, evidence.message.lower())
+            and not _named_cache_hint(phys_cur, evidence, evidence.message)[0]
         )
         compound_blind = state.speculative_cache_drop
         applied = WireAppliedAction.reactive(pending, task_local=registered.candidate.task_local)
@@ -1346,16 +1329,18 @@ def plan_nonlearning_optional_retry(
     payload: Mapping[str, Any], *, error: Any, body_error: bool = False,
     target: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Keep carrier-less optional-field recovery closed and non-durable."""
-    if payload_effort(payload) or _context_overflow_evidence(error):
-        return None
-    if not isinstance(error, Mapping if body_error else BaseException):
+    """Repair named fields on the last carrierless body without teaching the route."""
+    if payload_effort(payload) or not isinstance(error, Mapping if body_error else BaseException):
         return None
     evidence = _wire_rejection(error)
-    status, low = evidence.status, evidence.message
-    if (status is None or not 400 <= status < 500 or status in _NON_COMPATIBILITY_4XX
-            or any(token in evidence.code for token in _NON_COMPATIBILITY_CODE_TOKENS)):
+    if not _shape_refusal(evidence) or _context_overflow_evidence(error):
         return None
+    low = evidence.message
+    hint, at = _named_cache_hint(payload, evidence, low, exact=True)
+    if evidence.status in {400, 422} and hint in CACHE_HINT_FIELDS:
+        repaired = copy.deepcopy(dict(payload))
+        drop_cache_hint(repaired, hint, at=at)
+        return repaired
     provider = str((target or {}).get("provider") or "").strip().lower()
     if not (target or {}).get("requires_reasoning_echo") and (
             _named_message_reasoning_content(payload, evidence, low, provider=provider)
@@ -1363,29 +1348,28 @@ def plan_nonlearning_optional_retry(
         repaired = copy.deepcopy(dict(payload))
         _drop_message_reasoning_content(repaired)
         return repaired
-    if not any(m in low for m in (*_VALUE_REJECTION_MARKERS, *_CAPABILITY_REJECTION_MARKERS)) or _value_evidence(low):
-        return None
-    if _parameter_filter_refusal(evidence):
-        filtered = _parameter_filter_drop(payload, evidence)
-        if filtered is None:
-            return None  # the typed refusal persists with no sampling knob left: the provider's error stands
-        named = [field for field in filtered["fields"] if field in payload]
+    if hint == "prompt_cache_key":
+        named = [hint]
+    elif _parameter_filter_refusal(evidence):
+        named = (_parameter_filter_drop(payload, evidence) or {}).get("fields", [])
     else:
+        if not any(m in low for m in (*_VALUE_REJECTION_MARKERS, *_CAPABILITY_REJECTION_MARKERS)) or _value_evidence(low):
+            return None
+        unknown = _UNKNOWN_FIELD.search(low)
+        refused = evidence.typed_param or (unknown[1] if unknown else "")
+        if not refused and (leading := _LEADING_FIELD.match(low)) and cache_hint_address(leading[1])[0]:
+            return None  # a named but absent marker cannot implicate a later field in the diagnostic
         named = [
             field for field in _NON_REASONING_OPTIONAL_FIELDS
             if field in payload and (
-                (field in _error_tokens(low)) if field in {"stream", "stream_options"}
-                else (field in low or field.replace("_", ".") in low)
+                refused == field if refused else field in _error_tokens(low) or field.replace("_", ".") in low
             ) and not (field == "temperature" and _allowed_temperatures(evidence) is not None)
         ]
     if "stream" in named and "stream_options" in payload and "stream_options" not in named:
         named.append("stream_options")
     if not named:
         return None
-    repaired = copy.deepcopy(dict(payload))
-    for field in named:
-        repaired.pop(field, None)
-    return repaired
+    return {key: copy.deepcopy(value) for key, value in payload.items() if key not in named}
 
 
 def plan_wire_retry_from_body_error(error: Any) -> Optional[Dict[str, Any]]:
@@ -1480,12 +1464,15 @@ def plan_next_wire_retry(
             send.candidate.accepted_profile, _field_drop("tools.cache_control")))
         if google is not None:
             return google
-    planned = (
-        plan_wire_retry_from_body_error(error)
-        if body_error else
-        plan_wire_retry_from_exception(error)
-        if isinstance(error, BaseException) else None
-    )
+    if not isinstance(error, Mapping if body_error else BaseException):
+        return None
+    from ouroboros.failure_classification import raised_refusal_conflicts
+
+    evidence = _wire_rejection(error)
+    if not body_error and raised_refusal_conflicts(error, evidence.status):
+        return None
+    overflow = _context_overflow_evidence(error)
+    planned = None if overflow else _plan_retry(evidence)
     if planned is not None:
         return planned
     dialect_retry = _plan_direct_dialect_retry(
@@ -1494,20 +1481,14 @@ def plan_next_wire_retry(
     )
     if dialect_retry is not None:
         return dialect_retry
-    overflow, evidence = _context_overflow_evidence(error), _wire_rejection(error)
     hint_retry = None if overflow else _plan_retry(evidence, classify=_classify_hint_refusal)
     if hint_retry is not None:
         return hint_retry
-    repaired = plan_nonlearning_optional_retry(
-        current,
-        error=error,
-        body_error=body_error,
-        target=target,
-    )
-    if repaired is None and registered is None and target is not None and not overflow:
-        if _refuses_hint(target, current, evidence):
-            # No candidate binds this send, so nothing can be learned: its hint goes for this call only.
-            return {key: copy.deepcopy(value) for key, value in current.items() if key != "temperature"}
+    if overflow:
+        return None
+    repaired = plan_nonlearning_optional_retry(current, error=error, body_error=body_error, target=target)
+    if repaired is None and registered is None and target is not None and _refuses_hint(target, current, evidence):
+        return {key: copy.deepcopy(value) for key, value in current.items() if key != "temperature"}
     return repaired
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Sequence, Tuple
 
@@ -389,7 +390,17 @@ def _validate_physical_tool_choice(
     return catalog_names
 
 
-def cache_hint_holders(payload: Mapping[str, Any], field: str) -> list:
+def cache_hint_address(path: str) -> tuple[str, str]:
+    """Translate a provider's field path to our cache field and an optional holder address."""
+    path = re.sub(r"\[(-?\d+)\]", r".\1", path.removeprefix("body."))
+    parent, marker, tail = path.partition("cache_control")
+    if not marker or tail not in {"", ".ttl"} or (parent and not parent.endswith(".")):
+        return "", ""
+    field = "cache_control.ttl" if tail else "tools.cache_control" if parent.startswith("tools.") else marker
+    return field, parent[:-1] if parent != "tools." else ""
+
+
+def cache_hint_holders(payload: Mapping[str, Any], field: str, *, at: str = "") -> list:
     """The objects carrying the prompt-cache hint ``field`` names (``CACHE_HINT_FIELDS``):
     ``tools`` items, ``system``/``messages`` items, their blocks and a tool_result's nested
     blocks, the send-time finalizer's holder set (replayed native content stays untouched)."""
@@ -407,11 +418,22 @@ def cache_hint_holders(payload: Mapping[str, Any], field: str) -> list:
             holders.extend(holder for holder in (item, *blocks, *nested) if "cache_control" in holder and (
                 field != "cache_control.ttl"
                 or isinstance(holder["cache_control"], dict) and "ttl" in holder["cache_control"]))
-    return holders
+    if not at:
+        return holders
+    selected: Any = payload
+    for segment in at.split("."):
+        if isinstance(selected, Mapping):
+            selected = selected.get(segment)
+        elif isinstance(selected, list) and re.fullmatch(r"-1|[0-9]{1,9}", segment):
+            index = int(segment)
+            selected = selected[index] if -len(selected) <= index < len(selected) else None
+        else:
+            return []
+    return [holder for holder in holders if holder is selected]
 
 
-def _drop_cache_hint(payload: Dict[str, Any], field: str) -> None:
-    holders = cache_hint_holders(payload, field)
+def drop_cache_hint(payload: Dict[str, Any], field: str, *, at: str = "", flatten: bool = False) -> None:
+    holders = cache_hint_holders(payload, field, at=at)
     if not holders:
         raise ValueError("drop action source field is absent")
     for holder in holders:
@@ -419,7 +441,7 @@ def _drop_cache_hint(payload: Dict[str, Any], field: str) -> None:
             holder["cache_control"].pop("ttl", None)
         else:
             holder.pop("cache_control", None)
-    if field != "cache_control":
+    if field != "cache_control" or not flatten:
         return
     # A user/tool row that became a one-part text list to carry its marker reads as the
     # plain string again, the shape this lane sent before it carried markers.
@@ -450,7 +472,7 @@ def _drop_message_reasoning_content(payload: Dict[str, Any]) -> None:
 
 def _drop_path(payload: Dict[str, Any], path: str) -> None:
     if path in CACHE_HINT_FIELDS:
-        _drop_cache_hint(payload, path)
+        drop_cache_hint(payload, path, flatten=True)
         return
     if path == MESSAGE_REASONING_CONTENT_FIELD:
         _drop_message_reasoning_content(payload)

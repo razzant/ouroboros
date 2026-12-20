@@ -1936,16 +1936,29 @@ test('a Project room with a copied tier can claim it on tap, prices other models
 });
 
 
-test('a room following Main explains the current Kimi tier without changing the helper range', async () => {
+// The setup contract's Kimi table (kimi_code.effort_contract), substituted: the hint says what the server's table sends.
+const KIMI_TIERS = { none: 'low', minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'max', max: 'max', ultra: 'max' };
+const kimiContract = (tiers = KIMI_TIERS) => ({ 'openai-compatible': { kimiEffort: { tiers, profiles: {
+    'kimi-code': { adjustable: ['k3.1-pro'], fixed: ['kimi-for-coding-highspeed'], default: 'adjustable' },
+    'kimi-payg': { adjustable: ['kimi-k3'], fixed: ['kimi-k2.6'], default: 'generic' } } } } });
+const kimiSettings = (name, profile, providerProfiles = kimiContract()) => (doc) => ({ ...doc,
+    OUROBOROS_CONNECTIONS: [{ kind: 'openai-compatible', name, profile }], _meta: { ...doc._meta, setup_contract: { providerProfiles } } });
+
+test('a room following Main explains the current Kimi level from the setup contract without changing the helper range', async () => {
     const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
-    for (const [profile, model, expected] of [['kimi-code', 'k3.1-pro', 'Kimi Code: high.'],
-        ['kimi-payg', 'kimi-k3', 'Kimi PAYG: high.'], ['kimi-code', 'kimi-for-coding-highspeed', 'Kimi: fixed effort.'], ['', 'kimi-k3', '']]) {
+    for (const [profile, model, expected, providerProfiles] of [['kimi-code', 'k3.1-pro', 'Kimi: High.'],
+        ['kimi-payg', 'kimi-k3', 'Kimi: High.'], ['kimi-code', 'kimi-for-coding-highspeed', 'Kimi: fixed effort.'],
+        ['kimi-payg', 'kimi-k2.6', 'Kimi: fixed effort.'], ['kimi-payg', 'future-model', ''], ['', 'kimi-k3', ''],
+        // Main on the network names this model as written, suffix and all: the membership's default rule applies to it.
+        ['kimi-code', 'k3.1-pro (local)', 'Kimi: High.'],
+        ['kimi-code', 'k3.1-pro', '', {}],  // no table, no claim
+        ['kimi-code', 'k3.1-pro', 'Kimi: Max.', kimiContract({ ...KIMI_TIERS, medium: 'max', high: 'max' })]]) {
         const r = room({ main: `${id}::${model}`, storeOptions: { connections: [{ id, kind, name, configured: true }],
-            settings: { OUROBOROS_CONNECTIONS: [{ kind, name, profile }] } } });
+            settings: kimiSettings(name, profile, providerProfiles) } });
         await r.press(r.effortHead);
         await flush();
         assert.equal(r.reads.settings, 1);
-        assert.equal(r.controls.model.effortHint('medium'), expected);
+        assert.equal(r.controls.model.effortHint('medium'), expected, `${profile} ${model}`);
         const hint = r.effortHint.querySelector('.ui-hint-text').textContent;
         if (expected) assert.ok(hint.includes(expected));
         else assert.doesNotMatch(hint, /Kimi/);
@@ -1959,13 +1972,13 @@ test('opening Effort again recovers the Kimi hint after a failed first read', as
     const r = room({ main: `${id}::kimi-k3`, storeOptions: { connections: [{ id, kind, name, configured: true }],
         settings: (doc) => {
             if (!failed) { failed = true; throw new Error('offline'); }
-            return { ...doc, OUROBOROS_CONNECTIONS: [{ kind, name, profile: 'kimi-payg' }] };
+            return kimiSettings(name, 'kimi-payg')(doc);
         } } });
     const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
     await r.press(r.effortHead); await flush();
     assert.doesNotMatch(hint(), /Kimi/);
     await r.press(r.effortHead); await r.press(r.effortHead); await flush();
     assert.equal(r.reads.settings, 2);
-    assert.match(hint(), /Kimi PAYG\W+high\b/);
+    assert.match(hint(), /Kimi: High\./);
     r.controls.destroy();
 });

@@ -27,7 +27,7 @@ def test_kimi_request_uses_profile_and_echoes_reasoning_on_the_next_tool_round(s
     server.exchange = True
     messages = [{'role': 'system', 'content': [{'type': 'text', 'text': 'Stable', 'cache_control': {'type': 'ephemeral', 'ttl': '1h'}}]},
                 {'role': 'assistant', 'content': 'A pre-existing foreign turn.'}, {'role': 'user', 'content': 'Read file.'}]
-    first, usage = chat(messages=messages, tools=TOOLS, temperature=.1, reasoning_effort='minimal', bypass_response_cache=True)
+    first, usage = chat(messages=messages, tools=TOOLS, default_temperature=.1, reasoning_effort='minimal', bypass_response_cache=True)
     call = first['tool_calls'][0]
     assert call['id'] == 'call_fixture' and first['reasoning_content'] == 'Read it first.'
     reply, _ = chat(messages=[*messages, first, {'role': 'tool', 'content': 'four', 'tool_call_id': call['id']}],

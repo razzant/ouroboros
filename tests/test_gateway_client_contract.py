@@ -502,8 +502,13 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
     for key, cls in rows.items():
         for row in contract[key]:
             assert set(row) == set(typing.get_type_hints(cls)), key
-    for profile in contract["providerProfiles"].values():
-        assert set(profile) == set(typing.get_type_hints(client_contracts.SetupProviderProfile))
+    profile_fields = set(typing.get_type_hints(client_contracts.SetupProviderProfile))
+    for kind, profile in contract["providerProfiles"].items():
+        assert set(profile) == (profile_fields if kind == "openai-compatible" else profile_fields - {"kimiEffort"}), kind
+    effort = contract["providerProfiles"]["openai-compatible"]["kimiEffort"]
+    assert set(effort) == set(typing.get_type_hints(client_contracts.SetupKimiEffort))
+    for rules in effort["profiles"].values():
+        assert set(rules) == set(typing.get_type_hints(client_contracts.SetupKimiEffortProfile))
     for preset in bootstrap["localPresets"].values():
         assert set(preset) == set(typing.get_type_hints(client_contracts.SetupLocalPreset))
     fixed = set(typing.get_type_hints(client_contracts.SetupInitialState))
