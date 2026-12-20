@@ -279,7 +279,9 @@ export function noteToolCall(record, observation) {
  * is never explicitly emptied while the turn counts calls.
  */
 export function noteToolHostMetrics(record, host) {
-    for (const observation of host?.evidence?.observations || []) applyToolObservation(record, observation);
+    let clearedNotice = false;
+    for (const observation of host?.evidence?.observations || [])
+        clearedNotice = applyToolObservation(record, observation).clearedNotice || clearedNotice;
     const fold = ensureToolFold(record);
     if (host?.evidence?.coverage) { fold.coverage = host.evidence.coverage; fold.legacy = host.evidence.legacy; }
     if (record.finished) for (const call of fold.calls.values()) {
@@ -296,9 +298,8 @@ export function noteToolHostMetrics(record, host) {
         waits: host?.waits ? new Set(host.waits.map(id => `tool:${record.groupId}:${id}`))
             : host?.errors == null ? known.waits : undefined,
     };
-    return toolEvidenceView(record.toolFold);
+    return { ...toolEvidenceView(record.toolFold), clearedNotice };
 }
-
 // Fold each invocation before rebuilding its row from observations and totals.
 export function applyToolObservation(record, observation) {
     const key = observation.key;
@@ -307,16 +308,15 @@ export function applyToolObservation(record, observation) {
     const view = toolEvidenceView(record.toolFold);
     record.toolCalls = view.calls;
     record.toolErrors = view.errors;
-    // A plain failure after terminal lives in the fold, not in a stale 'may still settle' notice.
+    // An accepted failure retires only the provisional wait; its actual diagnostic remains.
     const settled = record.toolFold.calls.get(key)?.settlement;
-    if (record.items && (settled?.status === 'ok' || (record.finished && !prior && settled))) {
+    if (record.items && settled && (settled.status === 'ok' || settled !== prior)) {
         const count = record.items.length;
-        record.items = record.items.filter(item => item.dedupeKey !== observation.key);
+        record.items = record.items.filter(item => item.dedupeKey !== key || !(settled.status === 'ok' || item.provisionalToolWait));
         view.clearedNotice = count !== record.items.length;
     }
     return view;
 }
-
 const perToolLine = (entries) => entries
     .filter(([name, n]) => name && n > 0)
     .map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(' · ');

@@ -497,6 +497,35 @@ const progressRow = (taskId, text, ts, extra = {}) => ({ task_id: taskId, role: 
     content: text, text, ts, chat_id: 1, history_id: `progress:${taskId}:${ts}`,
     history_position: { source: 'progress', offset: Date.parse(ts) }, ...extra });
 
+test('an active card receiving its first plain failure on reconnect drops only the provisional wait', async () => {
+    const history = [];
+    const f = fixture(history);
+    try {
+        f.emit('chat', progressRow(TASK, 'Still working', T('00:00')));
+        const waiting = call('plain', { tool: 'read_file' });
+        const failed = call('command', { tool: 'run_command' });
+        f.log({ ...failed, type: 'tool_call', status: 'non_zero_exit', is_error: true, exit_code: 7, ts: T('00:05') });
+        f.log({ ...waiting, type: 'tool_call_timeout', ts: T('00:10') });
+        f.open();
+        assert.match(f.text(), /operation may still settle · read_file/);
+        const obs = (id, tool, extra = {}) => ({ key: KEY(id), fact: 'settled', status: 'error', tool, ts: T('00:20'), ...extra });
+        history.push({ ...progressRow(TASK, 'Still working', T('00:00')), tool_evidence: { observations: [
+            obs('plain', 'read_file'), obs('command', 'run_command', { diagnostic: { status: 'non_zero_exit', exit_code: 7 } }),
+        ] } });
+        f.remount();  // the DOM fixture cannot patch existing folded-row markup; replay redraws from the still-live card record
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.notEqual(f.phase(), 'Done');
+        assert.doesNotMatch(f.text(), /operation may still settle/);
+        assert.match(f.text(), /2 tool calls · 2 errors · wait ended/);
+        assert.ok(f.titles().includes('A command returned exit code 7'));
+        f.log({ ...done, type: 'task_done', status: 'completed', tool_calls: 2, tool_errors: 2,
+            wait_ended_invocation_ids: ['plain'], _is_direct_chat: true, ts: T('01:00') });
+        await f.instance.refreshHistory({ revision: 2 });
+        assert.doesNotMatch(f.text(), /operation may still settle/);
+        assert.equal(f.titles().filter(t => t === 'A command returned exit code 7').length, 1);
+    } finally { f.close(); }
+});
+
 test('reload orders the evidence row before its check, as the live card does', async () => {
     const live = fixture();
     let liveTitles;

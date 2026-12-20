@@ -184,5 +184,5 @@ export function placeReplayedEvidence(record, fold, evidence, carrierTs, formatT
             invocation_not_started: settled.notStarted, is_error: seen.status === 'error' || seen.status === 'interrupted' }, seen.key) : checkFailureView(seen, seen.key));
         if (view) changed = placeToolDiagnostic(record, view, formatTs(view.sourceTs)) || changed;
     }
-    return changed;
+    return changed || fold.clearedNotice;
 }

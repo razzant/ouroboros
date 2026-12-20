@@ -73,6 +73,38 @@ def test_child_only_window_recovers_parent_tools_without_parent_speech(tmp_path)
     assert carriers[0]["task_terminal_status"] == "completed"
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_child_history_keeps_counted_wait_without_its_journal_row(tmp_path, published):
+    from ouroboros.agent_task_pipeline import _store_task_result
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.terminal_projection import append_terminal_projection
+
+    room = create_project(tmp_path, "wait-room", name="Wait room")
+    task = {"id": "child", "type": "task", "chat_id": room["chat_id"], "project_id": room["id"],
+            "parent_task_id": "parent", "root_task_id": "parent", "delegation_role": "subagent", "_attempt": 2}
+    write_task_result(tmp_path, "child", "running", **{key: value for key, value in task.items() if key != "id"})
+    _store_task_result(SimpleNamespace(drive_root=tmp_path), task, "Child finished.", {"rounds": 1}, {"tool_calls": [
+        {"tool": "read_file", "is_error": True, "status": "timeout", "wait_ended_invocation_id": "child-call"},
+    ]})
+    assert load_task_result(tmp_path, "child")["status"] == "completed"
+    if published:
+        assert append_terminal_projection(tmp_path, "child", task, {"chat_id": room["chat_id"]})
+    _write(tmp_path / "logs/progress.jsonl", [{"task_id": "child", "ts": TS, "chat_id": room["chat_id"],
+        "task_attempt": 2, "parent_task_id": "parent", "root_task_id": "parent", "delegation_role": "subagent",
+        "subagent_event": "completed", "content": "Child finished."}])
+    _write(tmp_path / "logs/tools.jsonl", [_tool("child", status="ok", task_attempt=1)])
+    [carrier] = [row for row in _room_read(tmp_path, room["chat_id"])["messages"]
+                 if row["task_id"] == "child" and "tool_evidence" in row]
+    assert carrier["task_attempt"] == 2
+    assert carrier["tool_calls"] == carrier["tool_errors"] == 1
+    assert carrier["tool_call_counts"] == {"read_file": 1}
+    assert carrier["wait_ended_invocation_ids"] == ["child-call"]
+    assert [(seen["key"], seen["fact"], seen["status"]) for seen in carrier["tool_evidence"]["observations"]] == [
+        ("tool:child:child-call", "settled", "ok"),
+    ]
+
+
 def test_speechless_current_root_is_addressed_without_importing_other_rooms(tmp_path, monkeypatch):
     from ouroboros.projects_registry import create_project
 

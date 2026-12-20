@@ -44,7 +44,8 @@ from ouroboros.host_notice import HISTORY_TEMPLATES, phrase, view as _notice_vie
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
-    PageRooms, answer_ending, apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
+    PageRooms, answer_ending, apply_current_ending, attach_current_outcomes, completed_tool_metrics, copied_answer_row,
+    copy_task_summary_metadata as _copy_task_summary_metadata,
     matches_history_attempt, matches_result_attempt, recorded_attempt, recorded_task_name, remember_terminal, restate_copied_endings,
     same_attempt_ending,
 )
@@ -421,7 +422,8 @@ def _annotate_terminal_task_truth(
             result = _load_terminal_result(data_dir, task_id, cache)
             observations = result.get("completion_observations") or {}
             deliveries = observations.get("delivery_counts", {}) if isinstance(observations, dict) else {}
-            counts = [result.get("tool_calls"), tool_counts.get(task_id)]
+            metrics = completed_tool_metrics(result) if result.get("status") in FINAL_STATUSES else {}
+            counts = [result.get("tool_calls"), tool_counts.get(task_id), metrics.get("tool_calls")]
             if isinstance(deliveries, dict):
                 counts.append(sum(row["calls"] for row in deliveries.values()
                                   if isinstance(row, dict) and type(row.get("calls")) is int and row["calls"] > 0))
@@ -446,9 +448,12 @@ def _annotate_terminal_task_truth(
                 # The aggregate above is discovery/coverage for the whole task.
                 # In a numbered row only its own count or a matching result's
                 # count belongs to the attempt; a recorded null is not a hole.
-                if "tool_calls" not in carrier:
-                    observed, current = recorded_attempt(carrier), recorded_attempt(result)
-                    if observed == current and matches_result_attempt(carrier, current):
+                observed, current = recorded_attempt(carrier), recorded_attempt(result)
+                if observed == current and matches_result_attempt(carrier, current):
+                    if "tool_errors" not in carrier:  # move the count and its wait list as one fact
+                        for key, value in metrics.items():
+                            carrier.setdefault(key, value)
+                    if "tool_calls" not in carrier:
                         count = (known_calls or None) if current is None else result.get("tool_calls")
                         if type(count) is int and count >= 0:
                             carrier["tool_calls"] = count

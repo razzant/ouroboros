@@ -418,12 +418,13 @@ export function selectCardAttempt(record, attempt) {
 
 /** A live card that missed its start (the page opened while its work ran) is told its attempt by the first live body that
  *  names one (work_status.js). What it already holds is that attempt's own — an observed journal, a held cause, its
- *  outgoing line — so it adopts the number alone: `selectCardAttempt` drops a previous attempt's presentation, and there
- *  is none. A repeat said before any attempt was known binds to this one, as to the first one selected. */
+ *  outgoing line — so it adopts the number and starts an attempt-local metric slot without clearing what it observed.
+ *  A repeat said before any attempt was known binds to this one, as to the first one selected. */
 export function adoptCardAttempt(record, attempt) {
     if (!record || record.cardAttempt != null || !Number.isSafeInteger(attempt) || attempt < 0) return false;
     bindStandardRetry(record, attempt);
     record.cardAttempt = attempt;
+    record.attemptMetrics = {};
     return true;
 }
 

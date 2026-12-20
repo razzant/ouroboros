@@ -799,7 +799,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         dialogue._completion_verdict(row, event),
         dialogue.terminal_delivery_clause(delivery),
     ])
-    from ouroboros.project_completion_facts import recorded_task_name
+    from ouroboros.project_completion_facts import completed_tool_metrics, recorded_task_name
 
     notice = completion_notice({**event, **row, "terminal_delivery": delivery})
     excerpt = "" if quiet else dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
@@ -824,6 +824,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
+        **({} if is_root else completed_tool_metrics(row)),
         **recorded_task_name(row),
         **{key: row[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
            if row.get(key) and not (report and key.startswith("wake_summary"))},

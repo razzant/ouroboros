@@ -721,6 +721,15 @@ def recorded_ending_details(row: dict) -> dict:
     return details
 
 
+def completed_tool_metrics(row: dict) -> dict:
+    observations = row.get("completion_observations")
+    metrics = observations.get("tool_metrics") if isinstance(observations, dict) else None
+    if not isinstance(metrics, dict) or recorded_attempt(metrics) != recorded_attempt(row):
+        return {}
+    return {key: metrics[key] for key in ("tool_calls", "tool_errors", "routing_tool_calls", "completion_tool_calls",
+                                          "tool_call_counts", "wait_ended_invocation_ids") if key in metrics}
+
+
 def remember_terminal(latest: dict, row: dict) -> dict:
     """The compact receipt of this publication and the newest such receipt represented on this page."""
     from ouroboros.project_dialogue import historical_terminal_projection

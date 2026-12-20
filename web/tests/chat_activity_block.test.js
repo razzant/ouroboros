@@ -1513,6 +1513,22 @@ const journal = (id, key, tool, ...facts) => facts.map(([fact, status = 'unknown
     ({ key: `tool:${id}:${key}`, tool, receipt: false, live: false, fact, status }));
 const errorWords = /\b\d+ errors?\b/;
 
+test('a card adopting its first attempt keeps a legacy discount on the row alone', () => {
+    const f = fixture();
+    try {
+        f.emit('chat', { task_id: TASK, role: 'assistant', is_progress: true, narration: true, content: 'Working' });
+        f.census([{ activity_id: TASK, chat_id: 1, kind: 'managed_task', phase: 'working', processing: { task_attempt: 2 } }]);
+        const waited = { task_id: TASK, tool: 'journal_write', invocation_id: 'old-wait' };
+        f.log({ ...waited, type: 'tool_call_timeout' });
+        f.log({ ...waited, type: 'tool_call', status: 'ok' });
+        f.log({ ...final, ...warnedTimeout, type: 'task_done', status: 'completed', task_attempt: 2,
+            tool_calls: 1, tool_errors: 1, _is_direct_chat: true });
+        assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'warn');
+        assert.match(f.meta(), /\b1 error\b/);
+        assert.match(f.rows().map(row => row.innerHTML).join(' '), /1 tool call · wait ended/);
+    } finally { f.close(); }
+});
+
 // The summary names which of the errors it counted were waits (`wait_ended_invocation_ids`): that invocation's own
 // late success retires its count on the evidence row and, under Done with warnings, on the compact line, in either
 // order; the calls, the wait and the warning stay (the batch1 browser reload). Attempt 2 stands for a Resume whose
