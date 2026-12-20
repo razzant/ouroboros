@@ -376,7 +376,8 @@ def _settled_turn_a(view, *, terminal):
         and folds[0]["title"] == "3 tool calls · wait ended"
         and "result" in folds[0]["cls"].split()
         and not {"calling", "warn", "error"}.intersection(folds[0]["cls"].split())
-        and all(_PROVISIONAL_WAIT not in line["title"] for line in view["lines"])
+        and (not terminal or view["phase"] == "Done with warnings")
+        and all(_PROVISIONAL_WAIT not in line["title"] and "error" not in line["cls"].split() for line in view["lines"])
         and _TOOL_COUNT.findall(view["meta"]) == ["3 tool calls"]
         and not _ERROR_COUNT.search(view["meta"])
     )

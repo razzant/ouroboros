@@ -2795,8 +2795,9 @@ into ONE evidence row per block (`N tool calls`, `N tool calls · M errors` once
 a call failed) at the first call's position and time, patched in place; its Details
 shows per-tool counts (`read_file ×3 · web_search`), and the phase (`calling`
 while a tracked call runs, `warn` once one failed, `result` otherwise) shows in
-ink, not words. A failed or timed-out call keeps its own diagnostic row and
-counts once. A completed check command whose recorded criterion did not pass
+ink, not words. Count a failed or timed-out call once and keep its recorded
+diagnostic. A plain late failure may have only a count. A completed check
+command whose recorded criterion did not pass
 keeps a separate expandable warning, “Check did not pass: …”, adding no call
 error or task failure; its first sentence tells the check process from its
 criterion, and its details name both and disclose bounded output. Live,

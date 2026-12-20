@@ -432,14 +432,18 @@ def _annotate_terminal_task_truth(
             # Global byte/archive bounds do not establish missing calls for this task; positive counts and read gaps
             # do. A parent anchored by its child's row is always carried (zero tools included): never a bare shell (A5).
             incomplete = (coverage.get("gaps") or max(known_calls, coverage.get("matched", 0)) > coverage.get("shown", 0))
-            if task_id not in carriers and (evidence.get("observations") or evidence.get("legacy", {}).get("calls")
-                                            or incomplete or (evidence_anchors or {}).get(task_id)
-                                            or task_id in letter_only_tasks):
+            # A progress row may outlive the terminal notice. Never lend a numbered count
+            # to an unnumbered or older row: put it beside that row, on its own attempt.
+            current = recorded_attempt(result)
+            needs_attempt = known_calls and metrics and current is not None and recorded_attempt(carriers.get(task_id, {})) != current
+            has_evidence = evidence.get("observations") or evidence.get("legacy", {}).get("calls") or incomplete
+            anchored_here = (evidence_anchors or {}).get(task_id) or task_id in letter_only_tasks
+            if needs_attempt or (task_id not in carriers and (has_evidence or anchored_here)):
                 carrier = {"task_id": task_id, "ts": represented[task_id], "role": "system",
                            "system_type": "task_evidence", "text": "", "is_progress": False, "narration": False}
                 # This new row presents the current result; it is not a stamp on a physical history row.
-                if (attempt := recorded_attempt(result)) is not None:
-                    carrier["task_attempt"] = attempt
+                if current is not None:
+                    carrier["task_attempt"] = current
                 combined.append(carrier)
                 carriers[task_id] = carrier
                 result_task_ids.add(task_id)
@@ -448,8 +452,7 @@ def _annotate_terminal_task_truth(
                 # The aggregate above is discovery/coverage for the whole task.
                 # In a numbered row only its own count or a matching result's
                 # count belongs to the attempt; a recorded null is not a hole.
-                observed, current = recorded_attempt(carrier), recorded_attempt(result)
-                if observed == current and matches_result_attempt(carrier, current):
+                if recorded_attempt(carrier) == current and matches_result_attempt(carrier, current):
                     if "tool_errors" not in carrier:  # move the count and its wait list as one fact
                         for key, value in metrics.items():
                             carrier.setdefault(key, value)
