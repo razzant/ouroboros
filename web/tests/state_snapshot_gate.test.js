@@ -17,8 +17,8 @@ function harness(t) {
     t.mock.method(globalThis, 'fetch', () => new Promise((done, reject) => {
         fetches.push({ resolve: (response) => done({ ...response, json: async () => response.data }), reject });
     }));
-    async function refresh(force = false) {
-        const request = await sequencer.gate(force);
+    async function refresh(force = false, showEvent) {
+        const request = await sequencer.gate(force, undefined, showEvent);
         if (!request) return 'skipped';
         requests.push(request);
         await readStateSnapshot(sequencer, request);
@@ -99,6 +99,55 @@ test('forced refreshes during a read coalesce into one follow-up that resolves a
     await tick();
     assert.equal(h.fetches.length, 2, 'no third read was queued');
 });
+
+test('room and shell share a show census even when the first listener already sent it', async (t) => {
+    const h = harness(t);
+    const show = new Event('visibilitychange');
+    const first = h.refresh(true, show);
+    await tick();  // either listener can be first; let transport start before the other arrives
+    const second = h.refresh(true, show);
+    const ordinaryForce = h.refresh(true);
+    let joinedSettled = false;
+    second.then(() => { joinedSettled = true; });
+    await tick();
+    assert.equal(h.fetches.length, 1);
+    assert.equal(joinedSettled, false);
+    h.fetches[0].resolve({ ok: true, data: 'shown' });
+    await tick();
+    assert.equal(joinedSettled, true, 'the other listener settles with this show, before an unrelated follow-up');
+    assert.deepEqual(await Promise.all([first, second]), ['read', 'skipped']);
+    assert.equal(h.fetches.length, 2, 'a separate force still needs a new request');
+    h.fetches[1].resolve({ ok: true, data: 'changed' });
+    assert.equal(await ordinaryForce, 'read');
+    assert.equal(await h.refresh(true, show), 'skipped', 'the same event has already settled');
+    const nextShow = h.refresh(true, new Event('visibilitychange'));
+    await tick();
+    assert.equal(h.fetches.length, 3, 'the next show has its own census');
+    h.fetches[2].resolve({ ok: true, data: 'shown again' });
+    assert.equal(await nextShow, 'read');
+    assert.deepEqual(h.applied.map((a) => a.data), ['shown', 'changed', 'shown again']);
+});
+
+for (const dispatched of [false, true]) {
+    test(`a show shares one follow-up after an earlier ${dispatched ? 'sent' : 'admitted'} census`, async (t) => {
+        const h = harness(t);
+        const earlier = h.refresh(false);
+        if (dispatched) await tick();
+        const show = new Event('visibilitychange');
+        const clients = [h.refresh(true, show), h.refresh(true, show)];
+        await tick();
+        assert.equal(h.fetches.length, 1);
+        h.fetches[0].resolve({ ok: true, data: 'older' });
+        await earlier;
+        await tick();
+        assert.equal(h.fetches.length, 2);
+        h.fetches[1].resolve({ ok: true, data: 'fresh' });
+        await tick();
+        assert.equal(h.fetches.length, 2, 'both listeners needed the same follow-up');
+        assert.deepEqual(await Promise.all(clients), ['read', 'skipped']);
+        assert.deepEqual(h.applied.map((a) => a.data), ['older', 'fresh']);
+    });
+}
 
 test('an HTTP error and a thrown fetch both release the gate', async (t) => {
     const h = harness(t);

@@ -4,9 +4,11 @@
 // the real createChatInstance consumer against a scripted history server.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createChatInstance } from '../modules/chat.js';
 import { historyNodeIsProtected } from '../modules/chat_history_replay.js';
 import { createProjectReadReceipt, feedScale, isAtNewestMessage, newestMessageOffset } from '../modules/project_read_state.js';
-import { ElementStub, nextFrame, PREVIEW_SCOPE } from './chat_dom_fixture.js';
+import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
+import { ElementStub, installDom, nextFrame, PREVIEW_SCOPE, restoreDom } from './chat_dom_fixture.js';
 import { TS, row, late, room, placeAtTop, until, quiet } from './project_read_state_fixture.js';
 
 test('a history read already in flight cannot acknowledge a newer revision', async (t) => {
@@ -81,6 +83,305 @@ test('a hidden document neither paints nor reads; showing it again reports the r
     assert.deepEqual(r.reads.at(-1), ['chat:1', 'chat:2'], 'the shown receipt covers the new arrival');
     assert.ok(r.shown().includes('chat:2'));
 });
+
+test('a previously covered revision earns credit only after shell exposure, without a new read', async (t) => {
+    const raf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => setImmediate(fn);
+    t.after(() => { globalThis.requestAnimationFrame = raf; });
+    let exposed = true, focused = false, current = true, offered = 0, sampled = 0;
+    const requests = [];
+    const receipt = createProjectReadReceipt({
+        read: async (fresh) => { requests.push(fresh); return true; },
+        isShown: () => true, isExposed: () => exposed, isCoverageCurrent: () => current,
+        isReadingLatest: (latest) => focused && latest?.history_id === 'chat:2',
+        onReadingLatest: () => { offered += 1; }, onNote: () => { sampled += 1; },
+    });
+    receipt.recent({ window: { latest_message: { history_id: 'chat:2' } } });
+    assert.deepEqual(await receipt.refresh({ revision: 2 }), { painted: true, read: false, revision: 2 });
+
+    focused = true;
+    exposed = false; // the latest message is in the feed's band, but behind the phone's cover
+    const before = sampled;
+    receipt.note({ discrete: true });
+    assert.deepEqual(await receipt.refresh({ revision: 2 }), { painted: false, revision: 2 });
+    assert.deepEqual([offered, sampled, requests], [0, before, [true]], 'covered: no read, no shared sampling and no GET');
+
+    exposed = true;
+    receipt.note({ discrete: true });
+    assert.equal(offered, 1, 'uncovering offers the known revision without a scroll');
+    assert.equal((await receipt.refresh({ revision: 2 })).read, true);
+    assert.deepEqual(requests, [true], 'already covered: only a new paint');
+    current = false;
+    await receipt.refresh({ revision: 2 });
+    await receipt.refresh({ revision: 3 });
+    assert.deepEqual(requests, [true, false, true], 'invalidated coverage and a new revision still consult history');
+});
+
+for (const when of ['the first frame is unfocused', 'both frames are focused with a blur in between']) {
+    test(`an in-flight read waits for a new paint when ${when}`, async t => {
+        const queued = [];
+        const raf = globalThis.requestAnimationFrame;
+        globalThis.requestAnimationFrame = (fn) => queued.push(fn);
+        t.after(() => { globalThis.requestAnimationFrame = raf; });
+        let focused = true, historyReads = 0, sampled = 0, release;
+        const history = new Promise(done => { release = done; });
+        const receipt = createProjectReadReceipt({ isShown: () => true, isCoverageCurrent: () => true,
+            isAttended: () => focused, isReadingLatest: () => focused, onNote: () => { sampled += 1; },
+            read: () => { historyReads += 1; return history; } });
+        const focus = (value) => { focused = value; receipt.attentionChanged?.(); };
+
+        const ack = receipt.refresh({ revision: 2 });
+        if (when === 'the first frame is unfocused') focus(false);
+        release(true);
+        await Promise.resolve();
+        assert.equal(queued.length, 1, 'history and rendering are independent of focus');
+        queued.shift()();
+        if (focused) focus(false);
+        focus(true);
+        queued.shift()();  // focus is true but the preceding interval was not attended
+        assert.equal(queued.length, 1, 'no receipt until there is a paint under regained focus');
+        assert.equal(sampled, 0, 'the interrupted paint offers no shared read either');
+        queued.shift()();
+        assert.deepEqual(await ack, { painted: true, read: true, revision: 2 });
+        assert.deepEqual([historyReads, sampled], [1, 1], 'a new paint of the same revision needs no new history read');
+    });
+}
+
+test('rows history draws while a read waits for its paint are sampled only after a paint of their own', async (t) => {
+    const queued = [];
+    const raf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => queued.push(fn);
+    t.after(() => { globalThis.requestAnimationFrame = raf; });
+    let sampled = 0;
+    const receipt = createProjectReadReceipt({ isShown: () => true, isCoverageCurrent: () => true,
+        isReadingLatest: () => true, onNote: () => { sampled += 1; }, read: async () => true });
+    const ack = receipt.refresh({ revision: 2 });
+    await until(() => queued.length === 1);
+    queued.shift()();  // the callback before the read's paint
+    receipt.drew?.();  // an arrival is drawn after it, so that paint does not hold it
+    queued.shift()();
+    assert.deepEqual(await ack, { painted: true, read: true, revision: 2 }, 'the read itself was painted');
+    assert.equal(sampled, 0, 'the arrival is in no painted frame yet');
+    queued.shift()();
+    assert.equal(sampled, 0, 'a frame\'s callbacks run before it paints');
+    queued.shift()();
+    assert.deepEqual([sampled, queued.length], [1, 0], 'sampled once, after a paint that holds it');
+});
+
+// A message two rooms show is read once (read_ahead.js), on the room's own terms: history drew its row (a live frame's
+// words grant no credit, CLIENT_CONTRACT) and a paint showed it while the room was exposed and attended. The real room
+// offers its read at once from its focus callback and from the first frame after a show (chat.js `present`).
+const SHARED = `row:1@${TS}#0123456789ab`;
+const NOTICE = 'Project Alpha: the build finished';
+const sharedRow = (n) => ({ ...row(n), role: 'system', text: NOTICE, row_address: SHARED, room_revisions: { 1: n, 2: 7 } });
+const sharedFrame = (n) => ({ type: 'chat', role: 'system', chat_id: 1, content: NOTICE, ts: TS, row_address: SHARED,
+    room_revisions: { 1: n, 2: 7 }, also_rooms: [2], stored_history_id: `chat:${n}` });
+// The reads the page posts for such a message (read_ahead.js `postSharedRead`), with the message inside the read band.
+function sharedReads(t, { instance, messages }, { band = 180, rowBox = () => [100, 124] } = {}) {
+    const posts = [], fetchImpl = globalThis.fetch, rect = ElementStub.prototype.getBoundingClientRect;
+    globalThis.fetch = async (url, init = {}) => {
+        if (String(url) === '/api/ui/preferences' && init.method === 'POST') posts.push(...JSON.parse(init.body).shared_read);
+        return fetchImpl(url, init);
+    };
+    const box = (top, bottom) => ({ top, bottom, left: 0, right: 100, width: 100, height: bottom - top });
+    messages.getBoundingClientRect = () => box(0, band + 20);
+    globalThis.document.byId.get('chat-input-area').getBoundingClientRect = () => box(band, band + 40);
+    const header = instance.page.querySelector('.chat-page-header');
+    if (header) header.getBoundingClientRect = () => box(-40, 0);
+    t.mock.method(ElementStub.prototype, 'getBoundingClientRect', function () {
+        return this.dataset?.rowAddress === SHARED ? box(...rowBox()) : rect.call(this);
+    });
+    return posts;
+}
+
+test('a shared message drawn beside another app is read only after a paint under regained focus', async (t) => {
+    const r = room(t);
+    const posts = sharedReads(t, r);
+    r.server.rows = [row(1)];
+    await r.instance.refreshHistory({ revision: 1 });
+    r.setFocused(false);
+    r.server.rows = [row(1), sharedRow(2)];
+    const beside = await r.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual([beside.painted, beside.read, posts], [true, false, []], 'drawn beside another app, read by no one');
+    r.setFocused(true);  // the window's focus callback offers the read
+    assert.deepEqual(posts, [], 'focus regained is no paint under it');
+    nextFrame();
+    assert.deepEqual(posts, [], 'a frame\'s callbacks run before it paints');
+    nextFrame();
+    assert.deepEqual(posts, [SHARED], 'the next frame follows that paint');
+    await quiet();
+    assert.deepEqual([posts, r.reads.length], [[SHARED], 2], 'once, from the history already drawn');
+});
+
+// A part of the message scrolls (a wide table, a long code block) beside another app, and focus comes back before that
+// scroll's frame: the tracker's own moment waits for the same paint under focus, and the room leaving first reads nothing.
+for (const ending of ['its frame', 'the room leaving']) {
+    test(`a part's scroll beside another app is read only after a paint under regained focus, at ${ending}`, async (t) => {
+        const r = room(t);
+        const posts = sharedReads(t, r);
+        r.server.rows = [row(1)];
+        await r.instance.refreshHistory({ revision: 1 });
+        r.setFocused(false);
+        r.server.rows = [row(1), sharedRow(2)];
+        await r.instance.refreshHistory({ revision: 2 });
+        const notice = r.messages.querySelector('[data-room-revisions]');
+        assert.deepEqual([notice?.dataset.historyId, posts], ['chat:2', []], 'history drew it beside another app');
+        for (const handler of r.messages.listeners.get('scroll') || []) handler({ target: notice });
+        r.setFocused(true);
+        if (ending === 'the room leaving') {
+            r.instance.leave();
+            nextFrame(); nextFrame();
+            await quiet();
+            assert.deepEqual(posts, [], 'no frame painted it under this focus');
+            return;
+        }
+        nextFrame();
+        assert.deepEqual(posts, [], 'the scroll\'s frame runs its callbacks before it paints');
+        nextFrame();
+        assert.deepEqual(posts, [SHARED], 'the next frame follows a paint under focus');
+        await quiet();
+        assert.deepEqual(posts, [SHARED], 'once');
+    });
+}
+
+// After a frame already showed the room under focus, history draws a shared message and names it the newest: settling
+// that takes a reading moment at once, before any frame contains the row. Its read waits for a frame that shows it.
+test('a shared message history draws into a focused room is read only after a frame shows it', async (t) => {
+    const r = room(t);
+    const posts = sharedReads(t, r);
+    r.server.rows = [row(1)];
+    r.server.window = { complete: true, truncated_by: [], latest_message: { history_id: 'chat:1' } };
+    await r.instance.refreshHistory({ revision: 1 });
+    const queued = [], raf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => queued.push(fn);  // only the frames this test runs
+    t.after(() => { globalThis.requestAnimationFrame = raf; });
+    const frame = () => { for (const fn of queued.splice(0)) fn(performance.now()); };
+    r.server.rows = [row(1), sharedRow(2)];
+    r.server.window = { complete: true, truncated_by: [], latest_message: { history_id: 'chat:2' } };
+    let read;
+    void r.instance.refreshHistory({ revision: 2 }).then((result) => { read = result; });
+    await until(() => r.shown().includes('chat:2'));
+    assert.deepEqual(posts, [], 'drawn and settled as the newest, but in no frame yet');
+    frame();
+    assert.deepEqual(posts, [], 'a frame\'s callbacks run before it paints');
+    frame();
+    assert.deepEqual(posts, [SHARED], 'the next frame follows the paint that showed it');
+    await until(() => { frame(); return read !== undefined; });
+    assert.deepEqual([read.painted, posts], [true, [SHARED]], 'once');
+});
+
+test('a follow-to-latest write after the sample cannot read a passage skipped in the same frame', async (t) => {
+    const r = room(t);
+    const posts = sharedReads(t, r, { band: 400, rowBox: () => [-r.messages.scrollTop, 900 - r.messages.scrollTop] });
+    let top = 0;
+    Object.defineProperty(r.messages, 'scrollTop', {
+        get: () => top, set: (value) => { top = Math.max(0, Math.min(500, value)); },
+    });
+    r.messages.clientHeight = 400;
+    r.setFocused(false);
+    r.server.rows = [sharedRow(2)];
+    r.server.window = { complete: true, truncated_by: [], latest_message: { history_id: 'chat:2' } };
+    await r.instance.refreshHistory({ revision: 2 });
+    await quiet();
+    r.messages.scrollHeight = 900;  // the stub normally counts every rendered row as 20px
+    const queued = [], raf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => queued.push(fn);
+    t.after(() => { globalThis.requestAnimationFrame = raf; });
+    const frame = () => { for (const fn of queued.splice(0)) fn(performance.now()); };
+    const move = (target) => {
+        r.messages.scrollTop = target;
+        for (const handler of r.messages.listeners.get('scroll') || []) handler({ target: r.messages });
+    };
+    r.setFocused(true);
+    move(0);
+    frame(); frame(); frame();  // 0–400 in a focused paint
+    const reads = r.reads.length;
+
+    move(250);                         // schedules the sample before ↓'s callback
+    await r.instance.showLatest();    // owner's ordinary ↓ uses followAfterLayout
+    assert.ok(top > 100 && top < 400, 'the pre-paint sample can still see the middle');
+    frame();
+    assert.equal(top, 500, 'the later callback wrote the bottom in that same frame');
+    move(500);                        // the scroll notification for the jump
+    frame(); frame(); frame();
+    assert.deepEqual(posts, [], '400–500 was never painted, so the other room keeps the unread row');
+
+    move(250); frame();                // now this visit really does paint 250–650
+    assert.deepEqual(posts, [], 'the first callback still precedes the paint');
+    move(500); frame(); frame();
+    assert.deepEqual([posts, r.reads.length], [[SHARED], reads], 'focused paint completes the row, without another history GET');
+});
+
+// Main on the page's socket view (room_retire.js roomSocket): what a hidden or away Main kept is drawn on its return
+// (chat.js `present`) before that return's history read (`hold`) answers.
+function mainRoom(t) {
+    const rows = [row(1)], reads = [], holds = [], sockets = new Map(), events = { document: new Map(), window: new Map() };
+    const { prior, mount } = installDom(async (url) => {
+        if (!String(url).startsWith('/api/chat/history')) return { ok: true, json: async () => ({ active_direct_turns: [] }) };
+        const messages = [...rows];
+        reads.push(messages.map((item) => item.history_id));
+        await holds.shift();
+        return { ok: true, json: async () => ({ messages, profile_scope: PREVIEW_SCOPE, page_cursor: 'page:recent', next_cursor: null,
+            has_more: false, window: { complete: true, truncated_by: [], latest_message: { history_id: messages.at(-1).history_id } } }) };
+    });
+    for (const [name, target] of [['document', globalThis.document], ['window', globalThis.window]]) {
+        target.addEventListener = (type, fn) => events[name].set(type, [...(events[name].get(type) || []), fn]);
+    }
+    const fire = (name, type) => { for (const fn of events[name].get(type) || []) fn({ type }); };
+    const priorSocket = globalThis.WebSocket;
+    globalThis.WebSocket = { OPEN: 1 };
+    const socket = { ws: { readyState: 1 }, isConnected: () => true, previouslyConnected: () => true,
+        servingProfileScope: () => PREVIEW_SCOPE, canShowSavedProfile: () => true, send: () => ({ status: 'sent' }),
+        on(type, fn) {
+            sockets.set(type, [...(sockets.get(type) || []), fn]);
+            return () => sockets.set(type, sockets.get(type).filter((other) => other !== fn));
+        } };
+    const state = { activePage: 'chat', projectChatIds: new Set([2]), unreadCount: 0 };
+    const instance = createChatInstance({ ws: roomSocket(socket), state, updateUnreadBadge() {}, chatId: 1, idPrefix: 'chat',
+        mountEl: mount, stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }),
+            gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {}, fail() {}, latest: () => null } });
+    t.after(() => { instance.destroy(); restoreDom(prior); globalThis.WebSocket = priorSocket; });
+    const messages = globalThis.document.byId.get('chat-messages'), rooms = createRoomRetirement({ instances: new Map() });
+    return { instance, rows, reads, messages,
+        hold() { let open; holds.push(new Promise((resolve) => { open = resolve; })); return open; },
+        emit(frame) { for (const fn of sockets.get(frame.type) || []) fn(frame); },
+        setHidden(hidden) {
+            Object.assign(globalThis.document, { hidden, visibilityState: hidden ? 'hidden' : 'visible' });
+            fire('document', 'visibilitychange');
+        },
+        focus() { globalThis.document.hasFocus = () => true; fire('window', 'focus'); },
+        // Settings covers Main (app.js syncMainLifetime), then gives it back; the shell offers its read two frames after
+        // the scene changed (shell_motion.js afterExposure).
+        away() { rooms.suspend(instance); state.activePage = 'settings'; messages.offsetParent = null; },
+        back() {
+            state.activePage = 'chat'; messages.offsetParent = instance.page; rooms.restore(instance); void instance.resume(false);
+            nextFrame(); nextFrame();
+            instance.offerExposedRead();
+        },
+    };
+}
+
+for (const how of ['a hidden window is shown and focused', 'Settings gives Main back']) {
+    test(`a shared notice Main kept while away is read from its return read, not its frame, when ${how}`, async (t) => {
+        const m = mainRoom(t);
+        const posts = sharedReads(t, m);
+        await m.instance.refreshHistory({ revision: 1 });
+        if (how === 'Settings gives Main back') m.away(); else m.setHidden(true);
+        m.emit(sharedFrame(2));
+        m.rows.push(sharedRow(2));
+        const release = m.hold(), reads = m.reads.length;
+        if (how === 'Settings gives Main back') m.back(); else { m.setHidden(false); m.focus(); }
+        nextFrame(); nextFrame(); nextFrame();
+        const notice = m.messages.querySelector('[data-room-revisions]');
+        assert.deepEqual([notice?.dataset.rowAddress, notice?.dataset.historyId], [SHARED, undefined], 'its kept frame is drawn');
+        assert.deepEqual([posts, m.reads.length], [[], reads + 1], 'painted and focused, a live frame alone earns nothing');
+        release();
+        await until(() => posts.length > 0);
+        assert.equal(notice.dataset.historyId, 'chat:2', 'the return read adopted the row');
+        await quiet();
+        assert.deepEqual([posts, m.reads.length], [[SHARED], reads + 1], 'read once, from the return read');
+    });
+}
 
 // Owner 2026-12-10: a window on screen beside another app's shows what comes at once; read credit is the owner's own.
 test('an unfocused window paints but does not read; focused again it reports the reader once', async (t) => {
@@ -662,7 +963,10 @@ test('a covered revision whose newest message a later read cannot name is read a
     assert.deepEqual([healed.painted, healed.read], [true, true], 'the healed read names it, on screen');
 });
 
-test('the read receipt takes its edge again only when a read names another newest message', () => {
+test('the read receipt takes its edge again only when a read names another newest message', (t) => {
+    const raf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = () => 0;  // what was shown is sampled after a paint; no frame comes here
+    t.after(() => { globalThis.requestAnimationFrame = raf; });
     let reading = true, arrivals = 0;
     const receipt = createProjectReadReceipt({ read: async () => true, isShown: () => true,
         isReadingLatest: () => reading, onReadingLatest: () => { arrivals += 1; } });

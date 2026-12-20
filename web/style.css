@@ -1279,17 +1279,21 @@ html[data-layout="stack"] .resize-handle { display: none; }
     position: relative;
 }
 .page.active { display: flex; }
-/* Widgets hidden with a frame in it (one the owner keeps running, `retain`) keeps its box, unseen and skipped: WebKit
-   draws a frame that was made, or whose zoom or theme changed, while it had no box with the zoom applied twice once it
-   is shown again. Where content-visibility is unknown it hides as any other page. */
+/* A page that keeps its box while another is shown stays laid out, unseen and skipped. Main keeps its feed: a return
+   lays out only what changed while it was away (its rows keep their sleep, chat_row_sleep.js); its bar and composer
+   hide as on any page left, so what asks whether they are shown (the mic, notices) finds them hidden. Widgets keeps a
+   frame the owner keeps running (`retain`): WebKit draws a frame that was made, or whose zoom or theme changed, while
+   it had no box with the zoom applied twice once it is shown again. Where content-visibility is unknown the page hides
+   as any other. */
 @supports (content-visibility: hidden) {
-    #content > #page-widgets:not(.active):not([data-leaving]):has(iframe.widgets-frame) {
+    #content > :is(#page-chat, #page-widgets:has(iframe.widgets-frame)):not(.active):not([data-leaving]) {
         display: flex;
         position: absolute;
         inset: 0;
         visibility: hidden;
         content-visibility: hidden;
     }
+    #content > #page-chat:not(.active):not([data-leaving]) > :not(#chat-messages) { display: none; }
 }
 
 /* The room is plain (DESIGN.md design bible): no wash, glow or texture behind the page. */
