@@ -11,6 +11,10 @@
 // A new width, new fonts, another theme, layout or language wake every row (a row's size can depend on any of them);
 // they sleep again once the width has held.
 // A feed that is not shown lays nothing out: its rows wait until it is.
+// A room away (`suspend`: Main behind another page, its feed still laid out (style.css), or under a Project) reads,
+// writes and counts nothing, and its rows keep their marks. Back (`resume`, before anything lays it out), only what
+// changed meanwhile wakes: the rows written or put in, every row for a new theme, layout, language or fonts, and for a
+// new width once the feed reports it; the observers report the rest afresh.
 //
 // A row holding a part sized by the window's height (a review's long detail or full body, a widget's JSON or chart, an
 // open team list: style.css `vh`) never sleeps: only the window's height changes it, which wakes nothing else.
@@ -48,25 +52,35 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     // Without an IntersectionObserver no row is ever known to be far from the view: none sleeps.
     if (!feed || typeof win?.requestAnimationFrame !== 'function' || typeof win.MutationObserver !== 'function'
         || typeof win.IntersectionObserver !== 'function') {
-        return { wake() {}, flush() {}, destroy() {} };
+        return { wake() {}, flush() {}, suspend() {}, resume() {}, destroy() {} };
     }
     const doc = feed.ownerDocument;
     const due = new Map();  // row → the frame it may sleep at
     const waiting = new WeakSet();  // rows awake until a picture in them arrives
-    // The feed's width and whether it is shown, as its ResizeObserver last saw them (read there, after layout: a
-    // frame callback never forces one). Without the observer the feed is taken as shown at its first width.
+    // Start measuring width with the first batch of boxes, not the empty feed. WebKit can reserve a scrollbar on
+    // filling it without notifying ResizeObserver until the room returns. Recheck at each batch as well as on resize.
     const observes = typeof win.ResizeObserver === 'function';
     let destroyed = false, frame = 0, ticking = false, held = HELD_FRAMES;
     let width = observes ? 0 : feed.clientWidth, shown = !observes;
+    // Away: the rows written and the rows put in meanwhile (each once, however often), and whether the page restyled;
+    // all answered on `resume`.
+    let away = false, restyleOwed = false;
+    let written = new WeakSet(), putIn = new WeakSet();
 
     const rowOf = (node) => {
         let el = node?.nodeType === 1 ? node : node?.parentElement;
         while (el && el.parentElement !== feed) el = el.parentElement;
         return el || null;
     };
+    // A frame is asked for only while a row is due and the room is here.
+    const askFrame = () => {
+        if (ticking || away || !due.size) return;
+        ticking = true;
+        win.requestAnimationFrame(tick);
+    };
     const queue = (row, frames) => {
         due.set(row, Math.max(due.get(row) || 0, frame + frames));
-        if (!ticking) { ticking = true; win.requestAnimationFrame(tick); }
+        askFrame();
     };
     const wakeRow = (row, frames = CHANGED_FRAMES) => {
         if (row.hasAttribute(MARK)) row.removeAttribute(MARK);
@@ -78,6 +92,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     // rows the range crosses awake, including a selection restored when returning to this room.
     let selected = new Set();
     const selectionChanged = () => {
+        if (away) return;  // read again on `resume`
         const selection = doc?.getSelection?.();
         if (!selected.size && (!selection || selection.isCollapsed)) return;
         const next = new Set();
@@ -104,6 +119,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     const near = new Set();
     const placed = new WeakSet();
     const watch = new win.IntersectionObserver((entries) => {
+        if (away || destroyed) return;
         for (const { target, isIntersecting } of entries) {
             const first = !placed.has(target);
             placed.add(target);
@@ -115,9 +131,10 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
         }
     }, { root: feed, rootMargin: NEAR });
     // A row put in, or in again (a card moved), is unknown until the observer reports it where it now is. One that slept
-    // wakes at once: the size it kept is not known to hold where it now stands, so it is laid out there first.
+    // wakes at once: the size it kept is not known to hold where it now stands, so it is laid out there first. One gone
+    // again by then (heard late, or while away) is left alone.
     const arrived = (row) => {
-        if (!row.matches?.(ROWS)) return;
+        if (!row.matches?.(ROWS) || row.parentElement !== feed) return;
         if (row.hasAttribute(MARK)) row.removeAttribute(MARK);
         placed.delete(row);
         near.delete(row);
@@ -146,7 +163,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
 
     function tick() {
         // A feed that is not shown lays nothing out: the count stops, and its observer starts it again when it shows.
-        if (destroyed || !shown) { ticking = false; return; }
+        if (destroyed || away || !shown) { ticking = false; return; }
         frame += 1;
         // Nothing sleeps while the width moves (the reading owner's lazy rows): a row that was not laid out at this
         // width would keep a size that is not its own.
@@ -161,7 +178,8 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
             // A row without a box (`display: none`, a deck's tucked note) has no size to remember: marked, it would wake at
             // the placeholder. Every box is read before any mark is written, so the batch costs one layout, not one per row.
             const boxed = ready.filter((row) => typeof row.getClientRects !== 'function' || row.getClientRects().length > 0);
-            for (const row of boxed) sleep(row);
+            if (boxed.length && observes) checkWidth(true);
+            if (shown && held >= HELD_FRAMES) for (const row of boxed) sleep(row);
         }
         if (due.size) win.requestAnimationFrame(tick);
         else ticking = false;
@@ -170,30 +188,35 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     const settle = (records) => {
         for (const record of records) {
             if (record.target === feed) {
-                for (const node of record.addedNodes) if (node.nodeType === 1) arrived(node);
+                for (const node of record.addedNodes) if (node.nodeType === 1) { if (away) putIn.add(node); else arrived(node); }
                 continue;
             }
             const row = rowOf(record.target);
-            if (row) wakeRow(row);
+            if (row) { if (away) written.add(row); else wakeRow(row); }
         }
     };
     const changes = new win.MutationObserver(settle);
     changes.observe(feed, { childList: true, subtree: true, characterData: true, attributes: true,
         attributeFilter: RESIZING });
-    const restyle = () => { wakeAll(); onRestyle?.(); };
+    const restyle = () => {
+        if (away) { restyleOwed = true; return; }
+        wakeAll(); onRestyle?.();
+    };
     const restyled = doc?.documentElement ? new win.MutationObserver(restyle) : null;
     restyled?.observe(doc.documentElement, { attributes: true, attributeFilter: RESTYLING });
 
     // A new width wakes every row: each is laid out again at it. A hidden feed reads 0 and keeps its rows as they are;
     // shown again at its width, the rows that arrived meanwhile (never laid out) sleep once they have been.
-    const resized = observes ? new win.ResizeObserver(() => {
+    function checkWidth(measuring = false) {
+        if (destroyed || away) return;
         const now = feed.clientWidth;
         shown = now > 0;
         if (!shown) return;
         if (width && now !== width) { width = now; held = 0; wakeAll(); onRestyle?.(); return; }
-        width = now;
-        if (due.size && !ticking) { ticking = true; win.requestAnimationFrame(tick); }
-    }) : null;
+        if (measuring) width = now;
+        askFrame();
+    }
+    const resized = observes ? new win.ResizeObserver(() => checkWidth()) : null;
     resized?.observe(feed);
     doc?.fonts?.addEventListener?.('loadingdone', restyle);
 
@@ -203,13 +226,42 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
         // A jump can reach a row and pass it before its observer sees it near. Lay out the words
         // for the caret now and let the row sleep again even if that report never comes.
         wake(node) {
-            if (destroyed) return;
+            if (destroyed || away) return;
             const row = rowOf(node);
             if (row?.hasAttribute(MARK)) wakeRow(row, ADDED_FRAMES);
         },
         // The changes written so far wake their rows now, not at the next microtask: a reader's place measured right
         // after a write sees every changed row at its new size.
         flush() { if (!destroyed) settle(changes.takeRecords()); },
+        // The room leaves the screen. Its observers of place and width stop (their first reports on `resume` are fresh);
+        // what writes or restyles it is only kept.
+        suspend() {
+            if (destroyed || away) return;
+            away = true;
+            shown = !observes;  // shown again once its observer reports a box
+            watch.disconnect();
+            resized?.disconnect();
+        },
+        // Back on screen, in the task that shows it: a row is near or far as the observer reports it there, a new width
+        // wakes every row as that report comes; the rows written meanwhile, and every row after a restyle, wake now.
+        resume() {
+            if (destroyed || !away) return;
+            settle(changes.takeRecords());
+            if (restyled?.takeRecords().length) restyleOwed = true;
+            away = false;
+            for (const row of near) if (row.parentElement !== feed) near.delete(row);
+            for (const row of feed.children) {
+                if (putIn.has(row)) arrived(row);
+                else if (row.matches?.(ROWS)) watch.observe(row);
+                if (written.has(row)) wakeRow(row);
+            }
+            resized?.observe(feed);
+            putIn = new WeakSet();
+            written = new WeakSet();
+            if (restyleOwed) { restyleOwed = false; wakeAll(); }
+            selectionChanged();
+            askFrame();
+        },
         destroy() {
             if (destroyed) return;
             destroyed = true;

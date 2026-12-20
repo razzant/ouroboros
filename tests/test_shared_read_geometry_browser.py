@@ -64,7 +64,7 @@ _WORK = '''<!doctype html><html data-theme="light" data-layout="docked"><head>
 #chat-input-area{position:absolute;top:610px;left:24px;right:24px;height:60px}
 </style></head><body><div id="page-chat" class="page active">
 <div id="chat-messages" class="chat-messages"><div id="subject" class="chat-bubble assistant"
- data-row-address="row:1@time#shared" data-room-revisions='{"1":7,"5551":3}'>
+ data-history-id="shared-time" data-row-address="row:1@time#shared" data-room-revisions='{"1":7,"5551":3}'>
 <div class="sender">Ouroboros</div><div class="message">This shared message must stay unread while the room's work list hides its words. Please read the complete instructions before continuing.</div></div></div>
 <header class="chat-page-header"><div class="app-page-title-block"><div class="app-page-title-row">Main Chat</div></div>
 <div class="app-page-actions"><span id="badge" class="status-badge thinking" data-tone="live" data-mark="moving">Working</span><button>Panic</button></div></header>
@@ -117,7 +117,7 @@ def test_room_work_sheet_blocks_read_and_dismissal_resamples(page, geometry_evid
 _REFLOW = '''<!doctype html><html><style>
 body{margin:0;font:16px/24px monospace}#feed{position:absolute;left:20px;top:100px;width:700px;height:96px;overflow:auto;background:#eee}
 #bubble{position:relative;background:#dce8ff}#message{margin:0}#tail{height:500px}
-</style><div id="feed"><div id="bubble" data-row-address="row:1@reflow#shared" data-room-revisions='{"1":7,"5551":3}'>
+</style><div id="feed"><div id="bubble" data-history-id="shared-reflow" data-row-address="row:1@reflow#shared" data-room-revisions='{"1":7,"5551":3}'>
 <div id="message" class="message"></div></div><div id="tail"></div></div></html>'''
 
 

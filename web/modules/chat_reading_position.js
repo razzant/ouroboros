@@ -16,9 +16,20 @@ const MOVE_FRAMES = 3, HELD_FRAMES = 12;
 const NEAR_END = 48;
 
 export function createChatReadingPosition({ visible, alive, ready, feed, anchors, changed, afterWrite, activity, updateButton,
-    band = () => null, afterScroll = () => {}, wakeRow = () => {} }) {
+    band = () => null, afterScroll = () => {}, wakeRow = () => {}, viewportMoved = () => {} }) {
     let generation = 0, scheduled = false;
     let mutationDepth = 0, reply = null;
+    // A write by the reading owner can still move this frame after the read receipt took its view. Report it at the
+    // write, not via the next scroll event (the reader's scroll also arrives there, after the preceding paint).
+    const scrollWrite = (write) => {
+        const before = feed.scrollTop;
+        const result = write();
+        if (feed.scrollTop !== before) viewportMoved();
+        return result;
+    };
+    const put = (top) => scrollWrite(() => { feed.scrollTop = top; });
+    const shift = (by) => scrollWrite(() => feed.scrollBy(0, by));
+    const restore = (anchor, options) => scrollWrite(() => anchors.restore(anchor, options));
     // Where the feed is laid out in the page (its offsetTop up the offsetParent chain; a transform does not count): a
     // Project room's bar lies outside the feed's own offsetParent, so its offsetTop alone misses the bar entering the flow.
     const feedOrigin = () => {
@@ -297,6 +308,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         owedShift = px;
         if (px) feed.style.setProperty('--feed-owed', `${-px}px`);
         else feed.style.removeProperty('--feed-owed');
+        viewportMoved();
     };
     // While the owner keeps the place, every box whose size can move the line read is heard (one ResizeObserver: each
     // child of each of the line's ancestors inside its row, whatever lays them out, and the feed's rows, a column, up to
@@ -480,7 +492,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         // Held near the end, it stands where a scroll read finds it (see), with what grows under a rubber band.
         if (edgeOwed) { if (state.nearBottom()) stand(); return; }
         const gap = end() - reached();
-        if (gap > 0.5) { feed.scrollBy(0, gap); state.top = reached(); updateButton(); }
+        if (gap > 0.5) { shift(gap); state.top = reached(); updateButton(); }
         stand();  // the end it stands at, also where a shrink pulled it
     };
     // After a take-back the bookmark's rows are where they are now drawn (the line kept, the row it grew inside moved):
@@ -560,7 +572,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 state.remember(true);
                 return false;
             }
-            anchors.restore(viewportAnchor);
+            restore(viewportAnchor);
             carry(reached() - was.top);
             state.remember(true);
             listen();
@@ -595,7 +607,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         const reach = drawing ? drawable(Math.round(want))
             : Math.round(Math.max(-before, Math.min(Math.round(want), limit - before)));
         if (reach && drawing) draw(owedShift + reach);
-        else if (reach) feed.scrollBy(0, reach);
+        else if (reach) shift(reach);
         // Where this owner leaves the feed, the next look's measure of a move (`stood`): what is drawn under a rubber
         // band moves the end, so it is where the band lets the feed reach once drawn.
         was.top = reached();
@@ -632,7 +644,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         // Put back, the content may end short of where the scroll stood (an engine then pulls it in at once): written
         // from where the reader was, by as much as was drawn, as far as the feed now reaches.
         const reach = Math.round(Math.max(0, Math.min(from + owed, end())) - feed.scrollTop);
-        if (reach) feed.scrollBy(0, reach);
+        if (reach) shift(reach);
         const after = reached();
         carry(after - from);
         if (lastPlace) lastPlace.top = after;
@@ -693,10 +705,13 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // and a box left unmoved since gets its scroll back as far as it reaches once it can (the keyboard rising again).
     const keepPassage = anchor => {
         const box = anchor.node;
-        if (anchor.shift && box.scrollTop === anchor.left) box.scrollTop = anchor.inner;
+        if (anchor.shift && box.scrollTop === anchor.left && anchor.inner !== anchor.left) {
+            box.scrollTop = anchor.inner;
+            if (box.scrollTop !== anchor.left) viewportMoved();
+        }
         const clamp = anchor.inner - box.scrollTop;
         anchor.shift = clamp > 0.5 && box.scrollTop >= box.scrollHeight - box.clientHeight - 1 ? clamp : 0;
-        if (anchor.shift) feed.scrollTop += anchor.shift;
+        if (anchor.shift) put(feed.scrollTop + anchor.shift);
         anchor.left = box.scrollTop;
     };
     // The reader's own movement in that box; a clamp (below the last place, at the new limit) is geometry's.
@@ -886,7 +901,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             const kept = heightOnly && !follow && rowStillPlaced(viewportAnchor);
             let keptNested = false;
             if (follow) {
-                if (!heightOnly || !state.nearBottom(0)) feed.scrollTop = feed.scrollHeight;
+                if (!heightOnly || !state.nearBottom(0)) put(feed.scrollHeight);
             } else if (!kept) {
                 // A width that moved wraps every row anew: the passage read stays where it was read (less what the feed's
                 // end held it below that), whatever wrapped above it in its row (DESIGN "Resizing"), and the words read in
@@ -899,12 +914,12 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     ? flowTop(line.node) - (lastPlace.flow - lastPlace.held) - line.gap + (Number.isFinite(words) ? words : 0) : NaN;
                 if (Number.isFinite(delta)) {
                     const before = reached();
-                    if (Math.abs(delta) > 0.5) feed.scrollTop += delta;
+                    if (Math.abs(delta) > 0.5) put(feed.scrollTop + delta);
                     // What the feed's end kept of that move holds the passage below its place, as a take-back's (settle):
                     // the bookmark's rows are where they are now, held by as much.
                     lastPlace.held = reached() >= end() - 1 ? Math.max(0, delta - (reached() - before)) : 0;
                     rebase(viewportAnchor);
-                } else keptNested = anchors.restore(viewportAnchor) && viewportAnchor?.nested === true;
+                } else keptNested = restore(viewportAnchor) && viewportAnchor?.nested === true;
             }
             if (keptNested) keepPassage(viewportAnchor);
             settledBox = feedBox(); state.top = reached();
@@ -1020,16 +1035,16 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     const moved = kept ? flowTop(kept.node) - passage.flow - kept.gap - unbanded : NaN;
                     if (follow) {
                         draw(0);  // the end is the place
-                        if (forceFollow || height !== feed.scrollHeight) feed.scrollTop = feed.scrollHeight;
-                        else if (reached() !== top) feed.scrollTop = top;
+                        if (forceFollow || height !== feed.scrollHeight) put(feed.scrollHeight);
+                        else if (reached() !== top) put(top);
                     } else if (dragging === 'owed' || pulled()) {
                         // Under an animation or a rubber band the write's shift is drawn, as geometry's (settle), and
                         // written once the feed rests; Home, landing on the feed's start, keeps nothing on its way.
                         const shift = flight() ? 0 : drawable(Number.isFinite(moved) ? moved : unappliedShift(anchor));
                         if (shift) { draw(owedShift + shift); watch(); }
-                    } else if (keepShown || !Number.isFinite(moved)) anchors.restore(keepShown ? shown : anchor);
+                    } else if (keepShown || !Number.isFinite(moved)) restore(keepShown ? shown : anchor);
                     // As a bookmark's row is put back (chat_render_batch.js restoreNode).
-                    else if (Math.abs(moved) > 0.5) feed.scrollTop += moved;
+                    else if (Math.abs(moved) > 0.5) put(feed.scrollTop + moved);
                     if (!staying && arrived(result)) activity();
                     // The write's own move carries a held follower's edge (carry), once: following is set only where it
                     // begins or ends, as setting it puts the edge where the feed now stands.
@@ -1341,11 +1356,11 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             arriving = null;
             if (!visible()) return;
             if (scrollQueued) readFrame();  // the reader's last scroll is read where it was, not at the landing
-            feed.scrollTop = feed.scrollHeight;
+            put(feed.scrollHeight);
             const offset = measure();
             if (!offset) return;
             state.cancel();
-            feed.scrollTop += offset;
+            put(feed.scrollTop + offset);
             state.top = feed.scrollTop; state.stick = false; state.remember(true); updateButton();
         },
         /** Follows the newest message across the next layouts. `yielding`: a follow nobody asked for (an opening's saved
@@ -1356,7 +1371,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             let passes = 0;
             const apply = () => {
                 if (!alive() || token !== generation) return;
-                feed.scrollTop = feed.scrollHeight; state.top = feed.scrollTop;
+                put(feed.scrollHeight); state.top = feed.scrollTop;
                 state.stick = true; state.remember(); updateButton();
                 restAgain();  // an explicit ↓ now wants the new, not the held, end
                 if (++passes < 2) requestAnimationFrame(apply);
@@ -1375,14 +1390,13 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 // A passive return can meet a hold between its frames. Keep the passage now and let rest follow the end.
                 const heldFollow = target.stick && holding();
                 if (heldFollow) edgeOwed = true;
-                else if (target.stick) feed.scrollTop = feed.scrollHeight;
+                else if (target.stick) put(feed.scrollHeight);
                 else {
-                    const exact = anchors.restore(target.historyAnchor, { exact: true });
+                    const exact = restore(target.historyAnchor, { exact: true });
                     approximate = !exact && Boolean(target.historyAnchor);
                     if (!exact) {
-                        if (!anchors.restore(target.historyAnchor, { cardOnly: true })) {
-                            feed.scrollTop = Math.max(0, Math.min(target.scrollTop || 0,
-                                feed.scrollHeight - feed.clientHeight));
+                        if (!restore(target.historyAnchor, { cardOnly: true })) {
+                            put(Math.max(0, Math.min(target.scrollTop || 0, feed.scrollHeight - feed.clientHeight)));
                         }
                     }
                 }

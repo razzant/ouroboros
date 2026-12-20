@@ -1705,9 +1705,9 @@ def test_docked_the_project_panel_comes_in_with_its_room_and_goes_back_with_it(s
     it is and what it shows, from the edge to Main and back. A 150 ms read normally paints first, though a busy runner
     may reach the bound first, which is the designed branch, not a defect; a held read always reaches the bound. A
     room this browser kept the saved text of (owner 25.11, 2A) paints it at once: with its read held, the panel sets
-    off at once with those words (chat_preview.js, app.js arrivePanel)."""
-    app_js = (setup_browser.WEB / 'app.js').read_text(encoding='utf-8')
-    bound = int(re.search(r'PANEL_ARRIVAL_BOUND_MS = (\d+);', app_js).group(1))
+    off at once with those words (chat_preview.js, shell_motion.js arrivePanel)."""
+    motion_js = (setup_browser.WEB / 'modules' / 'shell_motion.js').read_text(encoding='utf-8')
+    bound = int(re.search(r'PANEL_ARRIVAL_BOUND_MS = (\d+);', motion_js).group(1))
     page = seed_page(shell_ui, 1143, 790)
     page.emulate_media(reduced_motion='no-preference')
     rows = [{'role': 'assistant', 'text': f'Answer {i}. ' + 'Ordinary context. ' * 8,
