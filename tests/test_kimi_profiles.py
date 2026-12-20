@@ -11,7 +11,9 @@ import pytest
 from ouroboros import config, kimi_code, kimi_payg, llm_attempt
 from ouroboros.gateway import models as provider_api
 from ouroboros.settings_scales import EFFORT_SCALE, choose_effort
-from tests._kimi_code_fixtures import BODY, NAME, ROUTE, ROW, TOOLS, chat, save_document, settings, stub  # noqa: F401
+from tests._kimi_code_fixtures import BODY, NAME, ROUTE, ROW, TOOLS, chat, save_document, settings, stub as stub_fixture
+
+stub = stub_fixture
 
 PAYG = {"kind": "openai-compatible", "name": "metered", "profile": kimi_payg.PROFILE,
         "api_key": "fixture-open-platform-key", "base_url": kimi_payg.BASE_URL}

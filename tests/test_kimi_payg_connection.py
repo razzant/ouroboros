@@ -11,7 +11,9 @@ from ouroboros.gateway import models as provider_api
 from ouroboros.kimi_payg import BASE_URL, PROFILE
 from ouroboros.llm_routing import resolve_target
 from ouroboros.secret_masking import mask_settings_secret
-from tests._kimi_code_fixtures import BODY, ROW, ROUTE, TOOLS, Stub, chat, settings, stub  # noqa: F401
+from tests._kimi_code_fixtures import BODY, ROW, ROUTE, TOOLS, Stub, chat, settings, stub as stub_fixture
+
+stub = stub_fixture
 
 MODEL = "kimi-k3.1-pro"
 PAYG = {"kind": "openai-compatible", "name": "metered", "profile": PROFILE,

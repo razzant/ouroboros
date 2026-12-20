@@ -14,8 +14,10 @@ from ouroboros.kimi_payg import BASE_URL as PLATFORM_URL, PROFILE as PLATFORM_PR
 from ouroboros.llm import LLMClient
 from ouroboros.llm_attempt import single_physical_send
 from ouroboros.llm_stream import IncompleteProviderStream
-from tests._kimi_code_fixtures import BODY, MODEL, ROW, TOOLS, Stub, chat, stub  # noqa: F401
+from tests._kimi_code_fixtures import BODY, MODEL, ROW, TOOLS, Stub, chat, stub as stub_fixture
 from tests._openrouter_wire import chunk, sse
+
+stub = stub_fixture
 
 PLATFORM = {**ROW, "name": "platform", "profile": PLATFORM_PROFILE, "base_url": PLATFORM_URL,
             "api_key": "fixture-platform-key"}
