@@ -2659,6 +2659,22 @@ test('a gesture that supersedes a ↓ still loading at the retained end follows 
     }
 });
 
+test('a wheel interrupting an unread opening does not follow the temporary page as its outstanding read lands', t => {
+    for (const before of [true, false]) {
+        const { feed, reading, frame, wheel, last, gap } = followRoom(t);
+        const current = reading.claim(true);
+        reading.followAfterLayout(); frame(); frame();  // present read done, still looking for the unread message
+        const at = last.getBoundingClientRect().top;
+        wheel(1);
+        if (!before) frame();
+        reading.mutate(() => { feed.scrollHeight += 300; return true; });
+        for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+        assert.deepEqual([current(), last.getBoundingClientRect().top, gap()], [false, at, 300]);
+        wheel(300); feed.scrollTop += 300; reading.observe(); frame();
+        assert.equal(reading.stick, true, 'reaching the end now follows it');
+    }
+});
+
 test('a resize before the frame of a gesture begun at the very end leaves what the resize and the reply alone leave', t => {
     const leaves = gesture => {
         const { reading, frame, wheel, gap, reply, feed, last } = endRoom(t);

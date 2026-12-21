@@ -1228,8 +1228,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 // still awaiting history, which must not override it later; other
                 // layout stays. The feed pages nothing, and following can only
                 // end: turning back or reading away from the live edge.
-                // Cancelling a pending ↓ also ends its follow, including a shared read's later row updates.
-                const follow = state.stick && !state.returning;
+                // An unread opening can still be walking older pages after its first read. Its provisional end
+                // belongs to that navigation: a gesture interrupts it, even if the page on its way lands this frame.
+                const opening = state.arriving !== null;
+                const follow = state.stick && !state.returning && !opening;
                 const absorb = box => {
                     state.stick = follow && direction > 0 && state.nearBottom();
                     // The outer feed may never send a scroll. Hand off to this scroller's edge once,
@@ -1260,7 +1262,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 // begins no farther back than that one stood: a wheel's or a swipe's next step, a reply landed between them.
                 const kept = stood && reached() >= edge - 1;
                 if (direction > 0) stand();
-                const atEnd = direction > 0 && end() > 0 && feedBox() === settledBox
+                const atEnd = !opening && direction > 0 && end() > 0 && feedBox() === settledBox
                     && (sticking || kept || state.nearBottom()) ? feedBox() : null;
                 standing = atEnd ? `${generation} ${atEnd}` : '';
                 state.ownMove = true;
@@ -1281,7 +1283,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     // Gone back up from where it began, past the end's own pull: a focus reveal can move the reader before
                     // this frame even though its scroll is read later (revealedAway).
                     const back = reached() < edge - 1 && !state.nearBottom(1);
-                    state.stick = direction > 0 && ((sticking && !leftEnd()) || (!back && end() > 0 && state.nearBottom()));
+                    if (!opening) {
+                        state.stick = direction > 0 && ((sticking && !leftEnd()) || (!back && end() > 0 && state.nearBottom()));
+                    }
                     // Begun at the live edge, its reader not gone back since and the box as it was, the gesture reached the
                     // end as if what arrived had come after this frame, however far its own first scrolls moved into it:
                     // following begins and keeps the end now, no scroll of the gesture being on its way (under a finger,
