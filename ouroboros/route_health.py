@@ -271,7 +271,9 @@ def extract_provider_words(
     *,
     limit: int = _WORDS_LIMIT,
 ) -> str:
-    """Bounded, redacted single-line verbatim sentence from the provider's refusal."""
+    """Bounded provider words or a closed host diagnostic when the rejected body must stay private."""
+    if getattr(exc, "interrupted_tool_batch", False):
+        return str(exc)[:limit]  # Closed host diagnostic, never prose from the rejected envelope.
     if getattr(exc, "numeric_stream_403", False):
         return str(exc.display_message)[:limit]  # the closed stream-403 wording, never its private frame
     from ouroboros._usage_response import provider_answer

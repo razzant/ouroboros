@@ -246,6 +246,8 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
         if not streamed:
             message = {'role': 'assistant', 'content': 'private placeholder words', 'tool_calls': calls}
             data = completion(usage=usage, choices=[{'index': 0, 'finish_reason': finish, 'message': message}])
+            if finish == 'sensitive':
+                data['error'] = {'message': 'private note from the rejected envelope'}
             if not usage:
                 del data['usage']
             return SimpleNamespace(model_dump=lambda: data)
@@ -300,7 +302,30 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
             assert retained['choices'][0]['message']['tool_calls'] == calls
 
 
-@pytest.mark.parametrize('ending', ['socket', 'partial_usage', 'partial_interruption'])
+def test_snapshot_tool_calls_need_done_even_with_a_stop_finish():
+    from ouroboros.llm_stream import ChatAccumulator, IncompleteProviderStream
+
+    frame = chunk(finish='stop')
+    call = {'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
+    frame['choices'][0]['message'] = {'role': 'assistant', 'tool_calls': [call]}
+    acc = ChatAccumulator(provider='zai')
+    acc.accept('', json.dumps(frame))
+    with pytest.raises(IncompleteProviderStream):
+        acc.result()
+    acc.accept('', '[DONE]')
+    assert acc.result()['choices'][0]['message']['tool_calls'] == [call]
+
+
+def test_text_and_other_providers_keep_their_clean_close_contract():
+    from ouroboros.llm_stream import ChatAccumulator
+
+    for provider, finish in [('zai', 'stop'), ('openai-compatible', 'tool_calls')]:
+        acc = ChatAccumulator(provider=provider)
+        acc.accept('', json.dumps(chunk({'content': 'preface'}, finish=finish)))
+        assert acc.result()['choices'][0]['message']['content'] == 'preface'
+
+
+@pytest.mark.parametrize('ending', ['socket', 'partial_usage', 'partial_interruption', 'declared_only'])
 def test_a_socket_cut_is_not_a_completed_interruption(isolated, ending):
     import httpx
     from ouroboros.llm_stream import IncompleteProviderStream
@@ -310,7 +335,9 @@ def test_a_socket_cut_is_not_a_completed_interruption(isolated, ending):
     finish = 'tool_calls' if ending == 'partial_interruption' else 'network_error'
     wire = sse(chunk({'tool_calls': [call]}), chunk(finish=finish), done=False)
     failure = httpx.RemoteProtocolError('lost connection') if ending == 'socket' else None
-    if not failure:
+    if ending == 'declared_only':
+        wire = sse(chunk({'content': 'preface'}, finish='tool_calls'), done=False)
+    elif not failure:
         wire += b'data: {"usage":' if ending == 'partial_usage' else b'data: {"choices":[{"finish_reason":"net'
     with pytest.raises(httpx.RemoteProtocolError if failure else IncompleteProviderStream) as caught:
         run_driver(lambda **kw: WireResponse(wire, failure=failure),

@@ -16,10 +16,11 @@ survives independently of the response's completeness or cancellation.
 from __future__ import annotations
 
 import copy, json, re, time
+from contextlib import suppress
 from typing import Any, Callable
 
 from ouroboros._usage_response import (
-    OUTPUT_LIMIT_FINISH_REASONS, ChatUsageReceipt, merge_usage_reports, provider_answer, provider_cost_value,
+    OUTPUT_LIMIT_FINISH_REASONS, TOOL_CALL_FINISH_REASONS, ChatUsageReceipt, merge_usage_reports, provider_answer, provider_cost_value,
     refusal_body_conflicts, reported_price, update_snapshot as _snapshot,
 )
 from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, retain_stream, stated_meta
@@ -330,6 +331,7 @@ class ChatAccumulator(_Accumulator):
         self.choices: dict[int, dict] = {}
         self.expected_choices = expected_choices
         self.interrupted_finishes: dict[int, str] = {}
+        self.requires_done = False
         self.on_generation_id = on_generation_id
         self.later_output_limits: dict[int, str] = {}  # choice index -> an output limit stated after its kept finish
         self.token_receipt = ChatUsageReceipt(attempt_id, provider)
@@ -420,9 +422,6 @@ class ChatAccumulator(_Accumulator):
         elif logprobs is not None:
             self._note(f"choice {index}: logprobs is {type(logprobs).__name__}, not an object; skipped")
         finish = update.get("finish_reason")
-        if (self.token_receipt.tiers.provider == "zai" and isinstance(finish, str)
-                and finish.strip().lower() in ZAI_INTERRUPTED_FINISHES):
-            self.interrupted_finishes.setdefault(index, finish.strip().lower())  # Drain through usage first.
         if finish is not None:
             if not isinstance(finish, str) or not finish:
                 self._note(f"choice {index}: finish_reason {finish!r} is not a non-empty string; ignored")
@@ -438,6 +437,12 @@ class ChatAccumulator(_Accumulator):
                 choice["finish_reason"] = finish
         _snapshot(choice, {key: value for key, value in update.items()
                            if key not in {"delta", "logprobs", "index", "finish_reason"}})
+        if self.token_receipt.tiers.provider == "zai":
+            label = finish.strip().lower() if isinstance(finish, str) else ""
+            message = choice["message"]
+            self.requires_done |= bool(message.get("tool_calls") or message.get("function_call") or label in TOOL_CALL_FINISH_REASONS)
+            if label in ZAI_INTERRUPTED_FINISHES:
+                self.interrupted_finishes.setdefault(index, label)  # Drain through usage first.
 
     def _choices_finished(self) -> bool:
         return (set(self.choices) == set(range(self.expected_choices))
@@ -446,10 +451,8 @@ class ChatAccumulator(_Accumulator):
     def result(self) -> dict:
         """Judge once, after terminal framing: unknown outcome vs. unusable body."""
         if not self.done:
-            # A clean close can witness finished choices, except for direct Z.ai calls:
-            # a lost tail could still have carried a later interruption or a bill.
-            if not self._choices_finished() or self.token_receipt.tiers.provider == "zai" and any(
-                    c["message"].get("tool_calls") or c["message"].get("function_call") for c in self.choices.values()):
+            # A clean close can hide a later interruption or bill on a direct Z.ai tool stream.
+            if self.requires_done or not self._choices_finished():
                 raise IncompleteProviderStream("Stream ended without complete terminal framing")
             self._note("stream closed without [DONE] after every choice finished")
             self.done = True
@@ -954,10 +957,8 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
             exc = PhysicalDispatchInterrupted(interrupted[0])
         # A rejected body that reached its terminal frame is complete wire.
         assembly.retain(complete=assembly.accumulator.done, error=exc, assembled=body)
-        try:
+        with suppress(BaseException):  # Cleanup cannot replace the stream/cancellation cause.
             response.close()
-        except BaseException:
-            pass  # Cleanup cannot replace the original stream/cancellation cause.
         raise exc
     finally:
         cancel_timers()
@@ -992,9 +993,7 @@ async def consume_stream_async(stream: Any, *, expected_choices: int = 1, respon
         await response.aclose()
     except BaseException as exc:
         assembly.retain(complete=assembly.accumulator.done, error=exc, assembled=body)
-        try:
+        with suppress(BaseException):  # Preserve the original stream/cancellation cause.
             await response.aclose()
-        except BaseException:
-            pass
         raise
     return assembly.completed_response(body)
