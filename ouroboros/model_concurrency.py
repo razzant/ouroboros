@@ -1,7 +1,7 @@
 """Fair physical-call admission shared by the processes of one installation.
 
 The owner's limit (``settings_scales.MODEL_CAP_KEY``: blank uses one for a local engine and
-``llm_routing.default_api_concurrency`` elsewhere; <=0 disables) belongs to one model on a resolved provider, credential and endpoint,
+``default_api_concurrency`` elsewhere; <=0 disables) belongs to one model on a resolved provider, credential and endpoint,
 across roles and every process of the installation. A local engine is the built-in model or the person's
 own server that stated itself one (``stated_local_engine``): its queue is its server's,
 every model, role and surface it serves, since they share its one computation; an unstated private
@@ -159,8 +159,21 @@ def _chosen_cap() -> int | None:
     return model_cap_value(entry_setting(MODEL_CAP_KEY, "", environ={MODEL_CAP_KEY: process_launch_value(MODEL_CAP_KEY, "")}))
 
 
+def default_api_concurrency(target: dict | None) -> int:
+    """Host backpressure per wire model and key, not an estimate of the provider's quota.
+
+    Concurrent GLM-5.4 sends on the direct Coding Plan endpoint saw bursts of 1302 refusals.
+    No default queue on PAYG, compatible gateways or other models. An owner number overrides this.
+    """
+    from ouroboros.provider_models import resolve_zai_base_url
+
+    if (target and target.get("provider") == "zai" and target.get("resolved_model") == "glm-5.4"
+            and str(target.get("base_url") or "").strip().rstrip("/") == resolve_zai_base_url("coding")):
+        return 2
+    return 0
+
+
 def _cap(engine: bool = False, route: dict | None = None) -> int:
-    from ouroboros.llm_routing import default_api_concurrency
     from ouroboros.settings_scales import MODEL_CAP_LOCAL
 
     cap = _chosen_cap()
@@ -301,8 +314,6 @@ def _route_digest(model: str, use_local: bool, route: dict | None, engine: bool 
     if _local_engine(use_local, route) if engine is None else engine:
         identity = ["local_engine", engine_address(endpoint)]  # every model, role and surface the engine serves
     else:
-        from ouroboros.llm_routing import default_api_concurrency
-
         # A named connection to the same limited API on the same key is not another pool.
         # Keep this identity even across a live change between a default and a chosen number.
         if default_api_concurrency(route):

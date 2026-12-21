@@ -453,8 +453,7 @@ def probe_provider_readiness(
     provider target; a tool test's result names its requested and applied API, dialect and effort. The owner pressed
     Test and waits for it: its sends are the owner's own action (``model_concurrency.owner_action_calls``), so on their
     own server's engine a background call gives way to it, as to the built-in model's Test."""
-    from ouroboros.llm_routing import default_api_concurrency
-    from ouroboros.model_concurrency import model_call_scope, owner_action_calls
+    from ouroboros.model_concurrency import default_api_concurrency, model_call_scope, owner_action_calls
 
     target: dict[str, Any] = {}
     remote_client = None
