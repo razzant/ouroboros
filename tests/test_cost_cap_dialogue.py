@@ -162,6 +162,8 @@ def test_cost_cap_is_discoverable_and_callable(data_root, listed_rooms, supervis
 
 def test_old_observe_metadata_keeps_cap_read_only(data_root, listed_rooms, supervisor, monkeypatch):
     from ouroboros.consciousness_authority import CONSCIOUSNESS_INITIATOR, LEVEL_OBSERVE
+    from ouroboros.tools.control_mind import prepare_task_cost_cap
+    from ouroboros.tools.tool_resolution import BindingRefused
 
     root = data_root
     _work(root, "work-a", chat_id=listed_rooms["work-a"]["chat_id"])
@@ -172,7 +174,10 @@ def test_old_observe_metadata_keeps_cap_read_only(data_root, listed_rooms, super
 
     result = _tool(ctx)
     # The registry applies the level's current exclusions to a task row saved before them.
-    assert result.code == "RESOURCE_CONSTRAINT_BLOCKED", result.text
+    assert result.status == "blocked" and result.code == "RESOURCE_CONSTRAINT_BLOCKED", result.text
+    assert "set_task_cost_cap" in result.text
+    with pytest.raises(BindingRefused, match="sender_tool_withheld"):  # the tool's own check stands behind it
+        prepare_task_cost_cap(ctx, {"task_id": "work-a", "limit_usd": 15, "reason": "The owner chose this total"})
     assert _stored(root) is None and not supervisor.calls
 
 
