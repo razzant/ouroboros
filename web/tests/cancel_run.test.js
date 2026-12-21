@@ -185,7 +185,7 @@ test('a timeout-retry root gains Cancel run: the host marker is the truth for it
     const cancelableTaskIds = new Map();
     const progress = cardHandlers(['markTaskCancelable', 'updateLiveCardFromProgressMessage'], {
         taskKey, attemptOf, grantStop, cancelableTaskIds, liveCardRecords: new Map([[retry.task_id, { cardAttempt: 2 }]]),
-        modelWaits: { observe() {} }, _historyReplayActive: false, noteToolMetrics: () => true,
+        modelWaits: { observe() {} }, isReplayActive: () => false, noteToolMetrics: () => true,
         syncCancelRunButton: () => false, subagentChildParents: new Map(), rootProgressSummary,
         lineReplyFields: () => ({}), withTaskCostMeta, queueTaskLiveUpdate: () => false,
         applySuggestedName: () => false, taskDoneIsTerminal,
