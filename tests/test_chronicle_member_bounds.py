@@ -757,9 +757,12 @@ def test_task_moved_after_telling_does_not_change_another_tasks_copy(copied_room
 
 
 @pytest.mark.parametrize('legacy', [True, False], ids=['retained', 'pinned'])
-@pytest.mark.parametrize(('kind', 'selection'), [(kind, selection) for kind in ('page', 'telling')
-    for selection in ('tasks', 'lineage', 'conversation', 'open_to')] + [('telling', 'ranges')])
-def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, monkeypatch, kind, legacy, selection):
+@pytest.mark.parametrize(('kind', 'selection', 'origin'), [
+    (kind, selection, origin) for kind in ('page', 'telling')
+    for origin, selections in [('message', ('tasks', 'lineage', 'conversation', 'open_to')),
+                               ('quiz', ('lineage', 'conversation'))] for selection in selections
+] + [('telling', 'ranges', 'message')])
+def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, monkeypatch, kind, legacy, selection, origin):
     from ouroboros.owner_relay import owner_row_source
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
@@ -770,9 +773,17 @@ def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, m
     start, middle, end = (_row(minute, text, **work) for minute, text in (
         (1, 'Start of the task.'), (3, 'Middle of the task.'), (4, 'End of the task.')))
     opening = _row(2, 'One opening, two identical copies.', direction='in', task_id='other01')
+    if origin == 'quiz':
+        opening = _row(2, 'The host records an answer.', direction='system', type='quiz_answer',
+                       source='owner_quiz_answer', task_id='other01', root_task_id='other01',
+                       client_message_id='quiz_answer:other01:q-1', quiz={
+                           'quiz_id': 'q-1', 'state': 'answered', 'options': ['Skip'], 'comment': 'Keep the outline.',
+                       })
     journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, opening, [middle, dict(opening)])
     dialogue_store.append(tmp_path, 'chat', end)
     ref, text = owner_row_source(opening)
+    if origin == 'quiz':
+        assert text == 'Keep the outline.'
     bind_task_to_project(tmp_path, _WORK, project['id'], origin={'ref': ref, 'text': text, 'snapshot': {'projectable': True}})
     assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 4]
     writer = _context(tmp_path, room=room)
@@ -808,8 +819,10 @@ def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, m
     assert journal.log_path.read_bytes() == before
 
 
-@pytest.mark.parametrize('selector', ['tasks', 'conversation'])
-def test_retained_native_project_input_keeps_the_provable_first_stream_copy(tmp_path, monkeypatch, selector):
+@pytest.mark.parametrize(('selector', 'ingress'), [('tasks', 'native'), ('conversation', 'native'),
+                                                ('conversation', 'stamped-telegram-reply')])
+def test_retained_project_input_keeps_the_provable_first_stream_copy(tmp_path, monkeypatch, selector, ingress):
+    from ouroboros import room_appearances
     from ouroboros.owner_relay import owner_row_source
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
@@ -819,12 +832,35 @@ def test_retained_native_project_input_keeps_the_provable_first_stream_copy(tmp_
     room = str(chat)
     start, middle, end = (_row(minute, text, chat_id=chat, direction='out', task_id=_WORK) for minute, text in (
         (1, 'Start.'), (3, 'Middle.'), (4, 'End.')))
-    owner = _row(2, 'Native owner line stored twice.', chat_id=chat, direction='in')
-    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, owner, [middle, dict(owner)])
+    if ingress == 'native':
+        owner = _row(2, 'Native owner line stored twice.', chat_id=chat, direction='in')
+        journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, owner, [middle, dict(owner)])
+        ref, text = owner_row_source(owner)
+        bind_task_to_project(tmp_path, _WORK, project['id'], origin={'ref': ref, 'text': text, 'snapshot': {'projectable': True}})
+    else:
+        owner = _row(2, 'Exact Telegram Reply.', chat_id=777, direction='in', source='skill:telegram',
+                     client_message_id='tg:888:777:42', transport={
+                         'kind': 'telegram', 'conversation_id': '777', 'bot_id': '888', 'owner_message_id': 42,
+                     }, reply_to={'address': _address(start), 'chat_id': chat, 'task_id': _WORK,
+                                  'target_home': 'work', 'telegram_room_chat_id': chat})
+        append = dialogue_store.append
+
+        def append_with_ingress(root, stream, row, **kw):
+            if stream == 'chat' and row == owner:
+                appearances, shown = room_appearances.write_facts(root, row)
+                assert f'room:{chat}' in appearances and shown == [chat]
+                kw.update(appearances=appearances, shown_in=shown)
+            return append(root, stream, row, **kw)
+
+        with monkeypatch.context() as accepted:
+            accepted.setattr(dialogue_store, 'append', append_with_ingress)
+            journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, owner, [middle, dict(owner)])
     dialogue_store.append(tmp_path, 'chat', end)
-    ref, text = owner_row_source(owner)
-    bind_task_to_project(tmp_path, _WORK, project['id'], origin={'ref': ref, 'text': text, 'snapshot': {'projectable': True}})
-    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 2, 4]
+    if ingress != 'native':
+        room_appearances.run(tmp_path, lambda: False)
+    gaps = set()
+    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room, gaps=gaps)] == [0, 3, 1, 2, 4]
+    assert not gaps
     writer = _context(tmp_path, room=room)
     _follow(writer, room, _address(start), _address(start))
     _follow(writer, room, _address(middle), _address(end))
@@ -1026,6 +1062,45 @@ def _omit_new_copy_pins(monkeypatch):
     monkeypatch.setattr(ChronicleStore, 'publish_telling', without_pins)
 
 
+@pytest.mark.parametrize('legacy', [False, True], ids=['pinned', 'retained'])
+def test_a_derived_main_appearance_does_not_replace_a_told_copy(tmp_path, monkeypatch, legacy):
+    from ouroboros import room_appearances
+    from ouroboros.projects_registry import create_project
+
+    project = create_project(tmp_path, 'alpha')['chat_id']
+    first, middle, last = (_row(n, f'Main remark {n}.') for n in (1, 3, 5))
+    bridge = _row(2, 'Answer originally shown once in Main.', chat_id=project, direction='out',
+                  logical_room_chat_id=1, source='skill:telegram',
+                  transport={'kind': 'telegram', 'conversation_id': str(project), 'bot_id': '123'})
+    for row in (first, bridge, middle):
+        dialogue_store.append(tmp_path, 'chat', row, appearances=None)
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    assert room_appearances.run(tmp_path, lambda: False)['state'] == 'done'
+    writer = _context(tmp_path, task=_WORK)
+    for row in (first, bridge, middle):
+        ref = _address(row)
+        assert _follow(writer, _ROOM, ref, ref) == [ref]
+    dialogue_store.append(tmp_path, 'chat', dict(bridge), appearances=None)
+    dialogue_store.append(tmp_path, 'chat', last)
+    _credit(writer, row=last)
+    assert [pos for _a, _row, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)] == [0, 1, 2, 4]
+    if legacy:
+        _omit_new_copy_pins(monkeypatch)
+    node = _write(writer, 'telling', over=[{'from': _address(middle), 'to': _address(last)},
+                                         {'from': _address(first), 'to': _address(middle)}])['node_id']
+    before = journal.log_path.read_bytes()
+    assert room_appearances.run(tmp_path, lambda: False)['state'] == 'done'
+    assert [pos for _a, _row, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)] == [0, 1, 2, 3, 4]
+    reader = _context(tmp_path)
+    listing = _memory_read(reader, node_id=node, members=True)
+    addresses, positions = _follow_all(reader, listing)
+    assert len(addresses) == (3 if legacy else 4), listing
+    assert positions == ([[0, 0], [2, 2], [4, 4]] if legacy else [[0, 2], [4, 4]]), listing
+    assert f'room:1 4 recorded, {3 if legacy else 4} found, {int(legacy)} missing' in listing, listing
+    assert journal.log_path.read_bytes() == before
+
+
 @pytest.mark.parametrize('case', ['new', 'legacy', 'legacy-revised'])
 @pytest.mark.parametrize('related', [True, False], ids=['one-conversation', 'two-conversations'])
 def test_a_place_telling_distinguishes_a_room_range_from_a_conversation(tmp_path, monkeypatch, case, related):
@@ -1110,7 +1185,7 @@ def test_plain_place_ranges_keep_the_first_copy_the_writer_took(tmp_path, monkey
     missing = int(case == 'legacy')
     assert {pos for pos in range(7) if memory_reading.inside(read, pos)} == ({1, 6} if missing else {1, 2, 6}), listing
     assert f'room:{b} 3 recorded, {3 - missing} found, {missing} missing' in listing, listing
-    assert saved['scope']['rooms'][b].get('copies', {}) == ({sha(x): 2} if case == 'new' else {})
+    assert saved['scope']['rooms'][b].get('copies', {}) == ({} if case == 'legacy' else {sha(x): 2})
     assert store.log_path.read_bytes() == before
 
 

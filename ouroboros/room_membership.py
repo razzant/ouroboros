@@ -237,6 +237,12 @@ def unknown_target_rooms(row: Mapping[str, Any], project_chat_ids, rooms: Callab
     return frozenset(_could(task, chat, written, project_chat_ids, rooms))
 
 
+def stamped_telegram_target(ref: Any) -> int:
+    """The positive room fixed at owner-bot Reply acceptance, before checking Project reservations."""
+    room = ref.get("telegram_room_chat_id") if isinstance(ref, dict) and not ref.get("unresolved") else None
+    return room if type(room) is int and room > 0 else 0
+
+
 def reply_target_room(row: Mapping[str, Any], project_chat_ids, rooms: Callable[..., int]) -> int:
     """The Project of an owner row's direct Reply target, 0 when none: one hop, never its ancestry.
 
@@ -248,8 +254,8 @@ def reply_target_room(row: Mapping[str, Any], project_chat_ids, rooms: Callable[
     if not isinstance(ref, dict) or ref.get("unresolved"):
         return 0
     if "telegram_room_chat_id" in ref:  # the room the host decided once for the bundled bridge's Reply: never again
-        room = ref["telegram_room_chat_id"]
-        return room if type(room) is int and room > 0 and room in project_chat_ids else 0
+        room = stamped_telegram_target(ref)
+        return room if room and room in project_chat_ids else 0
     home, task, chat = reply_target(rooms, ref)
     if home == TARGET_WORK and task:
         room = int(rooms(task) or 0)

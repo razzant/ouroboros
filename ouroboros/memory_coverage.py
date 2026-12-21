@@ -344,8 +344,8 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     """Covers over exactly ``kept`` (``(address, row, pos)``, in its selector's order, which the rows keep) and the
     named notes (with their tasks): the rows, their bounds and stream span (``reader_ends``, which reads coordinates
     under ``root`` for a selector of ``STREAM_ORDER``), tasks and times; a conversation's room map keeps only what
-    is kept. ``copies`` (``copy_hints``) pins selected occurrences that a reader cannot infer safely; see
-    ``opening_pins`` for an input whose binding may change. ``memory_members`` reads that copy, no other."""
+    is kept. ``copies`` (``copy_hints``) pins selected occurrences that a reader cannot infer safely, including
+    contested slots in a stream selection. ``memory_members`` reads that copy, no other."""
     from ouroboros import chat_chain
     from ouroboros.chronicle_store import source_time_span
 
@@ -363,7 +363,7 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
         memo: Dict[str, dict] = {}
         first_copies = chat_chain.first_copies(root, kept, memo)
         if covers.get("mode") in STREAM_ORDER:
-            copied |= opening_pins(kept, memo["slots"])
+            copied |= contested_pins(kept, memo["slots"])
         if named := copy_hints(kept, copied, first_copies):
             out["copies"] = named
     if isinstance(covers.get("rooms"), dict):
@@ -374,22 +374,39 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     return out
 
 
-def opening_pins(kept: Iterable[RowEntry], filed: Mapping[Any, Any]) -> set[str]:
-    """Pin a contested input before a binding changes room admission or which task selects it. A room may hold
-    just the first copy today. ``filed`` is the existing batched first-copy probe."""
+def contested_pins(kept: Iterable[RowEntry], filed: Mapping[Any, Any]) -> set[str]:
+    """Name the selected position when another row shares its slot: without reading those rows we cannot rule
+    out a rival occurrence. A later binding can change which copies a Project reads. ``filed`` is the existing
+    batched first-copy probe; a singleton needs no pin."""
     from ouroboros import chat_chain
 
     return {address["row_sha256"] for address, row, _pos in kept
-            if row.get("direction") == "in" and len(filed.get(chat_chain.row_slot(row), ())) > 1}
+            if len(filed.get(chat_chain.row_slot(row), ())) > 1}
 
 
-def projected_opening(room: str, entry: RowEntry) -> bool:
-    """An incoming row read in another Project can be reached there solely by an opening reference:
-    ``room_holds`` admits its first stored copy and any independently reached copies. Task lineage alone
-    does not show which of those probes worked when the record was written. Main's inbound probes apply to
-    all copies by their physical chat or Telegram identity; a Project's own native rows use its chat probe."""
+def copy_admission_may_vary(room: str, entry: RowEntry, projects: ProjectChats) -> bool:
+    """Byte-identical rows need not have been readable together. A bridge from a reserved chat into Main
+    needs its own indexed appearance; a foreign owner source in a Project can be added by an opening binding.
+    The bundled Telegram Reply's fixed-room stamp is independent of a Project's choice of opening."""
     address, row, _pos = entry
-    return room != str(WEB_UI_CHAT_ID) and row.get("direction") == "in" and str(address["chat_id"]) != room
+    chat = int(address["chat_id"])
+    if room == str(chat):
+        return False
+    if room == str(WEB_UI_CHAT_ID):
+        if row.get("direction") != "out" or row.get("logical_room_chat_id") != WEB_UI_CHAT_ID or row.get("type"):
+            return False
+        reserved = projects() if callable(projects) else projects
+        return reserved is None or chat in reserved
+    from ouroboros.chat_references import telegram_chat_row
+    from ouroboros.owner_relay import source_words
+    from ouroboros.room_membership import binding_origin_allowed, stamped_telegram_target
+
+    if not binding_origin_allowed(chat, row):
+        return False
+    if (row.get("direction") == "in" and (target := stamped_telegram_target(row.get("reply_to"))) and str(target) == room
+            and telegram_chat_row(row.get("source"), chat, row.get("client_message_id"))):
+        return False
+    return (bool(row.get("source_keys")) if "text_chars" in row and "text" not in row else source_words(row) is not None)
 
 
 def copy_hints(kept: Iterable[RowEntry], copied: set, first: set) -> Dict[str, int]:

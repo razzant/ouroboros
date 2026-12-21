@@ -46,7 +46,7 @@ from ouroboros.chronicle_import import LEGACY_ROOM_ID, legacy_frontier, row_line
 from ouroboros.chronicle_store import STORY_KINDS, ChronicleStore, capture, draft_signer, source_time_span
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time, row_author
-from ouroboros.memory_coverage import STREAM_ORDER, projected_opening
+from ouroboros.memory_coverage import STREAM_ORDER, ProjectChats, _project_chats, copy_admission_may_vary
 from ouroboros.store import StoreError
 from ouroboros.text_sentences import first_sentence
 from ouroboros.tool_capabilities import result_window
@@ -698,10 +698,11 @@ def _unseen(root: Path, entries: List[memory_inventory.Entry], matched: List[mem
 
 def _choose(copies: List[memory_inventory.Entry], room: str, asked: List[tuple], intervals: List[tuple],
             at: Mapping[int, int], read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, open_tasks: set,
-            may_open: set, possible_open_tasks: Optional[set], earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
+            may_open: set, possible_open_tasks: Optional[set], earlier: dict, projects: ProjectChats, unseen: set) -> Optional[memory_inventory.Entry]:
     """First provable selector wins; unproved selectors share a default room except conversations spanning rooms."""
     sha, room_taken = copies[0][0]["row_sha256"], False
     read, below, deferred, possible = read if sha in unseen else None, sha not in present, [], set()
+    projected = copy_admission_may_vary(room, copies[0], projects)
     for (start, _end, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
         stream = conversation or tasks is not None
         full_task = tasks is not None and possible_open_tasks is not None and not (tasks & possible_open_tasks)
@@ -720,7 +721,7 @@ def _choose(copies: List[memory_inventory.Entry], room: str, asked: List[tuple],
             continue
         take = min(inside, key=lambda entry: entry[2]) if stream else inside[0]
         sure = take if first <= at[take[2]] <= last else None
-        may_vary = (stream or len(asked) > 1) and projected_opening(room, take)
+        may_vary = projected and (stream or len(asked) > 1)
         task_holds = None if may_vary else True if tasks is None else _holds(tasks, take[1])
         if own and task_holds and not maybe_open:
             return sure if not possible or possible == {take[2]} else None
@@ -827,7 +828,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                 earlier = {sha: (seq, positions.get(seq)) for sha, seq in moved.items() if not settled or seq in positions}
                 choice = (room, asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
                           {a["row_sha256"] for a, _, pos in matched if pos in firsts}, frontier,
-                          opened, open_tasks, may_open, possible_open_tasks, earlier, unseen)
+                          opened, open_tasks, may_open, possible_open_tasks, earlier, whole.setdefault("(project chats)", _project_chats(root)), unseen)
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
         return (*_taken(matched, firsts, named_here, settled, choice), firsts)
 
