@@ -466,7 +466,7 @@ def release_finished_scratch(data_root: Any, live: Any, *, stop: Any = None) -> 
     held: List[Tuple[str, str, Any]] = []
     reads, members = TaskReads(root), {}
     owed = owed_declarations(root)
-    with contextlib.suppress(OSError):  # one pass at a time (the copy-retirement latch): its own staged entries are a stopped pass's
+    with contextlib.suppress(OSError):  # what a stopped pass left (one at a time: its latch); an entry another mover still stages goes too, and that mover reports it
         for staged in sorted((root / _STAGING_DIR).glob(f"*{_RELEASE_MARK}*")):
             try:
                 task = entry_task_id(staged.name)
