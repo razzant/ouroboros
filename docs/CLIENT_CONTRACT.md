@@ -85,6 +85,17 @@ On macOS, **Help → Open built-in setup** runs outside page JavaScript in the s
 
 In a separately hosted deployment with `OUROBOROS_UI_DIR=none`, the core's setup/login pages stay builtin. That interface host can supply its own pages at its own interface addresses and call the same APIs (§3–4); these optional files are specifically for a directory served by the core. See the [minimal client example](examples/client_views/README.md).
 
+### Public values for the interface
+
+An operator hands a client small deployment values, such as an instance name, through the core's environment, so the client's files stay as built and a mounted `OUROBOROS_UI_DIR` directory or an image layer can stay read-only. `GET /api/ui/config` answers one JSON object whose values are strings (`UiPublicConfigResponse`). If `OUROBOROS_UI_PUBLIC_INSTANCE_LABEL=Staging` is the only matching variable, the answer is `{"INSTANCE_LABEL": "Staging"}`. With no matching variables it is `200 {}`.
+
+- **Exact names and values.** The prefix `OUROBOROS_UI_PUBLIC_` is removed once and nothing else changes: the rest of a name keeps its case, a value is passed as written (an empty one included), and there are no aliases, no other prefix and no selection of keys. A variable that is only the prefix is ignored. Upper-case names are the operator's choice, and the portable one: Windows reports every variable name in upper case, so a mixed-case name would differ between systems. The names belong to the operator: read only the ones your client documents (§1 "Opaque values").
+- **One snapshot per start.** The core reads its environment once, when it starts. To change a value, restart the core (in Docker, recreate the container) and reload the page. The answer carries `Cache-Control: no-store`.
+- **Ordinary API access.** The request is same-origin and follows the sign-in rules of §3. The route answers under every `OUROBOROS_UI_DIR` value, `none` included. A core that predates it lists no such route in `/api/contract` and answers 404: keep your default.
+- **Everyone who can use the API reads every value**, and with no network password that is anyone who can reach the port. Never publish a key, token, password or private address this way.
+
+Insert a value as text, since an operator's string can contain markup characters, and do not hold chat or setup back to wait for it. The [minimal client example](examples/client_views/README.md) reads `INSTANCE_LABEL` once per page load after sign-in and setup. It displays the label below the form and setup links so a late response adds no lines above the controls. [Deployment](DEPLOYMENT.md#public-interface-values) has the commands, the reason for the prefix and what to keep out of it.
+
 ### Personal source changes and updates
 
 For a personal version of the builtin application, change its ordinary source through the existing body development and review workflow. A normal merge update brings official changes into those local commits; disjoint edits merge automatically, while textual conflicts and incompatible behavior need the agent or author to resolve and test them. This includes UI code: no separate UI updater or release-note checklist is required. A replacement/reset has different semantics (§15). A separately maintained client owns its releases; updating the core cannot invent that client's new screens. Using the published setup vocabulary (§4) can expose new fields in a data-driven form, but does not automatically implement a new interaction.
