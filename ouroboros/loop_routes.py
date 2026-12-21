@@ -41,7 +41,7 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     a chain entry with Main's model on another account is a real alternative.
     """
     from ouroboros.config import fallback_candidate_targets, runtime_setting
-    from ouroboros.model_slots import route_binding
+    from ouroboros.model_slots import kept_route_binding
 
     overrides = waiter.overrides if waiter is not None else None
     chain_local = runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1")
@@ -51,7 +51,7 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     rows += [(target.model_id, f"fallback:{index}", chain_local, False)
              for index, target in enumerate(fallback_candidate_targets(preserve_slots=True))]
     role = acting_role or (primary["role"] if rows and rows[0][3] and rows[0][0] == active_model else "main")
-    seen, candidates = {route_binding(active_model, active_use_local, role, overrides=overrides)}, []
+    seen, candidates = {kept_route_binding(active_model, active_use_local, role, overrides=overrides), ()}, []
     choice = getattr(tool_ctx, "route_choice", None) or {}
     trial = choice.get("overload_trial")
     if trial and trial.get("cut"):
@@ -62,7 +62,7 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     for model, row_role, use_local, is_primary in rows:
         if trial and is_primary:
             continue  # the original request was already made; no new primary, even if Settings moved
-        binding = route_binding(model, use_local, row_role, overrides=overrides)
+        binding = kept_route_binding(model, use_local, row_role, overrides=overrides)
         if binding not in seen:
             seen.add(binding)
             row = (model, row_role, use_local, is_primary)

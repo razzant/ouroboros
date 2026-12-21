@@ -13,7 +13,7 @@ import logging
 from typing import Any, Mapping
 
 from ouroboros import route_choice
-from ouroboros.model_slots import MODEL_ROLE_SETTINGS, route_binding, task_model_binding
+from ouroboros.model_slots import MODEL_ROLE_SETTINGS, kept_route_binding, route_binding, task_model_binding
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -79,7 +79,8 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
     role = role or (getattr(ctx, "_lead_role", None) if source == "fallback" else None) or task_model_binding({"task_metadata": getattr(ctx, "task_metadata", {})},
                                      context_fit_plan=getattr(ctx, "context_fit_plan", None))[0]
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
-    home = accepted_primary or route_binding(primary["model"], bool(primary.get("use_local")), primary["role"])
+    home = accepted_primary or kept_route_binding(primary["model"], bool(primary.get("use_local")), primary["role"]) or (
+        primary["model"], bool(primary.get("use_local")), None)
     acting = accepted_primary or route_binding(model, local, role, overrides=overrides)
     basis = primary_basis(ctx)
     departed = acting != home
@@ -242,7 +243,7 @@ def accepted_return(ctx: Any, model: str, use_local: bool, role: str, binding: t
     primary = getattr(ctx, "primary_route", None) or {}
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
     if (getattr(ctx, "_lead_return_from", None) and primary.get("model")
-            and binding == (requested or route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides))):
+            and binding == (requested or kept_route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides))):
         ctx._lead_return_from = None
         publish_lead(ctx, model=model, use_local=use_local, role=role, accepted_primary=requested)
 

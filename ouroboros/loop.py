@@ -498,7 +498,8 @@ def _provider_unavailable_result(
 
     no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
                                            compare_output_limit=not is_deadline_exhausted, recap_round=ctx.round_idx)
-    if not no_call and (getattr(getattr(ctx.tools, "_ctx", None), "route_choice", None) or {}).get("overload_trial"):
+    trial = (getattr(getattr(ctx.tools, "_ctx", None), "route_choice", None) or {}).get("overload_trial")
+    if not no_call and trial:
         no_call = "same_route_refusal_no_resend"  # a recap would redial the spent trial
     if not no_call and kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False):
         no_call = "same_route_refusal_no_resend"  # keeping the primary does not grant a recap of its failed request
@@ -515,7 +516,8 @@ def _provider_unavailable_result(
         salvaged = selected_final_answer("", llm_trace)
     else:
         salvaged = _last_assistant_text(ctx.messages)
-    if not quota_terminal and candidate is None and not salvaged and ctx.drive_root is not None:
+    # A rejected trial's raw bytes are intermediate evidence only; salvage from the accepted transcript above.
+    if not trial and not quota_terminal and candidate is None and not salvaged and ctx.drive_root is not None:
         try:
             from ouroboros.observability import latest_llm_response_text
             salvaged = latest_llm_response_text(pathlib.Path(ctx.drive_root), ctx.task_id) or ""

@@ -153,13 +153,15 @@ def own_call_record(usage: dict, answered: bool, meta_before, failure_before) ->
     return row if isinstance(row, dict) and row is not before else {}
 
 
-def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) -> tuple[str, bool, str]:
-    """The configured binding a request would use, including a task's explicit pin or Auto."""
-    from ouroboros.model_slots import route_binding, task_model_binding
+def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) -> tuple[str, bool, str | None]:
+    """For facts and comparisons, never send authority. None means a pin on another engine, not Auto."""
+    from ouroboros.model_slots import kept_route_binding, task_model_binding
     from ouroboros.provider_models import provider_for_model
 
     overrides = waiter.overrides if waiter else None
-    name, local, account = route_binding(model, use_local, role, overrides=overrides)
+    if not (prepared := kept_route_binding(model, use_local, role, overrides=overrides)):
+        return model, use_local, None
+    name, local, account = prepared
     if provider_for_model(name, use_local=local) == "claudexor":
         _, bound = task_model_binding({"model_role": role, "task_metadata": getattr(tool_ctx, "task_metadata", {})},
                                      overrides=overrides)
@@ -714,7 +716,7 @@ def _settled(facts: dict) -> dict:
 def primary_and_acting(ctx, waiter):
     """The primary's binding and the acting route's, each under the owner's wait-card choices (``route_binding``); None
     without a primary or on an exact model route, where no other route acts for it."""
-    from ouroboros.model_slots import route_binding, task_model_binding
+    from ouroboros.model_slots import kept_route_binding, task_model_binding
 
     owner = ctx.tools._ctx
     primary, overrides = getattr(owner, "primary_route", None), waiter.overrides if waiter else None
@@ -722,8 +724,9 @@ def primary_and_acting(ctx, waiter):
         return None
     role, _ = task_model_binding({"task_metadata": getattr(owner, "task_metadata", {})},
                                 context_fit_plan=ctx.context_fit_plan, overrides=overrides)
-    return (route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides),
-            route_binding(ctx.active_model, ctx.active_use_local, role, overrides=overrides))
+    home = kept_route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides)
+    acting = kept_route_binding(ctx.active_model, ctx.active_use_local, role, overrides=overrides)
+    return (home, acting) if home and acting else None
 
 
 def observe_primary_route(ctx) -> str:
@@ -1006,8 +1009,7 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
         if (role == primary["role"] and own_call and (call_id := call.get("llm_call_id"))
                 and call_id == own_call.get("llm_call_id")):
             ctx.accumulated_usage[PRIMARY_CALL_KEY] = {**call, "request_binding": _request_binding(own_call)}
-        if tuple(binding) == (target or route_binding(primary["model"], bool(primary["use_local"]), primary["role"],
-                                                     overrides=waiter.overrides if waiter else None)):
+        if tuple(binding) == (target or tuple(_home(owner, waiter))):
             owner._primary_view = None  # the primary answered on its own view: nothing is held for a return any more
     previous = getattr(owner, "_accepted_route_binding", None)
     previous_observed = getattr(owner, "_accepted_model_route", None)
@@ -1041,13 +1043,13 @@ def held_primary_view(owner, plan, start_mode, *, model: str, use_local: bool, r
     primary = getattr(owner, "primary_route", None)
     if not isinstance(primary, dict) or not primary.get("model"):
         return plan, start_mode
-    from ouroboros.model_slots import route_binding
+    from ouroboros.model_slots import kept_route_binding
     from ouroboros.model_wait import current_model_wait
 
     overrides = getattr(current_model_wait(), "overrides", None)
-    home = route_binding(str(primary["model"]), bool(primary["use_local"]), primary["role"], overrides=overrides)[:2]
+    home = kept_route_binding(str(primary["model"]), bool(primary["use_local"]), primary["role"], overrides=overrides)[:2]
     acting = (str(getattr(owner, "active_model", "") or ""), bool(getattr(owner, "active_use_local", False)))
-    target = route_binding(str(model or ""), bool(use_local), role, overrides=overrides)[:2]
+    target = kept_route_binding(str(model or ""), bool(use_local), role, overrides=overrides)[:2]
     held = getattr(owner, "_primary_view", None)
     if held is not None and (held[0] != home or held[1].core_sha256 != plan.core_sha256):
         held = owner._primary_view = None  # another primary or core: that view is no longer the primary's own

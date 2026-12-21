@@ -132,11 +132,14 @@ def test_auto_never_pins_the_account_that_served_the_failed_request(main_call, m
     assert run.usage["primary_return_results"][0]["actual_binding"] == (MODEL, False, "")
 
 
-def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monkeypatch, clock):
+@pytest.mark.parametrize("remote", [False, True])
+def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monkeypatch, clock, remote):
     bind = observation.record_primary_return_request
 
     def change(*args, **kwargs):
         bind(*args, **kwargs)
+        if remote:
+            monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@build-box::codex=gpt-6")
         monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "new-pin", "fallback": ["account-b"]}))
 
     monkeypatch.setattr(observation, "record_primary_return_request", change)
@@ -255,6 +258,20 @@ def test_refused_trial_keeps_spare_native_bytes_off_primary_and_on_spare(main_ca
     assert run.uploads[3][0]["nativeContinuation"] == live
     assert "only-for-spare" not in str(run.uploads[2][0])
     assert "only-for-spare" in str(run.uploads[3][0])
+
+
+def test_a_rejected_cut_cannot_supply_the_terminal_answer(main_call, monkeypatch, clock):
+    from ouroboros.observability import latest_llm_response_text
+
+    raw_reads = []
+    monkeypatch.setattr("ouroboros.observability.latest_llm_response_text", lambda *a: raw_reads.append(True) or latest_llm_response_text(*a))
+    row, state = _cut()
+    row["message"]["content"] = "rejected partial trial"
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), (row, state)], B: [_step(clock, 400), _BAD]})
+    assert run.models == [A, B, A, B]
+    assert latest_llm_response_text(main_call[0].drive_root, "task-one") == "rejected partial trial"
+    assert not raw_reads and "rejected partial trial" not in run.text
 
 
 def test_placement_is_visible_on_both_projections(main_call, monkeypatch, clock):
