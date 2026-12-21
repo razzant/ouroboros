@@ -849,9 +849,12 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
     from supervisor import conversation_lane, queue as supervisor_queue, workers
     from supervisor.worker_process import run_worker_task
     from tests.conversation_carrier_support import isolate_lane_pool
+    from tests.worker_pool_support import affirm_ready
 
     h = v2
     slot, = isolate_lane_pool(monkeypatch, h.root, spares=1)
+    slot.proc.pid = os.getpid()  # this thread emits frames with the test process's PID
+    affirm_ready(slot)  # readiness is bound to (pid, birth), not the slot alone
     monkeypatch.setattr(supervisor_queue, "INITIALIZED", True)  # undoes host_lane's queueless Host
     monkeypatch.setattr(supervisor_queue, "OWNER_PID", os.getpid())
     monkeypatch.setattr(supervisor_queue, "QUEUE_PUBLICATION", None)  # no other test's last write; restored after
