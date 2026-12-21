@@ -673,6 +673,23 @@ def test_no_answer_spare_does_not_discard_trial_exclusion(main_call, monkeypatch
     assert run.models == [A, B, A, B] and "unexpected" not in run.text
 
 
+def test_spare_dispatch_uses_the_checked_binding_even_when_settings_move(main_call, monkeypatch, clock):
+    from ouroboros import loop_output_exhaustion as recovery
+
+    original = recovery._StepAttempts.__init__
+
+    def move(self, ctx, record, step, target):
+        original(self, ctx, record, step, target)
+        if record.get("return_walk"):
+            assert target == [MODEL, False, "account-b"]
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-a"]}))
+
+    monkeypatch.setattr(recovery._StepAttempts, "__init__", move)
+    run = _scripted_round(main_call, monkeypatch, [MODEL], {
+        A: [_overload(), _step(clock, 400), _overload(), _says("stayed")]}, accounts=("account-b",))
+    assert run.sent == [(A, "account-a"), (A, "account-b")] * 2 and run.text == "stayed"
+
+
 def test_spent_primary_stays_excluded_after_in_flight_pin_change(main_call, monkeypatch, clock):
     def moved():
         monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "new-pin", "fallback": ["account-b", "account-a"]}))

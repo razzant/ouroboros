@@ -862,7 +862,7 @@ def _dispatch_round_model(
         "model_role": getattr(ctx, "model_role", ""),
         "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})},
         context_fit_plan=plan, overrides=waiter.overrides if waiter else None)
-    if getattr(ctx, "overload_trial", False) and (account := overload_account(ctx, role, waiter)) is None:
+    if output_recovery.returning(ctx) and (account := overload_account(ctx, role, waiter)) is None:
         return None, 0.0  # changed after fit; no request to a different binding
     restricted = bool(getattr(ctx.tools._ctx, "_late_report_ref", ""))
     letter = take_letter_send(ctx, role=role, account=account) if restricted or carry_letter else None

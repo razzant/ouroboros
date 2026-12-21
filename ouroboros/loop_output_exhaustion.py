@@ -579,6 +579,8 @@ def _invoke(ctx: Any, send: Any, step: str, key: str = KEY) -> Any:
     """Track this step's physical attempts, so an unstarted Pause/budget wait spends nothing."""
     usage, record = ctx.accumulated_usage, ctx.accumulated_usage[key]
     prior_stage, target = record["stage"], binding(ctx)
+    if record.get("return_walk") and target in record["tried"]:
+        return None, None, ctx.active_context_mode  # Settings moved after candidate selection
     attempts = _StepAttempts(ctx, record, step, target)
     def refund_unsent():
         if attempts.attempt and attempts.ended == "released":

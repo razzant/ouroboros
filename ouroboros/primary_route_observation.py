@@ -943,6 +943,9 @@ def overload_account(call, role, waiter):
 
     owner = call.tools._ctx
     trial = (owner.route_choice or {}).get("overload_trial")
+    if trial and trial.get("spent"):
+        # A spare's write-ahead step owns the checked binding, including an explicit empty Auto.
+        return call.physical_send_claim.target[2]
     with live_route_scope():
         if (trial and trial["role"] == role and not following_moved(owner) and _overload_enabled(owner)
                 and trial["primary"][:2] == [call.active_model, call.active_use_local] and trial["primary"] == _home(owner, waiter)):
