@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ouroboros import usage_store
+from ouroboros._usage_money import decimal_of
 from ouroboros._usage_response import (
     BYOK_COST_BASIS, _billing_reports, _metadata_carriers, _reconcile_failure_price, consumed_cost_value,
     physical_failure_evidence, provider_cost_value, refusal_failure_payload,
@@ -526,7 +527,8 @@ def proven_create_refusal(row):
     facts = row.get("physical_failure")
     amount = row.get("cost_usd")
     return (row.get("provider") == "openrouter" and row.get("state") == "settled" and row.get("cost_final") is True
-            and not row.get("provider_job_status") and type(amount) in (int, float) and amount == 0
+            and not row.get("provider_job_status") and not isinstance(amount, bool)
+            and isinstance(amount, (int, float)) and decimal_of(amount).is_zero()
             and (row.get("settle_reason") == PROVEN_REFUSAL or (
                 isinstance(facts, dict) and facts.get(PROVEN_REFUSAL) is True)))
 

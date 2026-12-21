@@ -18,7 +18,9 @@ belongs to this call; it neither follows Main nor changes any setting.
   prompt. The catalog describes a representative endpoint. A particular
   account, region or provider can have different availability and prices.
   Video requires temporary storage, so a zero-retention requirement rules
-  out this API. Unsupported owner routing constraints prevent submission.
+  out this API. Each order uses the connection's routing policy and the
+  standing and task preferences for the selected route. Unsupported routing
+  constraints prevent submission.
 * **Direct Gemini:** use an existing OpenAI-compatible connection to
   `https://generativelanguage.googleapis.com/v1beta/openai`. The generation
   transport uses Google's [Interactions API](https://aistudio.google.com/docs/omni)
