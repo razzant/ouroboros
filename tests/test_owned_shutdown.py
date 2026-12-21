@@ -272,6 +272,32 @@ def test_the_next_start_finishes_a_stamped_stop(tmp_path, monkeypatch, backend_c
     assert row["type"] == "owned_stops_finished" and row["retried"] == 1
 
 
+def test_the_inherited_import_is_running_only_while_its_thread_walks(tmp_path, monkeypatch):
+    """What a folder retirer asks before it trusts the set to name an older release's processes: true from the
+    start's ``start_inherited_import`` until its thread ends, false before, after, and when the mark already
+    stands (no thread is started then)."""
+    from ouroboros import owned_shutdown
+
+    data = tmp_path / "data"
+    walking, release, real = threading.Event(), threading.Event(), owned_shutdown.import_inherited_records
+
+    def held(root):
+        walking.set()
+        assert release.wait(30), "the import was never let go"
+        return real(root)
+
+    monkeypatch.setattr(owned_shutdown, "import_inherited_records", held)
+    assert not owned_shutdown.inherited_import_running()
+    thread = owned_shutdown.start_inherited_import(data)
+    try:
+        assert walking.wait(30) and owned_shutdown.inherited_import_running()
+    finally:
+        release.set()
+        thread.join(30)
+    assert not thread.is_alive() and not owned_shutdown.inherited_import_running()
+    assert owned_shutdown.start_inherited_import(data) is None and not owned_shutdown.inherited_import_running()
+
+
 def test_a_crash_mid_stop_is_finished_at_the_next_start(tmp_path, monkeypatch):
     """Killed after the stamp, before any unconfirmed_since: the next start still owns the stop."""
     from ouroboros import owned_shutdown

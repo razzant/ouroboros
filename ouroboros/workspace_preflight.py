@@ -226,7 +226,7 @@ PREPARATION_FAILURES = {SCRATCH_UNAVAILABLE: "a dedicated scratch directory",
                         SERVICE_DIRECTORIES_UNAVAILABLE: ("the dedicated scratch directory and download-cache folders "
                                                           "its engine would have been granted")}
 # Under the canonical root, ``<task_id>/<key>.json`` names each record's folder while its task may still
-# reuse the scratch; the custody pass releases it once that task is over (``release_finished_scratch``).
+# reuse the scratch; the copy-retirement pass releases it once that task is over (``release_finished_scratch``).
 OPEN_SCRATCH_DIR = pathlib.Path("state") / "session_scratch"
 # A reviewer seat's record key (``review_session_preparation.seat_service_directories``): held by the
 # seat's copy, not by its task (``session_scratch.seat_hold``).
@@ -443,7 +443,7 @@ def release_finished_scratch(data_root: Any, live: Any, *, stop: Any = None) -> 
     hold with its reason and since when (``holds``: ``session_scratch.task_hold`` and ``parent_hold`` words,
     ``seat_open``, ``owner_keep``, ``busy``, ``task_not_terminal``, ``kept_service_capture_owed``: a kept
     service's declared outputs in this scratch still owe their capture, read once for the pass); a busy
-    custody lock or a failed step keeps it for the next pass. Links and junctions are never followed."""
+    custody lock or a failed step keeps it for the next pass. Links and junctions are never followed. A stopped pass reports ``partial`` or ``rested``."""
     from ouroboros.body_candidate import _recorded_terminal
     from ouroboros.owner_keep import gate
     from ouroboros.payload_release import recover
@@ -466,7 +466,7 @@ def release_finished_scratch(data_root: Any, live: Any, *, stop: Any = None) -> 
     held: List[Tuple[str, str, Any]] = []
     reads, members = TaskReads(root), {}
     owed = owed_declarations(root)
-    with contextlib.suppress(OSError):  # one pass at a time (the custody latch): staged entries are a stopped pass's
+    with contextlib.suppress(OSError):  # what a stopped pass left (one at a time: its latch); an entry another mover still stages goes too, and that mover reports it
         for staged in sorted((root / _STAGING_DIR).glob(f"*{_RELEASE_MARK}*")):
             try:
                 task = entry_task_id(staged.name)
@@ -488,8 +488,8 @@ def release_finished_scratch(data_root: Any, live: Any, *, stop: Any = None) -> 
         return None
 
     for folder in folders:
-        if stop is not None and stop():
-            break
+        if stop is not None and stop():  # between tasks: the rest is still held, so the row's holds stand (``record_pass``)
+            return {**report, "holds": aggregate_holds(held), **({"partial": True} if report["released"] or report["errors"] else {"rested": True})}
         task_id = folder.name
         try:
             validate_task_id(task_id)
@@ -554,7 +554,7 @@ def session_service_directories(gateway: Any, route_id: str, *, access: str, mod
     when the home qualifies (``test_environment.private_scratch_problem``), else under the shared parent. No install,
     no links, and no Git ancestor. The engine never creates, captures or
     deletes them; the instructions declare the scratch disposable before use
-    (``DISPOSABLE_SCRATCH``); the record is noted under its task (``OPEN_SCRATCH_DIR``), the custody
+    (``DISPOSABLE_SCRATCH``); the record is noted under its task (``OPEN_SCRATCH_DIR``), the copy-retirement
     pass retires it once that task is over (``release_finished_scratch``), or its drive's settlement
     does, unless its producer retained it; the cache stays (PERSISTENCE). ``holder`` names another
     owner of the scratch than the task: a reviewer seat's home, whose copy the scratch serves, so the

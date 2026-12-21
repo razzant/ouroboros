@@ -325,6 +325,7 @@ def test_both_server_sweeps_preserve_legacy_daemon_records(tmp_path, monkeypatch
     monkeypatch.setattr(server_maintenance, "_reconcile_delegated_runs", lambda *a, **kw: None)
     monkeypatch.setattr(server_maintenance, "_cursor_refresh_settled_terminals", lambda *a, **kw: None)
     monkeypatch.setattr(server_maintenance, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
+    monkeypatch.setattr(server_maintenance, "_LAST_COPY_RETIREMENT", dict.fromkeys(server_maintenance._LAST_COPY_RETIREMENT, float("inf")))
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda root, **kw: calls.append((root, kw)) or [])
     monkeypatch.setattr("ouroboros.delegate_terminal.backfill_terminal_reconciliations", lambda _: [])
     monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda _: None)

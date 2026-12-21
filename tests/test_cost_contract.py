@@ -829,6 +829,8 @@ COMPANION_COUNTERS = {
     "wal_checkpoint_look": ("child_spawn",),  # the checkpoint lane's child, once a log holds SQLite's own threshold
     "display-projections": ("replace",),  # state.json and its last-good copy, written for the marked budget
     "schedule-watch": ("replace",),  # the schedule table, written once with what one read observed
+    "copy-retirement": ("writes",),  # a finished helper's copy released: the retirer's job row
+    "review-copy-retirement": ("writes",),  # a checkout folder nothing names: its typed hold on the job row
 }
 
 

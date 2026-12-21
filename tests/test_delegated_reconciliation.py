@@ -226,6 +226,7 @@ def test_both_custody_surfaces_see_the_same_live_task_set(tmp_path, monkeypatch,
     lock = threading.Lock()
     monkeypatch.setattr(sm, "_CANCEL_INTENT_SWEEP_LOCK", lock)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))  # not this test's passes
     entered, release = threading.Event(), threading.Event()
     threads = []
     def tracked_thread(**kwargs):

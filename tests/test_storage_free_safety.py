@@ -1046,6 +1046,52 @@ def test_what_the_owners_discard_refuses_holds_the_automatic_pass_until_it_ends(
     assert sweep() == (1, {}) and not path.exists()
 
 
+@pytest.mark.parametrize("case", ["closed", "bound_then_settled", "executes_elsewhere", "unreadable"])
+def test_a_requested_start_that_executes_inside_a_copy_holds_it_until_it_is_bound_or_closed(copies, case):
+    """A start that is requested and not yet bound may already have an engine session at work where it executes. A copy
+    holding that folder stays, for the automatic pass, Free's preview and the owner's discard alike, until the start is
+    closed, or bound and its run settled. A start that executes elsewhere and only names the copy as its target (a review
+    of its source) holds nothing, its own task's included; starts that cannot be read hold every copy."""
+    from ouroboros import delegate_custody as custody, store, workspace_residual
+
+    path = _working_copy(copies)
+    where = copies[2] / "a-review-seat" if case == "executes_elsewhere" else path / "sub"
+    assert custody.emit(copies[0], custody.START_REQUESTED, {
+        "invocation_id": "inv-1", "task_id": "finished", "request": {"prompt": "x"}, "execution_root": str(where),
+        "target_root": str(path)})
+
+    def sweep():
+        reasons: dict = {}
+        return sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False,
+                                reasons=reasons)["removed"], reasons
+
+    def offered():
+        return _group(_preview(_owner({"finished": False}), copies[0], copies[0].parent), "working_copies")["count"]
+
+    def discard():
+        return workspace_residual.discard_offer(sw._record_at(path, copies[0]), copies[0], lambda _task: False,
+                                                sw._resolve_root(copies[2]))["refusal"]
+
+    if case == "unreadable":
+        with store.open_store(copies[0], write=True) as txn:
+            txn.conn.execute("UPDATE obligations SET facts='{torn' WHERE set_name='custody_open'")
+        assert sweep() == (0, {str(path): "record_unreadable"}) and (offered(), discard()) == (0, "record_unreadable")
+        return
+    if case != "executes_elsewhere":
+        assert sweep() == (0, {str(path): "custody_held"}) and (path / "new.txt").is_file() and not _saved(copies)
+        assert (offered(), discard()) == (0, "custody_held"), "the preview and the discard say what the pass does"
+        if case == "closed":
+            assert custody.emit(copies[0], custody.START_FAILED, {
+                "invocation_id": "inv-1", "task_id": "finished", "definite": True, "error": "refused"})
+        else:
+            assert custody.record_started(copies[0], custody.RunCustody(
+                run_id="run-1", invocation_id="inv-1", task_id="finished", execution_root=str(where)))
+            assert sweep() == (0, {str(path): "custody_held"}), "bound: the copy is its run's now"
+            assert custody.emit(copies[0], custody.SETTLED, {"run_id": "run-1", "task_id": "finished", "state": "succeeded"})
+    assert offered() == 1
+    assert sweep() == (1, {}) and not path.exists()
+
+
 def test_the_environment_beside_a_copy_goes_only_after_the_copy_is_gone(copies, monkeypatch):
     from ouroboros import worktree_removal
     from ouroboros.test_environment import declare_scratch
