@@ -2908,3 +2908,163 @@ def test_reply_in_the_same_frame_as_a_wheel_at_the_live_edge(room_ui):
                 document.querySelector('.chat-field').getBoundingClientRect().top''')
         else:
             assert feed.evaluate(gap) > 48, 'a gesture away keeps the older passage'
+
+
+# One read of the "calls" card's Notes box: its scroll metrics, its single tool-fold toggle with the row around
+# it and, when `needle` names a row by its words, that row's edges relative to the box's top edge.
+# `disclosureFocused` shows where focus went when the toggle no longer holds it.
+_TOOLFOLD_NOTES = r"""(needle) => {
+    const card = document.querySelector('.chat-live-card[data-task-id="calls"]');
+    const box = card?.querySelector('[data-live-timeline]');
+    const toggle = box?.querySelector('[role="button"][aria-expanded]');
+    const controls = toggle?.getAttribute('aria-controls');
+    const body = controls ? document.getElementById(controls) : null;
+    const boxTop = box?.getBoundingClientRect().top ?? 0;
+    const rows = box ? [...box.children] : [];
+    const fold = toggle ? rows.find((node) => node.contains(toggle)) : null;
+    const read = needle ? rows.find((node) => node.textContent.includes(needle)) : null;
+    const edge = (node, side) => (node ? node.getBoundingClientRect()[side] - boxTop : null);
+    return {
+        rows: rows.length, scroll: box?.scrollTop ?? 0, content: box?.scrollHeight ?? 0,
+        toEnd: box ? box.scrollHeight - box.scrollTop - box.clientHeight : 0,
+        view: box?.clientHeight ?? 0, overflowY: box ? getComputedStyle(box).overflowY : '',
+        toggles: box ? box.querySelectorAll('[role="button"][aria-expanded]').length : 0,
+        head: toggle ? toggle.textContent.replace(/\s+/g, ' ').trim() : '',
+        open: toggle?.getAttribute('aria-expanded') === 'true',
+        focused: Boolean(toggle) && document.activeElement === toggle,
+        disclosureFocused: Boolean(card) && document.activeElement === card.querySelector('[data-live-disclosure]'),
+        body: body ? body.textContent : '', bodyHeight: body ? body.getBoundingClientRect().height : 0,
+        lineHeight: body ? parseFloat(getComputedStyle(body).lineHeight) || 16 : 16,
+        foldHeight: fold ? fold.getBoundingClientRect().height : 0, foldBottom: edge(fold, 'bottom'),
+        line: edge(read, 'top'), lineBottom: edge(read, 'bottom'),
+    };
+}"""
+
+# Scrolls that box so the row matching `needle` sits `offset` px under the box's own top edge.
+_READ_AT_NOTE = """([needle, offset]) => {
+    const box = document.querySelector('.chat-live-card[data-task-id="calls"] [data-live-timeline]');
+    const row = [...box.children].find((node) => node.textContent.includes(needle));
+    box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - offset;
+}"""
+
+
+def wait_toolfold_notes(page, needle, predicate, what, timeout=20):
+    deadline = time.monotonic() + timeout
+    current = None
+    while time.monotonic() < deadline:
+        current = page.evaluate(_TOOLFOLD_NOTES, needle)
+        if predicate(current):
+            return current
+        page.wait_for_timeout(100)
+    raise AssertionError(f"timed out waiting for {what}: {json.dumps(current, ensure_ascii=False, indent=1)}")
+
+
+def test_open_calls_row_growing_above_the_read_line_keeps_that_line_in_place(room_ui):
+    """A reader opens the tool-call row in the Notes list, scrolls that list to a later note and stops there. More
+    calls arrive for the open row and make it taller above the note: the note stays where the reader left it and
+    the row stays open (DESIGN principle 6: fresh data holds the reading place)."""
+    page = room_ui['page']
+    transport = Transport(page, activities=[activity('calls')], details={'calls': {'task_id': 'calls', 'status': 'running'}})
+    open_app(room_ui, transport, viewport={'width': 390, 'height': 844})
+
+    def log(kind, **fields):
+        transport.send({'type': 'log', 'chat_id': 1, 'data': {'task_id': 'calls', 'type': kind,
+                        'ts': _ts(9, 0), 'task_attempt': 1, **fields}})
+
+    def say(index):
+        text = f'Note {index}: the delivery kept moving and nothing here needed a decision.'
+        transport.send({'type': 'chat', 'chat_id': 1, 'task_id': 'calls', 'role': 'assistant', 'is_progress': True,
+                        'narration': True, 'text': text, 'content': text, 'ts': _ts(9, index)})
+
+    card = page.locator('.chat-live-card[data-task-id="calls"]')
+    log('task_started')
+    say(0)
+    # The one call a reader will later open and watch grow: made first, so every later note lands below it.
+    log('tool_call_started', tool='inspect_ledger', invocation_id='open-0', tool_call_id='open-0')
+    for index in range(1, 30):
+        say(index)
+    wait_toolfold_notes(page, '', lambda s: s['rows'] == 31, 'all thirty-one rows painted')
+
+    card.locator('[data-live-disclosure]').click()
+    card.locator('[data-live-timeline] [role="button"][aria-expanded]').click()
+    wait_toolfold_notes(page, '', lambda s: s['open'], 'the calls row open')
+    page.evaluate(_READ_AT_NOTE, ['Note 10:', 40])
+    settle_frames(page)
+
+    before = wait_toolfold_notes(page, 'Note 10:', lambda s: s['line'] is not None, 'the read line placed')
+    assert before['overflowY'] in ('auto', 'scroll'), before
+    assert before['scroll'] > 0 and before['toEnd'] >= 100, before
+    assert before['open'] and before['toggles'] == 1, before
+    # The growing row lies wholly above the visible part of the list, the read line wholly inside it.
+    assert before['foldBottom'] <= 0 < before['line'], before
+    assert before['lineBottom'] <= before['view'], before
+
+    # Plain call frames with long names: at 390 px the open row needs several more text lines.
+    names = ['reconcile_vendor_invoices', 'cross_check_shipping_manifests', 'summarize_contract_amendments']
+    for index, name in enumerate(names, start=1):
+        log('tool_call_started', tool=name, invocation_id=f'open-{index}', tool_call_id=f'open-{index}')
+    wait_toolfold_notes(page, 'Note 10:', lambda s: names[-1] in s['body'], 'the new calls named in the open body')
+    settle_frames(page)
+    after = page.evaluate(_TOOLFOLD_NOTES, 'Note 10:')
+
+    assert after['open'] and after['toggles'] == 1 and after['rows'] == before['rows'], (before, after)
+    assert all(name in after['body'] for name in ['inspect_ledger', *names]), after
+    one_line = before['lineHeight'] - 1
+    assert after['bodyHeight'] - before['bodyHeight'] >= one_line, (before, after)
+    assert after['foldHeight'] - before['foldHeight'] >= one_line, (before, after)
+    assert after['content'] - before['content'] >= one_line, (before, after)
+    assert after['foldBottom'] <= 0, after
+    assert abs(after['line'] - before['line']) <= 2, (before, after)
+    assert abs(after['lineBottom'] - before['lineBottom']) <= 2, (before, after)
+
+
+def test_open_calls_row_with_only_a_summary_keeps_focus_through_reconnect_and_a_new_run(room_ui):
+    """A reader opens the Notes row that so far holds only the host's own total and focuses it from the keyboard.
+    The socket drops and, while it is closed, the room's history gains the next attempt with its two real calls.
+    After the normal reconnect that same row shows the new count, is open, holds the reader's focus and names
+    both calls (DESIGN principle 6: fresh data holds the row being read, focus and disclosure)."""
+    page = room_ui['page']
+    transport = Transport(page, activities=[activity('calls')], details={'calls': {'task_id': 'calls', 'status': 'running'}})
+    open_app(room_ui, transport, viewport={'width': 390, 'height': 844})
+
+    def log(kind, **fields):
+        transport.send({'type': 'log', 'chat_id': 1, 'data': {'task_id': 'calls', 'type': kind,
+                        'ts': _ts(11, 0), 'task_attempt': 1, **fields}})
+
+    note = 'Reading the delivery notes before anything else moved.'
+    card = page.locator('.chat-live-card[data-task-id="calls"]')
+    toggle = card.locator('[data-live-timeline] [role="button"][aria-expanded]')
+    log('task_started')
+    # An independent row, so the card stays visible whatever happens to the tool row.
+    transport.send({'type': 'chat', 'chat_id': 1, 'task_id': 'calls', 'role': 'assistant', 'is_progress': True,
+                    'narration': True, 'text': note, 'content': note, 'ts': _ts(11, 1)})
+    log('task_metrics_event', tool_calls=3, tool_call_counts={'read_file': 2, 'web_search': 1})
+    card.locator('[data-live-disclosure]').click()
+    toggle.wait_for(state='visible')
+    # Keyboard activation, not a click: WebKit does not reliably hand the browser's own focus to a clicked element.
+    toggle.focus()
+    page.keyboard.press('Enter')
+    opened = wait_toolfold_notes(page, '', lambda s: s['open'] and s['focused'], 'the summary row open and focused')
+    assert '3 tool calls' in opened['head'] and 'read_file' in opened['body'] and opened['toggles'] == 1, opened
+
+    # While the socket is closed the room's history gains the second attempt with its two settled calls.
+    observations = [{'key': f'tool:calls:retry-{index}', 'tool': tool, 'receipt': False, 'fact': 'settled',
+                     'live': False, 'hostError': False, 'ts': _ts(11, 6 + index), 'status': 'ok'}
+                    for index, tool in enumerate(['fetch_ledger', 'notify_owner'])]
+    evidence = {'task_id': 'calls', 'ts': _ts(11, 9), 'role': 'system', 'system_type': 'task_evidence', 'text': '',
+                'is_progress': False, 'narration': False, 'task_attempt': 2, 'tool_calls': 2,
+                'tool_evidence': {
+                    'observations': observations,
+                    'legacy': {'calls': 0, 'errors': 0, 'wait_ended': False, 'unknown': False},
+                    'coverage': {'task_id': 'calls', 'source': 'logs/tools.jsonl', 'shown': 2, 'matched': 2,
+                                 'quota_met': False, 'gaps': [], 'archives_bounded': False, 'archives': 0,
+                                 'archives_available': 0, 'live_size': 2048, 'live_window': 2048}}}
+    count = transport.disconnect(hold_reconnect=True)
+    transport.history[1] = [progress('calls', note, 11, ts=_ts(11, 1), narration=True), evidence]
+    transport.await_reconnect(count, release_held=True)
+
+    wait_toolfold_notes(page, '', lambda s: '2 tool calls' in s['head'], 'the two calls in the row header')
+    settle_frames(page)
+    after = page.evaluate(_TOOLFOLD_NOTES, '')
+    assert after['toggles'] == 1 and after['open'] and after['focused'], after
+    assert 'fetch_ledger' in after['body'] and 'notify_owner' in after['body'], after

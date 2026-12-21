@@ -12,11 +12,11 @@ import { readFileSync } from 'node:fs';
 import test, { after } from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import {
-    clearStickyCardState, noteToolCall, noteToolHostMetrics, toolEvidenceView,
+    applyToolObservation, clearStickyCardState, noteToolCall, noteToolHostMetrics, toolEvidenceView,
 } from '../modules/chat_activity.js';
 import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
 import { upsertToolFoldRow } from '../modules/chat_render_batch.js';
-import { adoptCardAttempt, selectCardAttempt } from '../modules/settled_card.js';
+import { adoptCardAttempt, cardMetricFacts, foldCardMetrics, selectCardAttempt } from '../modules/settled_card.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
@@ -67,6 +67,7 @@ const TASK = 'turn-a';
 
 // `dom` passes installDom's options: `timelineText` gives timeline rows real text nodes, so a row the keyed patcher
 // rewrites in place reads its new words (the flat parse keeps a row's first markup; neither models a class patch).
+// `dom.historyGate`, set at any time, holds the answer of each history read asked meanwhile until it resolves.
 function fixture(history = [], detail = { active_direct_turns: [] }, chatId = 1, dom = {}) {
     let historyReads = 0;
     const requests = [];
@@ -74,6 +75,7 @@ function fixture(history = [], detail = { active_direct_turns: [] }, chatId = 1,
         requests.push(String(url));
         const isHistory = String(url).startsWith('/api/chat/history');
         if (isHistory) historyReads++;
+        if (isHistory && dom.historyGate) await dom.historyGate;
         return { ok: true, json: async () => isHistory
             ? { profile_scope: PREVIEW_SCOPE, messages: history, window: { complete: true } }
             : detail };
@@ -1273,13 +1275,19 @@ test('a registry refusal that names a Pause is a call that ran and failed: one c
 
 test('a recycled card counts no invocation from the cycle before it', () => {
     const record = { rounds: 8, toolCalls: 3 };
-    noteToolCall(record, { key: 'a', status: 'ok', receipt: false, tool: 'read_file' });
-    noteToolHostMetrics(record, { calls: 3, errors: 1, routing: 0, counts: { read_file: 3 } });
+    applyToolObservation(record, { key: 'a', status: 'ok', receipt: false, tool: 'read_file', attempt: 1, direct: true });
+    noteToolHostMetrics(record, { calls: 3, errors: 1, routing: 0, counts: { read_file: 3 },
+        readOrder: record.toolsSince + 1, evidence: { coverage: { gaps: ['unreadable_source'] } } });
+    assert.ok(record.zeroBased && record.toolFold.coverageOrder > record.toolsSince);
     clearStickyCardState(record);
     assert.equal(record.toolFold, null);
     assert.equal(record.rounds, null);
     assert.deepEqual([toolEvidenceView(record.toolFold).headline, record.toolCalls, record.toolErrors],
         ['0 tool calls', null, null]);
+    selectCardAttempt(record, 1, 1);
+    const view = noteToolHostMetrics(record, { calls: 1, readOrder: 1, evidence: { coverage: { gaps: ['new_cycle_gap'] } } });
+    assert.equal(view.headline, '1 tool call', 'a new one-based work does not inherit a retry');
+    assert.deepEqual(record.toolFold.coverage.gaps, ['new_cycle_gap'], 'new coverage is not fenced by the previous cycle');
 });
 
 test('a recycled card keeps no selection or coordinator from the cycle before it', () => {
@@ -1355,6 +1363,54 @@ const exactly = n => new RegExp(`(^|[^≥])${n} tool calls`);
 // The words of the card's rows as drawn now (a `timelineText` fixture), and of the folded tool row among them.
 const lineTitles = f => f.rows().map(node => node.querySelector('.chat-live-line-title')?.textContent || '');
 const foldedTitle = f => lineTitles(f).find(words => /tool call/.test(words)) || '';
+test('cold attempt one of a direct or Presence turn says a minimum from bounded history', async () => {
+    for (const lane of [{ _is_direct_chat: true }, { _is_direct_chat: true, source: 'presence' }, {}]) {
+        const f = fixture([toolCarrier({ observations: allCalls.slice(0, 2), coverage: { ...wholeRead, live_size: 20 } },
+            { ...lane, task_attempt: 1, tool_calls: 3 })], undefined, 1, { timelineText: true });
+        try {
+            await f.instance.refreshHistory({ revision: 1 });
+            const count = lane._is_direct_chat ? /≥3 tool calls/ : exactly(3);
+            assert.match(f.meta(), count);
+            assert.match(foldedTitle(f), count);
+            assert.equal(f.card().querySelector('[data-cancel-run]'), null, 'count evidence does not authorize a Stop');
+        } finally { f.close(); }
+    }
+});
+
+test('an explicit direct start or its numbered invocation can establish a lower bound', () => {
+    for (const start of [true, false]) {
+        const f = fixture([], undefined, 1, { timelineText: true });
+        try {
+            if (start) f.log({ type: 'task_started', task_attempt: 1, direct_chat: true });
+            f.log({ type: 'tool_call_started', tool: 'read_file', tool_call_id: 'later-direct', task_attempt: 1,
+                ...(!start && { _is_direct_chat: true }) });
+            assert.match(f.meta(), /≥1 tool call/);
+            assert.match(foldedTitle(f), /≥1 tool call/);
+        } finally { f.close(); }
+    }
+    const record = { groupId: TASK, controlEpisode: { retained: true } };
+    applyToolObservation(record, frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: 'later-direct',
+        task_attempt: 1, _is_direct_chat: true }).toolCall);
+    assert.deepEqual([record.cardAttempt, record.controlEpisode], [undefined, { retained: true }]);
+});
+
+test('a stale whole read adds its invocations without replacing newer coverage of the same retry', () => {
+    const record = { groupId: TASK, items: [] };
+    selectCardAttempt(record, 2, 10);
+    const read = (order, observations, coverage) => {
+        const row = toolCarrier({ observations, coverage }, { task_attempt: 2 });
+        const { summary } = foldCardMetrics(record, row, cardMetricFacts(row, order));
+        if (summary) upsertToolFoldRow(record, summary, '12:00:00', TS);
+    };
+    read(25, allCalls.slice(0, 1), { ...wholeRead, gaps: ['unreadable_source'] });
+    read(30, [], { ...wholeRead, live_size: 20, matched: 0, shown: 0 });
+    read(20, allCalls.slice(12, 13), wholeRead);
+    assert.deepEqual([record.toolCalls, record.toolCallsAtLeast, record.items[0].headline], [2, 2, '≥2 tool calls']);
+    assert.match(record.items[0].fullBody, /^Only recent tool history was read.*read_file · web_search/);
+    read(40, [allCalls[0], allCalls[12]], wholeRead);
+    assert.deepEqual([record.toolCalls, record.toolCallsAtLeast, record.items[0].headline], [2, null, '2 tool calls']);
+});
+
 test('a retried task says its known minimum until a whole journal read counts each call of every attempt once', async () => {
     const f = fixture([toolCarrier({ observations: allCalls, legacy: { calls: 0 }, coverage: wholeRead })], undefined, 1,
         { timelineText: true });
@@ -1403,6 +1459,193 @@ test('a whole read before a retry no longer makes the count exact once the new a
         f.log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 5 });
         assert.match(f.meta(), /≥12 tool calls/, 'that read saw the journal before the second attempt\'s calls');
         assert.match(foldedTitle(f), /≥12 tool calls/);
+    } finally { f.close(); }
+});
+
+test('a whole read asked before a retry and answered after it adds its calls, not its certainty', async () => {
+    const dom = { timelineText: true };
+    const f = fixture([toolCarrier({ observations: allCalls.slice(0, 12), legacy: { calls: 0 }, coverage: wholeRead })],
+        undefined, 1, dom);
+    try {
+        let open;
+        dom.historyGate = new Promise(resolve => { open = resolve; });
+        f.log({ type: 'task_started', task_attempt: 1 });
+        const read = f.instance.refreshHistory({ revision: 1 });
+        await new Promise(setImmediate);  // asked, its order taken, before the retry is known
+        f.log({ type: 'task_started', task_attempt: 2 });
+        f.log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 5 });
+        open();
+        await read;
+        assert.match(f.meta(), /≥12 tool calls/, 'its twelve calls count; its whole read predates the new attempt');
+        assert.match(foldedTitle(f), /≥12 tool calls/);
+    } finally { f.close(); }
+});
+
+test('a card whose first known attempt is a retry: a whole read asked before it knew that attempt counts no exact total', async () => {
+    for (const late of [true, false]) {
+        const dom = { timelineText: true };
+        const f = fixture([toolCarrier({ observations: allCalls.slice(0, 12), legacy: { calls: 0 }, coverage: wholeRead })],
+            undefined, 1, dom);
+        try {
+            let open = null;
+            if (late) dom.historyGate = new Promise(resolve => { open = resolve; });
+            const read = f.instance.refreshHistory({ revision: 1 });
+            await (late ? new Promise(setImmediate) : read);  // asked, its order taken, before the attempt is known
+            f.log({ type: 'task_started', task_attempt: 2 });  // no first attempt was ever shown here
+            open?.();
+            await read;
+            const when = late ? 'answered after the attempt was selected' : 'answered first';
+            assert.match(f.meta(), /≥12 tool calls/, `${when}: the read may predate the second attempt's calls`);
+            assert.match(foldedTitle(f), /≥12 tool calls/, when);
+        } finally { f.close(); }
+    }
+});
+
+test('a lagging total under an incomplete read is a minimum, and a retry\'s refused start proves no zero', () => {
+    const calls = Array.from({ length: 200 }, (_, n) => ({ key: `tool:${TASK}:lag-${n}`, tool: 'read_file', fact: 'settled', status: 'ok' }));
+    for (const coverage of [{ ...wholeRead, matched: 201, shown: 200 }, { ...wholeRead, gaps: [{ reason: 'unreadable' }] }]) {
+        const view = noteToolHostMetrics({ groupId: TASK }, { calls: 199, evidence: { observations: calls, coverage } });
+        assert.deepEqual([view.calls, view.atLeast, view.headline], [200, true, '≥200 tool calls'], JSON.stringify(coverage));
+    }
+    const retried = { groupId: TASK, toolsRetried: true };
+    noteToolCall(retried, { key: `tool:${TASK}:refused`, tool: 'read_file', fact: 'settled', status: 'error', hostError: true, notStarted: true });
+    assert.deepEqual([toolEvidenceView(retried.toolFold).calls, toolEvidenceView(retried.toolFold).headline],
+        [0, 'Tool history incomplete · 1 error'], 'an earlier attempt\'s calls may be unseen; the refusal still says its error');
+});
+
+test('a retry with one refused invocation hides an unproven zero in both card facts and Supervision', () => {
+    for (const session of [false, true]) {
+        const id = session ? CHILD : TASK;
+        const f = fixture([], undefined, 1, { timelineText: true });
+        try {
+            if (session) {
+                f.census(managed());
+                f.emit('chat', childNote({ content: 'Reading the source.', model: 'coordinator', executor_route: 'claude' }));
+            } else {
+                f.emit('chat', { task_id: TASK, role: 'assistant', is_progress: true, content: 'Reading the source.' });
+            }
+            const log = row => f.log({ task_id: id, ...row });
+            const start = task_attempt => log({ type: 'task_started', task_attempt });
+            const count = task_attempt => log({ type: 'task_metrics_event', task_attempt, tool_calls: 0, rounds: 1 });
+            start(1);
+            count(1);
+            assert.match(f.facts(id), session ? /<dt>Supervision<\/dt><dd>1 round · 0 tool calls/ : /<dt>Tool calls<\/dt><dd>0/);
+            start(2);
+            count(2);
+            log({ type: 'tool_call', task_attempt: 2, tool: 'read_file', tool_call_id: 'refused-after-retry',
+                status: 'host_error', is_error: true, invocation_not_started: true });
+            assert.doesNotMatch(f.facts(id), /<dt>Tool calls<\/dt><dd>0|0 tool calls/);
+            if (session) {
+                assert.match(f.facts(id), /<dt>Supervision<\/dt><dd>1 round \(supervising agent/);
+                // Child timelines draw on disclosure.
+                f.card(id).querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+            }
+            assert.ok(f.rows(id).some(row => row.querySelector('.chat-live-line-title')?.textContent === 'Tool history incomplete · 1 error'));
+        } finally { f.close(); }
+    }
+});
+
+test('a start keeps its own attempt: the switch that heals a missed task_started rests only what it supersedes', () => {
+    const record = { groupId: TASK, items: [] };
+    selectCardAttempt(record, 1);
+    const start = (id, attempt) => applyToolObservation(record,
+        frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: id, task_attempt: attempt }).toolCall);
+    const status = id => record.toolFold.calls.get(`tool:${TASK}:host-${id}`).status;
+    start('n1', 1);
+    assert.equal(start('n2', 2).atLeast, true, 'a call of the next attempt shows at once that the journal spans attempts');
+    assert.equal(record.cardAttempt, 1, 'a call never selects the attempt');
+    selectCardAttempt(record, 2);
+    assert.deepEqual([status('n1'), status('n2')], ['unknown', 'calling'], 'only the superseded start rests');
+    start('n0', 1);
+    assert.equal(status('n0'), 'unknown', 'a late start of the earlier attempt cannot say calling');
+});
+
+test('a journal read alone states no host total: a start of the selected attempt under it still says calling', () => {
+    const record = { groupId: TASK, items: [] };
+    selectCardAttempt(record, 2);
+    applyToolObservation(record,
+        frame('tool_call_started', TASK, { tool: 'web_search', tool_call_id: 'w1', task_attempt: 2 }).toolCall);
+    const view = noteToolHostMetrics(record, { evidence: { observations: allCalls.slice(0, 1), coverage: wholeRead } });
+    assert.equal(view.phase, 'calling', 'the read settles the calls it carries, not the one now running');
+});
+
+test('while the count is uncertain, the names seen here and the task\'s own breakdown both stay under their sources', () => {
+    const record = { groupId: TASK };
+    noteToolCall(record, { key: 'a', status: 'ok', receipt: false, tool: 'read_file' });
+    const view = noteToolHostMetrics(record, { calls: 1, counts: { web_search: 1 },
+        evidence: { observations: [], coverage: { ...wholeRead, gaps: [{ reason: 'unreadable' }] } } });
+    assert.equal(view.headline, '1 tool call', 'one call is not counted twice for its two names');
+    assert.equal(view.fullBody,
+        'Invocation evidence is incomplete. Source: logs/tools.jsonl. Seen here: read_file. Task reports: web_search.');
+});
+
+test('the compact line keeps a failure its attempt showed under a lagging count, beside a late wait that succeeded', () => {
+    const f = fixture();
+    try {
+        f.log({ type: 'task_started', task_attempt: 1 });
+        f.log({ type: 'tool_call_started', tool: 'read_file', tool_call_id: 'g1', task_attempt: 1 });
+        f.log({ type: 'tool_call_finished', tool: 'read_file', tool_call_id: 'g1', task_attempt: 1, is_error: true,
+            error: 'missing', duration_sec: 0.1 });
+        f.log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 1, tool_errors: 0 });
+        assert.match(f.meta(), /\b1 error\b/, 'a zero names no waits and hides no failure this attempt showed');
+        f.log({ type: 'tool_call_started', tool: 'web_search', tool_call_id: 'g2', task_attempt: 1 });
+        f.log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 2, tool_errors: 1, wait_ended_invocation_ids: ['host-g2'] });
+        f.log({ type: 'tool_call_finished', tool: 'web_search', tool_call_id: 'g2', task_attempt: 1, duration_sec: 3 });
+        assert.match(f.meta(), /\b1 error\b/, 'the wait that succeeded retires; the other failure stays');
+    } finally { f.close(); }
+});
+
+test('the compact line keeps the first attempt\'s failure when the second attempt counts no errors', () => {
+    const f = fixture();
+    try {
+        f.log({ type: 'task_started', task_attempt: 1 });
+        f.log({ type: 'tool_call_started', tool: 'read_file', tool_call_id: 'h1', task_attempt: 1 });
+        f.log({ type: 'tool_call_finished', tool: 'read_file', tool_call_id: 'h1', task_attempt: 1, is_error: true,
+            error: 'missing', duration_sec: 0.1 });
+        f.log({ type: 'task_started', task_attempt: 2 });
+        f.log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 1, tool_errors: 0 });
+        assert.match(f.meta(), /\b1 error\b/, 'the second attempt\'s zero is its own; the work\'s failure stays on its line');
+    } finally { f.close(); }
+});
+
+test('a switch that leaves only an estimate keeps the folded row its own pass folds again; with nothing folded it goes', async () => {
+    const record = { groupId: TASK, items: [], expandedLineKeys: new Set() };
+    selectCardAttempt(record, 1);
+    noteToolHostMetrics(record, { calls: 7 });  // an aggregate only: the live starts were missed
+    upsertToolFoldRow(record, toolEvidenceView(record.toolFold), '12:00:00', TS);
+    const [row] = record.items;
+    record.expandedLineKeys.add(row.lineKey);
+    selectCardAttempt(record, 2);  // a reconnect's history selects the new attempt, then folds the calls it carries
+    const view = noteToolHostMetrics(record, { evidence: { observations: allCalls.slice(0, 2),
+        coverage: { ...wholeRead, gaps: [{ reason: 'unreadable' }] } } });
+    upsertToolFoldRow(record, view, '12:01:00', TS);
+    await Promise.resolve();
+    assert.deepEqual([record.items.length, record.items[0] === row, record.expandedLineKeys.has(row.lineKey), row.headline],
+        [1, true, true, '≥2 tool calls'], 'the same row, still open, says the new count');
+    const gone = { groupId: TASK, items: [], expandedLineKeys: new Set() };
+    selectCardAttempt(gone, 1);
+    noteToolHostMetrics(gone, { calls: 7 });
+    upsertToolFoldRow(gone, toolEvidenceView(gone.toolFold), '12:00:00', TS);
+    selectCardAttempt(gone, 2);
+    assert.equal(gone.items.length, 1, 'the retirement waits for the pass that selected');
+    await Promise.resolve();
+    assert.equal(gone.items.length, 0, 'nothing folded it again: the estimate row leaves');
+});
+
+test('an estimate row that leaves after its pass takes its place in the count of Notes with it', async () => {
+    const f = fixture();
+    try {
+        f.log({ type: 'task_started', task_attempt: 1 });
+        f.log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 7 });  // an aggregate only: the starts were missed
+        f.log({ type: 'llm_round_error', error: 'temporary provider error' });  // a note that is no tool call
+        const count = f.card().querySelector('[data-live-count]');
+        assert.equal(count.textContent, '2 notes', 'the estimate row beside the diagnostic');
+        f.log({ type: 'task_started', task_attempt: 2 });
+        assert.deepEqual([f.rows().length, count.textContent], [2, '2 notes'], 'the retirement waits for the pass that selected');
+        await Promise.resolve();
+        assert.equal(f.rows().length, 1, 'nothing folded it again: the estimate row leaves');
+        assert.deepEqual([count.hidden, count.textContent], [true, ''], 'one note is not a list: the count follows the row out');
+        assert.ok(f.card(), 'the diagnostic is still the work this card shows');
     } finally { f.close(); }
 });
 

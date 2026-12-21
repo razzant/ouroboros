@@ -1686,10 +1686,10 @@ Refresh and other reads' Retry preserve place. New reading gestures,
 even in bounded boxes, or navigation supersede pending ↓ or questions.
 Failed full-output reads keep capped previews; collapse and expand to retry,
 with no Retry control.
-Wheels, swipes and keys scroll bounded boxes first. Follow when scrolling ends
-at the live edge (on release for drags). A downward gesture there follows even
-if a reply arrives before the next frame. A resize alone never starts following:
-new replies stay below the passage being read.
+Wheels, swipes and keys scroll bounded boxes first. At the live edge, scrolling
+down follows replies even within the same frame (on release for drags). Scrolling
+up or revealing an earlier control holds that place. A resize alone never starts
+following; replies stay below the passage shown at arrival.
 Returning to the earlier desktop size before a reply, or bringing back the phone keyboard, restores the held place.
 Expansion or full output preserves place; only a newer line moves a card timeline to its end. Pictures grow up above the
 passage or down in it.
@@ -2815,18 +2815,19 @@ end and operation settlement are independent: settlement retires the
 provisional notice; either the journal or the host can attest “wait ended” on
 the evidence row. A late failure keeps its error in either arrival order. A historical start
 alone means outcome unknown, never Running or Failed.
-`web/modules/chat_activity.js::toolEvidenceView` gives the card and Details
-one task count, live and on replay. A retry drops the old estimate, retaining
-observed calls. Mark uncertain counts as minima on both faces and explain gaps
-in the row. Invocation IDs join start, wait and settlement. Exclude calls the
-host marks unstarted. Keep unidentified legacy observations separate even with
-matching names and arguments. Host metrics fill gaps field by field. Bounded
-reads state coverage; history and reconnect fold later settlements.
+`toolEvidenceView` gives the card and Details one count for the work, live and
+on replay. Retry drops the old estimate but keeps observed calls. Mark minima
+with ≥ on both faces; explain gaps and distinguish partial sources in Details.
+Invocation IDs join start, wait and settlement. Exclude unstarted calls. Keep
+unidentified legacy observations separate even with matching names and arguments.
+Host metrics fill gaps field by field. Bounded reads state coverage; history and
+reconnect fold later settlements. Missing evidence never proves success.
 The row and compact line retire a counted wait error on success of the exact
 invocation named in the attempt's `wait_ended_invocation_ids` (inherited calls
 too; `[]` names none). With a complete journal matching the count, all settled,
 the row also discounts superseded host errors and, for older counts without
-that field, successful waits. A numbered attempt's compact line keeps those errors. Typed tool evidence after task
+that field, successful waits. A numbered attempt's line keeps those errors and
+shows at least the observed failures. Typed tool evidence after task
 terminal updates counts and diagnostics on root and child cards, keeping the
 terminal task phase and controls. The row keeps its live position; history
 admits carrier evidence before summaries, progress or references choose their

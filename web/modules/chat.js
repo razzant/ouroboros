@@ -308,7 +308,7 @@ export function createChatInstance({
         storage: sessionStorage, storageKey: storeKey('ouro_chat_unconfirmed') });
 
     let _syncPass1Active = false;
-    let _historyReplayActive = false;
+    let _historyReplayActive = false, _historyReadOrder;  // the replayed read's api_client.js `readOrder`
     const isReplayActive = () => _historyReplayActive;
     let _historyRow = null;
     let _historyAppending = false;
@@ -758,7 +758,7 @@ export function createChatInstance({
 
     // Fold host facts; absent counters stay absent.
     function noteToolMetrics(taskId, metrics, rawTs, { suppressDomInsert = false, attempt, recorded = false } = {}) {
-        const facts = taskId && cardMetricFacts(metrics);
+        const facts = taskId && cardMetricFacts(metrics, _historyReplayActive && _historyReadOrder);
         if (!facts) return false;
         return withStableViewport(() => {
             const record = getLiveCardRecord(taskId);
@@ -1220,6 +1220,7 @@ export function createChatInstance({
             // For a writer outside a frame: its meta line (a member state moving a child's chip, work_status.js) and write.
             paintMeta: () => { renderLiveCardMeta(record); drawTextBubble.follow(record.groupId); },
             paintTimeline: renderLiveCardTimeline,
+            paintNotes: () => { updateLiveCardCount(record); if (record.root.isConnected) ensureLiveCardVisible(record); },  // retireToolFoldRow
             write: withStableViewport,
         };
         const reviewDisclosure = reviewDisclosureByTask.get(normalizedGroupId) || {
@@ -2088,7 +2089,7 @@ export function createChatInstance({
             ...(insertions && { head: head(record) }),
         } : null]));
         historyInsertions = insertions;
-        _historyReplayActive = true;
+        _historyReplayActive = true; _historyReadOrder = readOrder;
         _historyAppending = archived;
         liveCardBound.beginReplay();
         try {
@@ -2243,7 +2244,7 @@ export function createChatInstance({
                     if (!record) continue;
                     const { detail, phase, rich, stamp, drawn } = ending;
                     _historyRow = detail;
-                    applyCardEnding(record, stamp);
+                    applyCardEnding(record, stamp, readOrder);
                     if (knownChild(tid)) { routeSubagentTerminalToCard(tid, detail, false, phase); continue; }
                     record.quietEffective = detail.quiet_effective ?? record.quietEffective;
                     insertCardIfNeeded(tid);

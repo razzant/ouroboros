@@ -30,6 +30,7 @@ import { formatLimitUsd } from './storage_format.js';
 import { renderSkillIcon } from './page_icons.js';
 import { keepSelection, restoreSelection, ownFootEnd, ownLiveActionsEl, paintCardFactMarkup, paintCardFactRows } from './chat_render_batch.js';
 export { ownLiveActionsEl, resayLiveCard } from './chat_render_batch.js';
+import { attemptToolErrors, toolCallWords } from './tool_evidence.js';
 
 // The work card's chevron, the shared control glyph as an element (::after stays the touch hit area): chat.js draws it
 // after Details and on Reviews, and a line that unfolds in place wears the same one after the same word.
@@ -217,168 +218,8 @@ export function buildTimelineItemHtml(item, record) {
     `;
 }
 
-// ---------------------------------------------------------------------------
-// Folded tool evidence (docs/DESIGN.md "Conversation activity block").
-// ---------------------------------------------------------------------------
-
-// One row per turn, keyed by invocation. The selected aggregate is a floor, never added to observed work.
-function ensureToolFold(record) {
-    if (!record.toolFold) record.toolFold = { calls: new Map(), host: null, retried: Boolean(record.toolsRetried) };
-    return record.toolFold;
-}
-
-// Start, wait and settlement are independent. Only a provisional host result can be superseded.
-export function noteToolCall(record, observation) {
-    const key = observation?.key;
-    if (!record || !key) return record;
-    const { calls } = ensureToolFold(record);
-    const prev = calls.get(key);
-    const fact = observation.fact || (['ok', 'error'].includes(observation.status) ? 'settled' : 'started');
-    const next = { ...prev,
-        receipt: prev?.receipt ?? Boolean(observation.receipt),
-        tool: observation.tool || prev?.tool || '',
-    };
-    if (fact === 'settled') {
-        const provisional = (settled) => settled.hostError || settled.status === 'interrupted';  // tool_call_log.HOST_SETTLED_STATUSES
-        // A replayed settlement names the provisional host error it superseded, as the live rows showed it.
-        if (observation.hostError || observation.hadHostError === true) next.hadHostError = true;
-        if (!next.settlement || (provisional(next.settlement) && !provisional(observation))) {
-            next.settlement = { status: observation.status, hostError: Boolean(observation.hostError),
-                ...(observation.notStarted === true ? {notStarted: true} : {}) };
-            next.receipt = Boolean(observation.receipt);
-        } else if (observation.notStarted === true && observation.status === next.settlement.status
-            && Boolean(observation.hostError) === next.settlement.hostError) {
-            next.settlement = { ...next.settlement, notStarted: true };
-        }
-    } else if (fact === 'wait_ended') next.waitEnded = true;
-    else next.started = true;
-    next.live = !record.finished && !next.retired && (next.live || observation.live === true || (!observation.fact && observation.status === 'calling'));
-    next.status = next.settlement?.status || (next.waitEnded ? 'wait_ended' : next.live ? 'calling' : 'unknown');
-    calls.set(key, next);
-    return record;
-}
-
-// Keep absent fields and the fullest breakdown. Overlapping windows can lose a legacy row: keep maxima, never a sum.
-export function noteToolHostMetrics(record, host) {
-    let clearedNotice = false;
-    for (const observation of host?.evidence?.observations || [])
-        clearedNotice = applyToolObservation(record, observation).clearedNotice || clearedNotice;
-    const fold = ensureToolFold(record), legacy = host?.evidence?.legacy, held = fold.legacy;
-    const most = key => Math.max(Number(held[key] || 0), Number(legacy[key] || 0));
-    if (host?.evidence?.coverage) Object.assign(fold, { coverage: host.evidence.coverage, legacy: held && legacy
-        ? { calls: most('calls'), errors: most('errors'), wait_ended: most('wait_ended') > 0, unknown: most('unknown') > 0 } : legacy || held });
-    if (record.finished) restToolCalls(fold);
-    const known = fold.host || {};
-    const rise = key => (host?.[key] == null ? (known[key] ?? null) : Math.max(host[key], known[key] ?? 0));
-    const listed = list => Object.values(list || {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
-    const next = host?.counts, size = typeof next === 'object' && listed(next);
-    const counts = size && size >= listed(known.counts) ? next : known.counts ?? null;
-    fold.host = {
-        calls: rise('calls'), errors: host?.errors ?? known.errors ?? null, routing: rise('routing'), completion: rise('completion'), counts,
-        // A new count names its waits (possibly none); an old one has no such list.
-        waits: host?.waits ? new Set(host.waits.map(id => `tool:${record.groupId}:${id}`))
-            : host?.errors == null ? known.waits : undefined,
-    };
-    return { ...toolEvidenceView(record.toolFold), clearedNotice };
-}
-// A duplicate start cannot revive an old invocation. Its wait and actual outcome may still arrive.
-export const restToolCalls = fold => fold.calls.forEach(call => {
-    call.retired = true; call.live = false; call.status = call.settlement?.status || (call.waitEnded ? 'wait_ended' : 'unknown');
-});
-
-export function applyToolObservation(record, observation) {
-    const key = observation.key;
-    const prior = record.toolFold?.calls.get(key)?.settlement;
-    noteToolCall(record, observation);
-    const view = toolEvidenceView(record.toolFold);
-    Object.assign(record, { toolCalls: view.calls, toolCallsAtLeast: view.atLeast ? view.calls : null, toolErrors: view.errors });
-    // An accepted failure retires only the provisional wait; its actual diagnostic remains.
-    const settled = record.toolFold.calls.get(key)?.settlement;
-    if (record.items && settled && (settled.status === 'ok' || settled !== prior)) {
-        const count = record.items.length;
-        record.items = record.items.filter(item => item.dedupeKey !== key || !(settled.status === 'ok' || item.provisionalToolWait));
-        view.clearedNotice = count !== record.items.length;
-    }
-    return view;
-}
-const perToolLine = (entries) => entries
-    .filter(([name, n]) => name && n > 0)
-    .map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(' · ');
-
-// A read that failed (a recorded gap, an unreadable live file), not one that stopped at a bound.
-const toolReadFailed = coverage => Boolean(coverage && (coverage.gaps?.length
-    || coverage.source && !Number.isFinite(coverage.live_size)));
-
-export function toolEvidenceIncomplete(coverage) {
-    return Boolean(coverage && (toolReadFailed(coverage) || coverage.matched > coverage.shown));
-}
-
-// Compact counts belong to this attempt. Look up just the waits it counted, once per invocation.
-function retiredWaits(fold) {
-    let n = 0;
-    for (const key of fold?.host?.waits || []) if (fold.calls.get(key)?.settlement?.status === 'ok') n++;
-    return n;
-}
-
-// One tool row combines host counts with invocation facts; names and read scope
-// live behind Expand. A bounded read is not an unknown invocation outcome.
-export function toolEvidenceView(fold = null) {
-    const live = fold?.calls instanceof Map ? [...fold.calls.values()] : [];
-    const host = fold?.host || null;
-    const executions = live.filter(call => !call.settlement?.notStarted);
-    const observed = executions.length + (fold?.legacy?.calls || 0);
-    const calls = Math.max(Number.isInteger(host?.calls) ? host.calls : 0, observed);
-    const coverage = fold?.coverage;
-    // A counted call without a record is unread behind a bound, otherwise missing.
-    const bounded = Boolean(coverage) && (coverage.archives_bounded || coverage.archives_available > coverage.archives
-        || coverage.live_size > coverage.live_window || coverage.matched > coverage.shown);
-    // Preserve the row's complete-journal fallback for superseded host errors and pre-ID summaries only.
-    let retired = retiredWaits(fold);
-    if (executions.length === host?.calls && !fold.legacy?.calls && !toolEvidenceIncomplete(coverage) && executions.every(c => c.settlement)) {
-        for (const [key, call] of fold.calls) if (call.settlement?.status === 'ok' && !host.waits?.has(key)
-            && (call.hadHostError || (!host.waits && call.waitEnded))) retired++;
-    }
-    const observedErrors = live.filter(call => call.status === 'error').length + (fold?.legacy?.errors || 0);
-    const errors = Math.max((Number.isInteger(host?.errors) ? host.errors : 0) - retired, observedErrors);
-    const liveCounts = new Map();
-    for (const call of executions) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
-    // Never summed: identified calls covering the count outrank differing host names, a whole host list fewer identified calls.
-    const named = Object.entries(host?.counts || {}), tally = list => list.reduce((sum, [name, n]) => sum + (name ? n : 0), 0);
-    const complete = named.reduce((sum, [, n]) => sum + n, 0) === calls, hostNamed = tally(named), identified = tally([...liveCounts]);
-    const useHost = named.length > 0 && (identified < calls ? complete || hostNamed > identified  // else the list naming more
-        : complete && named.every(([name, n]) => liveCounts.get(name) === n));
-    const partialNames = !complete && (named.length > 0 || liveCounts.size > 0);
-    const partial = toolReadFailed(coverage) || (!bounded && observed < calls && (Boolean(coverage) || partialNames));
-    // A retry may inherit some calls. Until the full journal is read, the larger count is a minimum.
-    const atLeast = calls > 0 && (fold?.retried ? !coverage || partial || bounded : !Number.isInteger(host?.calls) && (partial || bounded));
-    const headline = !calls && partial ? tr('task.tools.history_incomplete', 'Tool history incomplete') : toolCallWords(calls, atLeast);
-    const shown = useHost ? hostNamed : identified, unnamed = shown > 0 && !partial && !bounded ? calls - shown : 0;
-    return {
-        phase: errors > 0 ? 'warn'
-            : ((!host && live.some((call) => call.status === 'calling')) ? 'calling' : 'result'),
-        headline: headline + (errors > 0 ? ` · ${fmt(errors === 1 ? '{n} error' : '{n} errors', { n: errors })}` : '')
-            + (host?.waits?.size || live.some(call => call.waitEnded) || fold?.legacy?.wait_ended ? ` · ${tr('task.tools.wait_ended', 'wait ended')}` : '')
-            + (calls && (live.some(call => ['unknown', 'wait_ended'].includes(call.status)) || fold?.legacy?.unknown)
-                ? ` · ${tr('task.tools.outcome_unknown', 'outcome unknown')}` : ''),
-        body: '',
-        fullBody: (partial || bounded || atLeast ? (partial ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
-            : bounded ? tr('task.tools.bounded_window', 'Only recent tool history was read.')
-            : tr('task.tools.earlier_attempts', 'Earlier attempts count only the calls seen here.'))
-            + (coverage?.source ? ` ${fmt('Source: {source}.', { source: coverage.source })}` : '') + ' ' : '')
-            + perToolLine(useHost ? named : [...liveCounts])  // a counted call no list names (a legacy row) is said, never dropped
-            + (unnamed > 0 ? ` · ${fmt(unnamed === 1 ? '{n} more call' : '{n} more calls', { n: unnamed })}` : ''),
-        visible: true,
-        // Host-stamped routing/completion acts are receipts, never work: an observed call that is neither stays
-        // content whatever the scalars say. Missing aggregates do not erase complete per-invocation receipt evidence.
-        receipt: calls > 0 && errors <= 0 && executions.every((call) => call.receipt) && (Number(host?.routing || 0)
-            + Number(host?.completion || 0) >= calls || !toolEvidenceIncomplete(coverage) && executions.length >= calls),
-        calls, errors, atLeast,
-    };
-}
-
-// Translate the entire phrase so the minimum sign stays with the number in languages with a different word order.
-const toolCallWords = (n, atLeast) => atLeast ? fmt(n === 1 ? '≥{n} tool call' : '≥{n} tool calls', { n })
-    : fmt(n === 1 ? '{n} tool call' : '{n} tool calls', { n });
+// Folded tool evidence (docs/DESIGN.md "Conversation activity block") lives in tool_evidence.js.
+export { applyToolObservation, noteToolCall, noteToolHostMetrics, restToolCalls, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 
 export function durableChatMediaUrl(value) {
     const url = String(value || '');
@@ -904,6 +745,7 @@ export function clearStickyCardState(record) {
     // The folded evidence is cycle state too: a recycled slot must not count
     // the previous cycle's invocations.
     record.toolFold = record.toolsRetried = null;
+    record.toolsSince = record.zeroBased = undefined;
     record.waitFolds = null; if (record.waitFaceEl) record.waitFaceEl.hidden = true;  // and its face line (syncWaitFace)
     record.durationSec = null;
     record.historicalUnavailable = false;
@@ -1446,15 +1288,18 @@ export function liveCardModel(record, agentModel = record?.agentModel || '') {
 
 export function renderLiveCardMeta(record, { agentModel = record?.agentModel || '', kept, retained } = {}) {
     if (!record?.metaEl) return false;
-    // Expandable cards share the evidence row's projection, `≥` included. A portal's live census outranks frozen attempt facts.
-    const portal = record.root?.dataset?.portal === '1', census = portal ? record.portalActivity?.tool_calls : null;
-    const metrics = record.attemptMetrics, own = metrics?.toolErrors;
-    const toolErrors = own == null ? record.toolErrors : own - retiredWaits(record.toolFold);
-    const count = Number.isInteger(census) ? census : portal ? metrics?.toolCalls ?? record.toolCalls : record.toolCalls ?? metrics?.toolCalls;
+    // Expandable cards share the evidence row's projection, `≥` included. A portal's live census outranks frozen attempt
+    // facts; a census that no longer lists a running work (partial, or gone with the connection) leaves its last count.
+    const portal = record.root?.dataset?.portal === '1';
+    const census = portal ? record.portalActivity?.tool_calls ?? (record.finished ? null : record.portalCalls) : null;
+    const metrics = record.attemptMetrics, toolErrors = attemptToolErrors(record);
+    const cardCount = record.toolFold ? record.toolCalls : record.toolsRetried ? null : record.toolCalls ?? metrics?.toolCalls;
+    const count = Number.isInteger(census) ? census : portal ? metrics?.toolCalls ?? record.toolCalls : cardCount;
     const toolCalls = Number.isInteger(count) ? toolCallWords(count, !portal && count === record.toolCallsAtLeast) : '';
     const n = record.rounds, rounds = Number.isInteger(n) && n >= 0 ? fmt(n === 1 ? '{n} round' : '{n} rounds', { n }) : '';
     const spent = (record.costMeta && Array.isArray(record.costMeta.meta)) ? record.costMeta.meta : [];
-    // A portal keeps trust facts, cost and time here; executor, model and effort stay on the Project card.
+    // A Main portal is the collapsed form of a work that lives in its Project room: tool calls · cost · updated, plus the
+    // facts that change what the owner may trust. Executor, model and effort details stay on the room's card.
     // A root whose subagent map stands open beside it (task_map.js) says its money in its Details, by its explanation.
     const mapped = !portal && /^(fork|team)$/.test(record.root?.dataset?.taskMap || ''), cost = mapped ? [] : spent;
     // Its external runs, which its chip's line leaves to the map meanwhile, said here while its chip confirms its work.
@@ -1482,7 +1327,9 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     const retried = !portal && standardRetryStands(record);
     const settledCall = record.finished && receiptWords(record.modelExecution?.processing);
     const processingDetail = record.processingDetail || (settledCall ? fmt('Last call: {receipt}', { receipt: settledCall }) : '');
-    // A flex gap vanishes in copied text and for screen readers: join the executor block with the same separator.
+    // The executor block is ONE part of this line, joined by the same text separator as the rest: concatenating it left
+    // the chip and the first fact touching in a copied line and running together for a screen reader, because only the
+    // flex gap separated them.
     const availability = record.historicalUnavailable ? tx('Outcome unavailable')
         : record.historicalUnconfirmed ? tr('task.chip.activity_unconfirmed', 'Activity unconfirmed') : '';
     const html = portal ? metaLineHtml([
