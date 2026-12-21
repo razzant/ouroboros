@@ -535,8 +535,6 @@ class _StepAttempts:
     def __call__(self, reservation: Any) -> None:
         from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
-        if self.record.get("return_walk") and (not self.attempt or self.ended):
-            _check_return_choice(self.ctx)
         if self.attempt:
             if not self.ended:  # no known end: its answer could still come, so nothing may overlap it
                 raise PhysicalAttemptPreconditionFailed("output recovery send already claimed")
@@ -546,6 +544,8 @@ class _StepAttempts:
         self.attempt, self.ended = reservation.attempt_id, ""
         self.record.update(pending=self.step, attempt_id=reservation.attempt_id)
         _save(self.ctx)  # every send of this step is saved pending before dispatch, replacements included
+        if self.record.get("return_walk"):
+            _check_return_choice(self.ctx)  # the save may itself have waited; a release refunds this claim
 
     def attempt_ended(self, capture: Any, error: Any) -> None:
         if capture.attempt_id == self.attempt and attempt_end_known(capture, error):

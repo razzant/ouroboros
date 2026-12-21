@@ -986,6 +986,7 @@ def _send_ordinary_call(limit, call):
     result = None
     if spare:
         ctx.model_turn_state = ModelTurnState()
+        call.return_rows = spare.rows  # route-independent notices belong to both views
     try:
         with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit):
             result = _call_round_model(call)

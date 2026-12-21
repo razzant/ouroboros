@@ -198,7 +198,7 @@ def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monk
         assert not latest_llm_response_text(main_call[0].drive_root, "task-one", for_answer=True)
 
 
-@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize("before", [False, True, "saving"])
 def test_owner_choice_during_refused_trial_gets_the_next_send(main_call, monkeypatch, clock, before):
     from ouroboros import owner_model
     from ouroboros.owner_mailbox import KIND_OWNER_MODEL, write_owner_message
@@ -209,7 +209,18 @@ def test_owner_choice_during_refused_trial_gets_the_next_send(main_call, monkeyp
         assert write_owner_message(main_call[0].drive_root, "owner_model", "task-one", msg_id="owner_model:new", kind=KIND_OWNER_MODEL)
         return _overload()
 
-    if before:
+    if before == "saving":
+        from ouroboros import working_checkpoint
+
+        save = working_checkpoint.save_model_call
+
+        def held(**kwargs):
+            save(**kwargs)
+            if kwargs.get("require_scope"):
+                switch()
+
+        monkeypatch.setattr(working_checkpoint, "save_model_call", held)
+    elif before:
         original = observation.claim_return
         def claim(call, reservation):
             switch()
@@ -222,7 +233,7 @@ def test_owner_choice_during_refused_trial_gets_the_next_send(main_call, monkeyp
     assert run.models[:len(expected)] == expected and run.text == "selected" and B not in run.models[2:]
 
 
-@pytest.mark.parametrize("when", ["refused", "lost", "reservation"])
+@pytest.mark.parametrize("when", ["refused", "lost", "reservation", "saving"])
 def test_model_choice_in_the_spare_walk_precedes_the_next_send(main_call, monkeypatch, clock, when):
     from ouroboros import loop_output_exhaustion, owner_model
     from ouroboros.owner_mailbox import KIND_OWNER_MODEL, write_owner_message
@@ -233,7 +244,16 @@ def test_model_choice_in_the_spare_walk_precedes_the_next_send(main_call, monkey
         assert write_owner_message(main_call[0].drive_root, "owner_model", "task-one", msg_id="owner_model:new", kind=KIND_OWNER_MODEL)
         return _LOST if when == "lost" else _BAD
 
-    if when == "reservation":
+    if when == "saving":
+        original_save = loop_output_exhaustion._save
+
+        def held(call):
+            original_save(call)
+            if call.active_model == THIRD:
+                switch()
+
+        monkeypatch.setattr(loop_output_exhaustion, "_save", held)
+    elif when == "reservation":
         original = loop_output_exhaustion._StepAttempts.__call__
 
         def claim(step, reservation):
@@ -244,7 +264,7 @@ def test_model_choice_in_the_spare_walk_precedes_the_next_send(main_call, monkey
         monkeypatch.setattr(loop_output_exhaustion._StepAttempts, "__call__", claim)
 
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD], {A: [_overload(), _overload()],
-        B: [_step(clock, 400), _BAD if when == "reservation" else switch], C: [_says("unexpected")],
+        B: [_step(clock, 400), _BAD if when in {"reservation", "saving"} else switch], C: [_says("unexpected")],
         "chosen": [_says("selected")]}, served={"chosen": "account-d"})
     assert run.models[:4] == [A, B, A, B] and C not in run.models
     if when == "lost":
@@ -457,6 +477,19 @@ def test_spare_omissions_travel_with_the_saved_and_restored_schemas(main_call, m
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {
         A: [_overload(), trial], B: [_step(clock, 400), _says("continued")]})
     assert restored == [expected] and run.text == "continued"
+
+
+def test_capability_change_is_visible_on_both_projections(main_call, monkeypatch, clock):
+    from ouroboros import capability_breakage as cb
+
+    def script(tools):
+        tools._ctx._capability_breakage_told = {"facts": {}, "mcp": True}
+        return {A: [_overload(), _overload()], B: [_step(clock, 400), _step(clock, 401), _says("stayed")]}
+
+    monkeypatch.setattr(cb, "read_facts", lambda *a, **k: cb.Observed({"mcp:test": "connection changed"} if clock[0] else {}))
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], script)
+    assert run.models == [A, B, A, B, B]
+    assert [str(payload["messages"]).count("connection changed") for payload, _ in run.uploads] == [0, 0, 1, 1, 1]
 
 
 def test_placement_is_visible_on_both_projections(main_call, monkeypatch, clock):

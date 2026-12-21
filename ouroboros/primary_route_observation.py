@@ -908,15 +908,16 @@ def claim_return(call, reservation):
     usage, task_id, model = call.accumulated_usage, call.task_id, call.active_model
     role = call.tools._ctx.route_choice["overload_trial"]["role"]
     waiter = current_model_wait()
-    if waiter and waiting_wake(waiter):
-        raise PhysicalDispatchInterrupted("owner_model")
-    if overload_account(call, role, waiter) is None:
-        raise PhysicalDispatchInterrupted("route_moved")
     if return_interrupted(usage, usage):
         raise PhysicalAttemptPreconditionFailed("primary return already claimed", attempt_id=reservation.attempt_id)
     usage["_return_claim"] = {"attempt_id": reservation.attempt_id, "ledger_root": str(reservation.drive_root),
                               "task_id": task_id, "model": model}
     save_model_call(require_scope=True)
+    # The checkpoint can wait for storage. Arbitrate at the end of the claim, not before that wait.
+    if waiter and waiting_wake(waiter):
+        raise PhysicalDispatchInterrupted("owner_model")
+    if overload_account(call, role, waiter) is None:
+        raise PhysicalDispatchInterrupted("route_moved")
 
 
 def return_interrupted(saved, usage):

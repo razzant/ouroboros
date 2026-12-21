@@ -533,7 +533,7 @@ def append_change_row(ctx: Any, *, carry_to: list | None = None, held: bool = Fa
 def hold_round_change(ctx: Any) -> bool:
     """Price one change row, keeping it with the ordinary view if this attempt falls back."""
     source = getattr(ctx, "fallback_source", None)
-    return append_change_row(ctx, carry_to=source[1] if source is not None else None, held=True)
+    return append_change_row(ctx, carry_to=source[1] if source is not None else getattr(ctx, "return_rows", None), held=True)
 
 
 @contextlib.contextmanager
