@@ -28,7 +28,7 @@ import {
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
 import { renderSkillIcon } from './page_icons.js';
-import { keepSelection, restoreSelection, ownFootEnd, ownLiveActionsEl, paintCardFactMarkup, paintCardFactRows } from './chat_render_batch.js';
+import { keepSelection, restoreSelection, ownFootEnd, ownLiveActionsEl, paintCardFactMarkup, paintCardFactRows, timelineReplyAttrs } from './chat_render_batch.js';
 export { ownLiveActionsEl, resayLiveCard } from './chat_render_batch.js';
 import { attemptToolErrors, toolCallWords } from './tool_evidence.js';
 
@@ -219,7 +219,7 @@ export function buildTimelineItemHtml(item, record) {
             ${item.historyId ? `data-history-id="${escapeHtmlAttr(item.historyId)}"`
         : item.sourceHistoryId ? `data-source-history-id="${escapeHtmlAttr(item.sourceHistoryId)}"` : ''}
             data-expanded="${expanded ? '1' : '0'}"
-            ${item.replyAddress ? `data-work-reply-row="${item.replyRole || 'system'}"${expandable ? '' : ' tabindex="0"'} data-row-address="${escapeHtmlAttr(item.replyAddress)}"${replyWords ? ` data-row-words="${escapeHtmlAttr(replyWords)}"` : ''}` : ''}
+            ${timelineReplyAttrs(item, expandable, replyWords)}
         >
             ${headHtml}
             ${delegated ? `<div class="chat-live-line-body chat-delegated-activity" id="${escapeHtmlAttr(bodyId)}">${delegatedActivityBodyHtml(delegated, { expanded })}</div>`

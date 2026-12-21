@@ -9,6 +9,7 @@ import {
     createTimelineAnchors,
     feedIsEmpty,
 } from '../modules/chat_render_batch.js';
+import { mergePlacedCardRow } from '../modules/chat_row_placement.js';
 import { ElementStub } from './chat_dom_fixture.js';
 
 const chatSource = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
@@ -452,13 +453,35 @@ test('chat.js wires the replay flag around the replay and keeps live callsites i
     // install a fresh timer on a dead instance (the disposer invariant).
     // The fourth is a live terminal receipt landing on a card that already settled (an
     // evolution cleanup a later campaign Stop ran): the card's stored line changed after
-    // its terminal, and a row replayed from history never asks.
-    assert.equal((chatSource.match(/scheduleHistorySync\('(settled|bound_recheck)'\);/g) || []).length, 4);
+    // its terminal, and a row replayed from history never asks. Placed rows own this trigger.
+    const placement = readFileSync(new URL('../modules/chat_row_placement.js', import.meta.url), 'utf8');
+    assert.equal((placement.match(/\bsyncHistory\(\);/g) || []).length, 1);
+    assert.equal((chatSource.match(/scheduleHistorySync\('(settled|bound_recheck)'\)/g) || []).length, 4);
     assert.match(
         chatSource,
         /if \(!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound\.isArmed\(\)\) scheduleHistorySync\('bound_recheck'\);/,
     );
     assert.doesNotMatch(chatSource, /_historyReplayActive[^\n]*scheduleHistorySync/);
+});
+
+test('a pinned saved System line makes room only for a newer exact live row', () => {
+    const frame = (n, source) => ({ role: 'system', is_progress: true, card_row: 'timeline', card_row_id: 'status',
+        system_type: 'host_progress', ts: `2026-12-20T10:00:0${n}Z`, text: `Status ${n}`, ...source });
+    const address = n => `row:1@${frame(n).ts}#${String(n).repeat(12)}`;
+    const record = { items: [] }, anchoredRecords = new Set();
+    const anchor = { state: 'found', row_address: address(1), history_id: 'progress:1' };
+    const merge = msg => mergePlacedCardRow(record, msg, { phase: 'warn' }, msg.ts, { anchor, anchoredRecords });
+    assert.equal(merge(frame(1, { history_id: anchor.history_id, row_address: anchor.row_address })), true);
+    const shown = record.items[0];
+    assert.equal(merge(frame(0, { stored_history_id: 'progress:0', row_address: address(0) })), false);
+    assert.equal(merge(frame(2, { pending_row: 'pending:status' })), false);
+    assert.equal(record.items.length, 1);
+    assert.equal(record.items[0], shown);
+    assert.equal(anchoredRecords.size, 0);
+    assert.equal(merge(frame(3, { stored_history_id: 'progress:3', row_address: address(3) })), true);
+    assert.equal(record.items[0], shown);
+    assert.deepEqual(record.items.map(item => item.replyAddress), [anchor.row_address, address(3)]);
+    assert.equal(anchoredRecords.size, 1);
 });
 
 test('the Load-older control is excluded from viewport anchoring like typing', () => {

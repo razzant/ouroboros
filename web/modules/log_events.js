@@ -1188,6 +1188,10 @@ export function summarizeChatLiveEvent(evt, known = null) {
     return view && Object.assign(view, originLabels(evt), requested ? { requestedExecutor: requested } : {}, coordinator ? { coordinator } : {});
 }
 
+/** The bus also publishes this progress as Chat; its log copy remains available to Logs. */
+export const isChatProgressCompanion = evt => evt?.type === 'send_message' && evt.is_progress === true
+    && evt.chat_row_companion === true;
+
 function summarizeChatLiveEventView(evt, known) {
     const t = evt.type || evt.event || 'unknown';
     const groupId = getLogTaskGroupId(evt);

@@ -192,18 +192,22 @@ test('a timeout-retry root gains Cancel run: the host marker is the truth for it
     });
     assert.equal(progress({ ...retry, task_id: '' }), false, 'no task identity means no change');
     for (const [label, row, scope] of [
-        ['unattested', { ...retry, cancelable: undefined }],
-        ['scoped-away', retry, { grantCancelAuthority: false }],
-        ['stale', { ...retry, task_attempt: 1 }],
+        ['unattested', { ...retry, cancelable: undefined }, true],
+        ['scoped-away', retry, false],
+        ['missing scope', retry],
+        ['non-boolean scope', retry, { grantCancelAuthority: false }],
+        ['stale', { ...retry, task_attempt: 1 }, true],
     ]) {
         progress(row, scope);
         assert.deepEqual([...cancelableTaskIds.keys()], [], `${label} progress cannot grant Stop`);
     }
-    assert.equal(progress(retry), true, 'an unchanged Stop button must not erase the tool-evidence change');
+    assert.equal(progress(retry, true), true, 'an unchanged Stop button must not erase the tool-evidence change');
     assert.deepEqual([...cancelableTaskIds.keys()], ['retry-1'], 'the retry root may differ from the original root id');
     // The shared predicate owns Main/Project ingress; its routing cases live in chat_thread_routing.test.js.
     assert.match(chat, /const isMyThread = msg => chatThreadAccepts\(msg, isMain, chatId, state\.projectChatIds\);/);
-    assert.match(chat, /updateLiveCardFromProgressMessage\(msg, \{ grantCancelAuthority: true \}\)/);
+    assert.match(chat, /settled\(updateLiveCardFromProgressMessage\(msg, true\)\)/);
+    assert.match(chat, /updateLiveCardFromProgressMessage\(evt, false\)/);
+    assert.match(chat, /updateLiveCardFromProgressMessage\(msg, ongoing && msg\.project_mirror !== true\)/);
     // ...and the eligibility reducer still refuses subagent/finished/reusable cards,
     // so trusting the marker does not widen the button beyond live pooled roots.
     assert.equal(cancelRunEligibility({

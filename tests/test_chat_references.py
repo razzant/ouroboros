@@ -1325,7 +1325,7 @@ def test_a_late_answer_stored_without_its_snapshot_echoes_selectable_as_history_
     bridge, echoes = _web_bridge(tmp_path, monkeypatch)
     block = {"quiz_id": "trail", "state": "answered", "answered_after_terminal": True,
              "answered_index": 0, "options": ["Take the ridge"], "comment": "Follow the creek at dawn."}
-    monkeypatch.setattr("ouroboros.owner_quiz.quiz_states", lambda root, task_id: {"trail": block})
+    monkeypatch.setattr("ouroboros.owner_quiz.quiz_states", lambda root, task_id, *, strict=False: {"trail": block})
     text = late_answer_owner_text(block)
     accepted, rejoined = message_bus.accept_local_message(
         bridge, tmp_path, text, chat_id=1, user_id=1, client_message_id="late-skill", source="skill:telegram",

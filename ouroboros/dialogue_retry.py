@@ -5,6 +5,7 @@ append and at exit. The physical write holds its place, even during overflow.
 Legacy retries keep their content address and, for progress, the same
 predecessor order as supervisor offers. A supervisor offer keeps its own
 position and retries proven storage refusals. Neither path resends progress live.
+A held row named to the UI can announce one saved address when committed.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -26,6 +28,11 @@ from ouroboros.utils import json_dumps_utf8
 log = logging.getLogger(__name__)
 MAX_ROWS = 2048
 MAX_BYTES = 4 * 1024 * 1024
+_held = threading.local()
+_announced: dict = {}  # legacy buffer key -> published pending name
+_holders: dict = {}  # (canonical root, pending name) -> matching legacy keys
+_PENDING = re.compile(r"pending:(chat|progress):(0|[1-9][0-9]{0,18})@([^\n]+)#([0-9a-f]{64})")
+_PENDING_MAX = 256
 ProgressTicket = tuple[tuple, int]  # content/offer key and the exact lifetime of its retained row
 
 
@@ -57,6 +64,7 @@ class _Held:
     ids: frozenset[str]  # the stored task columns, including legacy progress
     dependencies: frozenset[str] | None
     distinct: bool  # each writer offer is a new row; legacy append is idempotent
+    pending: str  # exact name of an ordered offer, kept with its only buffer entry
 
 
 _rows: OrderedDict[tuple, _Held] = OrderedDict()
@@ -98,12 +106,14 @@ def request_drain() -> None:
 def _discard(key) -> None:
     global _bytes
     _bytes -= len(_rows.pop(key).payload)
+    _forget(key)
 
 
-def _remember(key, payload: bytes, *, ids=frozenset(), dependencies=None, distinct=False) -> int:
+def _remember(key, payload: bytes, *, ids=frozenset(), dependencies=None, distinct=False, pending="") -> int:
     global _bytes, _eviction_burst, _offer_seq, _retry_after
     with _lock:
         if key in _rows:
+            _remember_legacy_name(key, pending)
             return 0  # legacy content identity; ordered offers always get distinct keys
         seq = 0
         _counts["appended"] += 1
@@ -119,7 +129,7 @@ def _remember(key, payload: bytes, *, ids=frozenset(), dependencies=None, distin
             seq = _offer_seq
             if distinct:
                 key = (*key, seq)
-            _rows[key] = _Held(payload, seq, ids, dependencies, distinct)
+            _rows[key] = _Held(payload, seq, ids, dependencies, distinct, pending if distinct else "")
             _bytes += len(payload)
             while len(_rows) > MAX_ROWS or _bytes > MAX_BYTES:
                 # Progress goes first, but a writer keeps its charged bytes and its visible debt.
@@ -128,6 +138,8 @@ def _remember(key, payload: bytes, *, ids=frozenset(), dependencies=None, distin
                 removed += 1
             if key not in _rows:
                 seq = 0
+            elif not distinct:
+                _remember_legacy_name(key, pending)
         announce = bool(removed) and not _eviction_burst
         if removed:
             _counts["evicted"] += removed
@@ -142,6 +154,95 @@ def _payload(root, stream, row, feed=False, shown=None) -> bytes:
     return json_dumps_utf8([root, stream, row, bool(feed), shown or {}], ensure_ascii=False).encode("utf-8")
 
 
+def pending_key(stream, row) -> str:
+    """The name a live frame gives ``row`` while it waits for its write: ``pending:<stream>:<chat_id>@<ts>#<sha256>``,
+    its physical room and time and the full row identity (``_identity``). An ordered progress offer includes its
+    own stamp, while legacy retries name the idempotent append's identity. Never an address and no authority.
+    "" (no name) for a stream with
+    no Reply; a row the store files under another slot than its address names (no usable chat id or time); a room no
+    window shows (A2A, below 0); a row the append answers by more than that one identity, so one name could miss
+    it: a delivery's (``delivery_id``: also its row stored without ``task_attempt``) or one named by
+    ``client_message_id`` (a preaccepted inbound or Project notice: its first row, at any time). A
+    dequeued inject has a host-generated id but promises only its own bytes: if an earlier row under
+    that id answers the write, confirm only an exact match. Names over their bounds are refused."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import row_address
+
+    address, columns = row_address(row), ds.facts(row)
+    by_name = columns["client_message_id"] and (columns["kind"] == "project_notice"
+                                               or columns["direction"] == "in" and row.get("dequeued_inject") is not True)
+    if (stream not in ("chat", "progress") or not address["ts"] or row.get("delivery_id") or by_name
+            or (columns["chat_id"], columns["ts"]) != (address["chat_id"], address["ts"])):
+        return ""
+    key = f"pending:{stream}:{address['chat_id']}@{address['ts']}#{_identity(row)}"
+    try:
+        parse_pending(key)
+    except ValueError:
+        return ""  # only a name its reader parses back
+    return key
+
+
+def parse_pending(key) -> tuple:
+    """``(stream, chat_id, ts, sha256)`` of a ``pending_key``: at most ``_PENDING_MAX`` characters, a chat id the store
+    can hold and a window shows (0 .. 2**63 - 1, SQLite's INTEGER), a one-line time. ValueError for any other value."""
+    match = _PENDING.fullmatch(key) if isinstance(key, str) and len(key) <= _PENDING_MAX else None
+    if match is None or int(match[2]) >= 2**63:
+        raise ValueError("a pending row reads pending:<chat|progress>:<chat_id>@<ts>#<64 lowercase hex>")
+    return match[1], int(match[2]), match[3], match[4]
+
+
+def _identity(row) -> str:
+    """The reply identity of a row as written (``dialogue_store.append``): its content without
+    the in-transaction revision stamp, a stored thread's own identity and the attempt that wrote it."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import source_row_id
+
+    return source_row_id(ds._unstamped(row, "reply_attempt"))
+
+
+def resolve_pending(root, key):
+    """The one saved ``dialogue_store.Row`` a ``pending_key`` names, else None (not saved, or never held). Only its
+    own slot is read (``rows_by_identity``) and each row there is compared whole (``whole_rows``) by the idempotent
+    append's identity; legacy equal rows are one row to that append; an ordered offer carries its own identity. A
+    malformed key raises ValueError; a busy or unreadable store raises its StoreError, never "not saved"."""
+    from ouroboros import dialogue_store as ds
+
+    stream, chat_id, ts, digest = parse_pending(key)
+    for entry in ds.whole_rows(root, ds.rows_by_identity(root, chat_id, ts, stream=stream)):
+        if _identity(getattr(entry.row, "source_body", entry.row)) == digest:
+            return entry
+    return None
+
+
+def held_write(write, *args, **kwargs) -> tuple:
+    """``write(*args, **kwargs)`` for a row a live frame shows (``log_chat``, ``dialogue_store.append_quietly``), and
+    what that frame and its ``CHAT_*`` event say of the row while it waits here: ``(written, {"pending_row": key})``
+    (``pending_key``), never an address; ``(written, {})`` when written or lost. Only a row named so is announced
+    once a retry saves it (``drain``); other writers pay nothing."""
+    outer = getattr(_held, "keys", None)
+    _held.keys = keys = []
+    try:
+        written = write(*args, **kwargs)
+    finally:
+        _held.keys = outer
+    return written, {"pending_row": keys[0]} if keys and written is None else {}
+
+
+def _remember_legacy_name(key, pending: str) -> None:
+    """Under _lock, bind only a row still held when its producer will name it."""
+    if pending and key in _rows:
+        _announced[key] = pending
+        _holders.setdefault((key[0].key, pending), set()).add(key)
+        _held.keys.append(pending)
+
+
+def holds_pending(root, pending: str) -> bool:
+    """Legacy chat publication lifetime (Living Cards); absence proves nothing about disk."""
+    name = dialogue_root(root)
+    with _lock:
+        return (name.key, pending) in _holders
+
+
 def retain(root, stream, row, *, feed=False, **shown) -> None:
     """Keep a legacy row's content identity, feed flag and appearance facts for idempotent replay."""
     from ouroboros.chat_chain import row_address
@@ -150,7 +251,8 @@ def retain(root, stream, row, *, feed=False, **shown) -> None:
     address = row_address(row)
     ids = _progress_ids(row) if stream == "progress" else frozenset()
     key = (name, stream, address["chat_id"], address["ts"], address["row_sha256"])
-    _remember(key, _payload(name.path, stream, row, feed, shown), ids=ids, dependencies=ids)
+    pending = pending_key(stream, row) if getattr(_held, "keys", None) is not None else ""
+    _remember(key, _payload(name.path, stream, row, feed, shown), ids=ids, dependencies=ids, pending=pending)
 
 
 def _progress_ids(row) -> frozenset[str]:
@@ -160,7 +262,7 @@ def _progress_ids(row) -> frozenset[str]:
     return frozenset(columns[key] for key in _TASK_KEYS if columns[key])
 
 
-def retain_progress(root, row: dict, *, lineage: Iterable[str] | None = ()) -> int:
+def retain_progress(root, row: dict, *, lineage: Iterable[str] | None = (), pending: str = "") -> int:
     """Keep one frozen, addressed offer after a proven refusal, returning its barrier position or zero on loss.
 
     ``lineage`` is the extra known ancestry for send ordering (None if unproved); SSE uses the row's own ids.
@@ -174,7 +276,7 @@ def retain_progress(root, row: dict, *, lineage: Iterable[str] | None = ()) -> i
     except (TypeError, ValueError, OverflowError) as exc:
         _count_refusal("retry_refused", "progress", exc)
         return 0
-    return _remember((name, "progress"), payload, ids=ids, dependencies=dependencies, distinct=True)
+    return _remember((name, "progress"), payload, ids=ids, dependencies=dependencies, distinct=True, pending=pending)
 
 
 def _pending(roots, wanted, through, *, exact, in_flight_only=False) -> ProgressTicket | None:
@@ -288,7 +390,7 @@ def append_quietly(root, stream, row, **kwargs):
                 return ds.append(os.fspath(root) if isinstance(root, DialogueRoot) else root, stream, row, **kwargs)
         except (store.StoreError, OSError, ValueError):
             pass
-    if stream == "progress":
+    if stream == "progress" and kwargs.get("emit_live", True):
         ds._stream_live(row)
     retain(bound or root, stream, row, feed=kwargs.get("feed", False), **{
         key: list(kwargs[key]) if key != "room_revisions" and kwargs[key] is not None else kwargs[key]
@@ -316,12 +418,13 @@ def _count_refusal(outcome: str, stream: str, exc: Exception) -> None:
     log.warning("Dialogue retry retired %s row: %s (%s)", stream, outcome, type(exc).__name__)
 
 
-def _append_held(root: DialogueRoot, held: _Held, wait_sec: float, can_start) -> str:
+def _append_held(root: DialogueRoot, held: _Held, wait_sec: float, can_start) -> tuple[str, object]:
     from ouroboros import dialogue_store as ds, store, task_activity_facts
 
     ordered = held.distinct
     stream = "progress" if ordered else "legacy"
     legacy_appending = False
+    receipt = None
     try:
         path, stream, row, feed, shown = json.loads(held.payload)
         with store.acquisition_budget(wait_sec):
@@ -329,17 +432,17 @@ def _append_held(root: DialogueRoot, held: _Held, wait_sec: float, can_start) ->
                 receipt = ds.append_progress(path, row)
             else:
                 legacy_appending = True
-                ds.append(path, stream, row, feed=feed, idempotent=True, emit_live=False, **shown)
+                receipt = ds.append(path, stream, row, feed=feed, idempotent=True, emit_live=False, **shown)
                 legacy_appending = False
                 if stream == "chat":
                     if not can_start():
-                        return "wait"  # retain the owed notice receipt; the chat append is idempotent
+                        return "wait", None  # retain the owed notice receipt; the chat append is idempotent
                     from ouroboros.notice_receipts import record
                     record(path, row)
     except Exception as exc:
         if ordered:
             if retryable_progress_error(exc):
-                return "wait"
+                return "wait", None
             proof = getattr(exc, "rollback_confirmed", None)
             no_write = proof is True or (proof is None and isinstance(exc, _ROW_ERRORS))
             _count_refusal("retry_refused" if no_write else "retry_unknown", stream, exc)
@@ -347,9 +450,9 @@ def _append_held(root: DialogueRoot, held: _Held, wait_sec: float, can_start) ->
             # The row classification applies to append, not to a subsequent notice receipt.
             row_errors = _SQLITE_ROW_ERRORS if legacy_appending else sqlite3.IntegrityError
             if isinstance(exc, (store.StoreError, OSError)) and not isinstance(exc.__cause__, row_errors):
-                return "wait"  # legacy replay is idempotent, even if the earlier write might have landed
+                return "wait", None  # legacy replay is idempotent, even if the earlier write might have landed
             _count_refusal("retry_refused", stream, exc)
-        return "retire"
+        return "retire", None
     if stream == "progress":
         try:
             if ordered:
@@ -358,7 +461,7 @@ def _append_held(root: DialogueRoot, held: _Held, wait_sec: float, can_start) ->
                 task_activity_facts.owe_late_narration(root, row)
         except Exception:
             log.warning("Dialogue retry saved progress but could not owe its card line", exc_info=True)
-    return "written"
+    return "written", receipt
 
 
 def drain(*, wait_sec=ACQUISITION_SLICE_SEC, deadline=None, may_continue=None, after_progress=None) -> int:
@@ -398,14 +501,17 @@ def drain(*, wait_sec=ACQUISITION_SLICE_SEC, deadline=None, may_continue=None, a
                     continue
                 _in_flight = key
             outcome = "retire" if held.distinct else "wait"
+            receipt = None
+            pending = ""
             try:
-                outcome = _append_held(key[0], held, max(0, acquire_until - time.monotonic()), can_start)
+                outcome, receipt = _append_held(key[0], held, max(0, acquire_until - time.monotonic()), can_start)
             finally:
                 with _lock:
                     _in_flight = None
                     if outcome == "wait":
                         _retry_after = time.monotonic() + ACQUISITION_SLICE_SEC
                     else:
+                        pending = held.pending if held.distinct else _announced.get(key, "")
                         _discard(key)
                         _retry_after = 0.0
                         if not _rows:
@@ -415,6 +521,16 @@ def drain(*, wait_sec=ACQUISITION_SLICE_SEC, deadline=None, may_continue=None, a
                             done += 1
             if outcome == "wait":
                 break
+            if pending and receipt is not None and deadline is None and can_start():
+                # The row has left the outbox; only a reference-only frame, never a second send.
+                if _identity(receipt.row) == parse_pending(pending)[-1]:
+                    if not held.distinct:
+                        # Different legacy buffer keys (e.g. reply_attempt) can name the same saved row.
+                        # Retire their announcements, not their writes or their positions in this cut.
+                        with _lock:
+                            for other in _holders.pop((key[0].key, pending), ()):
+                                _announced.pop(other, None)
+                    _saved(key[0].path, receipt, pending)
             if key[1] == "progress" and after_progress is not None and can_start():
                 after_progress()
     finally:
@@ -424,6 +540,30 @@ def drain(*, wait_sec=ACQUISITION_SLICE_SEC, deadline=None, may_continue=None, a
         finally:
             _draining.release()
     return done
+
+
+def _forget(key) -> str:
+    """Under ``_lock``: the name of a held row that leaves the buffer (saved or evicted), no longer its to announce."""
+    pending = _announced.pop(key, "")
+    holders = _holders.get((key[0].key, pending))
+    if holders is not None:
+        holders.discard(key)
+        if not holders:
+            del _holders[(key[0].key, pending)]
+    return pending
+
+
+def _saved(root, saved, pending) -> None:
+    """Tell the frame that named ``pending`` which row it is; a failure here never stops the drain."""
+    try:
+        from ouroboros.gateway.chat_receipts import announce
+
+        from ouroboros.store import acquisition_budget
+
+        with acquisition_budget(0):
+            announce(root, saved, pending)
+    except Exception:
+        log.debug("Saved-row receipt for %s not announced", pending, exc_info=True)
 
 
 def before_append() -> None:

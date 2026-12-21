@@ -1,13 +1,13 @@
 // The settled task card's one seam: its Files row (result_files.js), its Continue action (task_continue.js) and its
 // Details' `Model handover` row (stored details only) follow the same settled task detail; the work's review-gate
 // field (review_gate_card.js) follows every detail, live ones too. It also owns the reads that reach that detail (one
-// per card: the census's read and a reveal join it) and how a child's own terminal source is presented to the subagent
-// lifecycle (terminalChildFrame).
+// per card: the census's read and a reveal join it), a line's own read of its full output (readLineFull) and how a
+// child's own terminal source is presented to the subagent lifecycle (terminalChildFrame).
 // A replayed history row settles its card from the terminal facts it froze (historicalTerminalFacts).
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, renderLiveCardMeta,
+import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
     TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
@@ -20,7 +20,8 @@ import { noteOrigin } from './task_origin.js';
 import { addsOnlyRetry, attestedOutcome, bindStandardRetry, noteStandardRetry, saysStandardRetry } from './standard_retry.js';
 import { measure } from './layout_batch.js';
 import { captureLiveCardPhaseState, observeChildStart, restoreLiveCardPhaseState, setLiveCardPhase, updateLiveCardCount } from './task_phase_chip.js';
-import { fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
+import { apiFetch, fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
+import { tr } from './i18n.js';
 
 function handoverAttempt(detail) {
     const stamp = detail?.task_attempt ?? detail?._attempt;
@@ -166,6 +167,48 @@ export function readMissingCardDetail(record, shown, apply, report = () => {}) {
         })
         .finally(() => { if (record.managedDetail === read) delete record.managedDetail; }) };
     record.managedDetail = read;
+}
+
+/** A work card line's Show full: its own read of the task it names (`fullRef`), never the card's detail read. A
+ *  candidate's remainder, a scheduled run's saved report or a child's result (`summarize`: the card's frame summarizer)
+ *  becomes what the line shows (`fetchedFull`, `fetchedCause`, `fullReadError`); answers whether that changed. */
+export async function readLineFull(item, summarize) {
+    const basis = item.childCause;
+    item.fullReadError = '';
+    let changed = false;
+    try {
+        const resp = await apiFetch(`/api/tasks/${encodeURIComponent(item.fullRef)}`, { cache: 'no-store' });
+        const data = resp && typeof resp.json === 'function' ? await resp.json() : resp;
+        let full = '';
+        if (item.fullField === 'candidate_remainder') {
+            full = readCandidateRemainder(item, data, resp?.ok !== false);
+            changed = true;
+        } else if (item.fullField === 'schedule_report') {
+            full = resp?.ok !== false && typeof data?.result === 'string' ? data.result : '';
+            if (!full) throw new Error('saved report unavailable');
+        } else if (data?.result || data?.trace_summary) {
+            const view = summarize({ ...childCauseFacts(data), subagent_event: data.status,
+                result: data.result, trace_summary: data.trace_summary, error: data.error }, item.fullRef);
+            full = view?.fullOutput || '';
+            if (full) {
+                item.fetchedCause = { ...basis, ...view.childCause };
+                item.fetchedCauseBasis = basis;
+            }
+        }
+        if (full && item.fetchedFull !== full) {
+            item.fetchedFull = full;
+            changed = true;
+        }
+    } catch {
+        if (item.fullField === 'candidate_remainder') {
+            readCandidateRemainder(item, null, false);
+            changed = true;
+        } else if (item.fullField === 'schedule_report') {
+            item.fullReadError = tr('schedule.report_unavailable', 'The saved report is unavailable.');
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 // Any opening can join a GET sent while the task was running — the hydrator's own in-flight read, and

@@ -154,6 +154,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/fs/dirs",
     "GET /api/chat/history",
     "GET /api/chat/search",
+    "GET /api/chat/receipts",
     "GET /api/recall",
     "GET /api/chat/archive",
     "GET /api/logs/{name}",
@@ -573,6 +574,10 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/chat/search": Shape(
         "200,400,409,503:ChatSearchResponse", query="chat_id q cursor",
         note="read-only; one bounded read of the room's saved messages as candidates, newest first; the cursor continues older"),
+    "GET /api/chat/receipts": Shape(
+        "200:ChatReceiptsResponse 400,503:ErrorResponse", query="chat_id pending",
+        note="read-only, no read credit; pending (repeatable, 1..32) names rows live frames showed before their write "
+             "(dialogue_retry.pending_key); answers those saved and shown in chat_id, as WS chat_row_saved does"),
     "GET /api/recall": Shape(
         "200:RecallSearchResponse|RecallRowResponse 400,403,404,409,503:ErrorResponse",
         query="words room_id voice order date_from date_to count offset snapshot row",
@@ -946,6 +951,7 @@ WS_SHAPES: dict[str, tuple[str, str]] = {
     "extension_lifecycle": ("", "ExtensionLifecycleOutbound"),
     "extension_health_changed": ("", "ExtensionHealthChangedOutbound"),
     "message_annotation": ("", "MessageAnnotationOutbound"),
+    "chat_row_saved": ("", "ChatRowSavedOutbound"),  # a held row's saved address; never a second message frame
     "projects_changed": ("", "ProjectsChangedOutbound"),
     "ui_preferences_changed": ("", "UiPreferencesChangedOutbound"),
     "task_named": ("", "TaskNamedOutbound"),

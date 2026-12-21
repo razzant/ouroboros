@@ -5,7 +5,7 @@ import { cardRowSummary } from '../modules/chat_row_placement.js';
 import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
 import { updateLiveTimelineItem } from '../modules/chat_render_batch.js';
 import { summarizeChatLiveEvent, summarizeLogEvent } from '../modules/log_events.js';
-import { ElementStub, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 const TASK = 'reasoning-task';
 const stamp = index => `2026-10-21T08:00:0${index}Z`;
@@ -64,34 +64,41 @@ test('the one retirement row keeps its latest cumulative count across ordered an
 });
 
 function fixture(t) {
-    const handlers = new Map();
-    const rendered = [];
-    const html = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'innerHTML');
-    Object.defineProperty(ElementStub.prototype, 'innerHTML', { ...html, set(value) {
-        if (/class="chat-live-line /.test(String(value))) rendered.push(String(value));
-        html.set.call(this, value);
-    } });
-    const env = installDom(async url => ({ ok: true, json: async () => String(url).startsWith('/api/chat/history')
-        ? { messages: [], window: { complete: true } } : { active_direct_turns: [] } }));
-    document.body = new ElementStub('body', document);
+    const handlers = new Map(), calls = [], pendingAsks = [], lookup = new Map();
+    let rows = [], revision = 0;
+    const env = installDom(async url => {
+        calls.push(String(url));
+        const { pathname, searchParams } = new URL(url, 'http://local');
+        let data = { active_direct_turns: [] };
+        if (pathname === '/api/chat/history') data = { messages: rows, window: { complete: true } };
+        if (pathname === '/api/chat/receipts') {
+            const keys = searchParams.getAll('pending');
+            pendingAsks.push(keys);
+            data = { receipts: keys.map(key => lookup.get(key)).filter(Boolean) };
+        }
+        return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, ...data }) };
+    }, { timelineText: true });
+    document.defaultView = Object.assign(window, { innerWidth: 1000, getComputedStyle });
     const instance = createChatInstance({
         ws: { on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); },
-            isConnected: () => true, send() {} },
+            isConnected: () => true, servingProfileScope: () => PREVIEW_SCOPE, send() {} },
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
         stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }),
             gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {} },
         chatId: 1, idPrefix: 'chat', mountEl: env.mount,
     });
-    t.after(() => {
-        instance.destroy(); restoreDom(env.prior);
-        Object.defineProperty(ElementStub.prototype, 'innerHTML', html);
-    });
+    t.after(() => { instance.destroy(); restoreDom(env.prior); });
     const feed = document.byId.get('chat-messages');
+    const card = () => walkCard(feed, TASK);
     return {
-        feed, card: () => walkCard(feed, TASK),
-        latestRetirement: () => rendered.findLast(value => value.includes('Earlier reasoning not replayed')) || '',
+        feed, card, lines: () => card().querySelector('.chat-live-timeline').children,
+        readCount: () => calls.filter(url => String(url).startsWith('/api/chat/history')).length,
+        pendingAsks, lookupReceipt: receipt => lookup.set(receipt.pending_row, { chat_id: 1, task_id: TASK, ...receipt }),
+        refresh: messages => { rows = messages; return instance.refreshHistory({ revision: ++revision }); },
+        reveal: instance.revealSource,
         log: row => handlers.get('log')({ chat_id: 1, data: { chat_id: 1, ...row } }),
         progress: row => handlers.get('chat')({ chat_id: 1, ...row }),
+        save: receipt => handlers.get('chat_row_saved')({ chat_id: 1, task_id: TASK, ...receipt }),
     };
 }
 
@@ -106,8 +113,74 @@ test('only Main updates one task row; interleaved helper checkpoints do not rese
         f.log(checkpoint(count));
         f.log(checkpoint(1, false));
         assert.equal(timeline.children.length, before + 1);
-        assert.ok(f.latestRetirement().includes(text(count)));
+        assert.ok(f.lines().at(-1).textContent.includes(text(count)));
         assert.equal(f.feed.querySelectorAll('.chat-bubble').filter(row => !row.classList.contains('typing-bubble')).length, 0);
         assert.equal(document.body.querySelectorAll('.toast').length, 0);
     }
+});
+
+// Different physical appends can share a millisecond and the same logical card row id.
+const instant = count => `2026-10-21T08:00:01.000${String(count).padStart(3, '0')}Z`;
+const savedAddress = count => `row:1@${instant(count)}#${String(count).repeat(12)}`;
+const pendingKey = count => `pending:progress:1@${instant(count)}#${String(count).repeat(64)}`;
+const liveSaved = count => ({ ...progress(count), ts: instant(count), row_address: savedAddress(count), stored_history_id: `progress:${count}` });
+const held = count => ({ ...progress(count), ts: instant(count), pending_row: pendingKey(count) });
+const confirm = count => ({ pending_row: pendingKey(count), row_address: savedAddress(count), stored_history_id: `progress:${count}` });
+const descriptors = f => f.lines().map(({ dataset }) => [dataset.rowAddress, dataset.rowWords]);
+
+test('a held cumulative edit waits for its exact save, keeps the pin and quotes its own words', async t => {
+    const f = fixture(t);
+    f.progress(liveSaved(1));
+    const first = f.lines()[0];
+    assert.equal((await f.reveal(savedAddress(1)))?.state, 'found');
+    f.progress({ ...liveSaved(2), card_row_id: `${TASK}:neighbor`, text: 'Other checkpoint', content: 'Other checkpoint' });
+    const reads = f.readCount();
+    f.progress(held(4));
+    f.progress(held(3));
+    f.save(confirm(3));
+    f.save({ ...confirm(4), pending_row: pendingKey(5) });
+    assert.deepEqual(descriptors(f), [[savedAddress(1), text(1)], [savedAddress(2), 'Other checkpoint']]);
+    f.save(confirm(4));
+    assert.equal(f.lines()[0], first, 'the pasted address still lands on the pinned node');
+    assert.deepEqual(descriptors(f), [[savedAddress(1), text(1)], [savedAddress(2), 'Other checkpoint'], [savedAddress(4), text(4)]]);
+    assert.ok(f.lines()[2].textContent.includes(text(4)));
+    assert.equal(f.readCount(), reads, 'the receipt performs no history read');
+
+    const updated = f.lines()[2];
+    for (const open of f.feed.listeners.get('contextmenu')) open({ target: updated, clientX: 40, clientY: 80, preventDefault() {} });
+    const reply = document.body.querySelector('[data-row-action="reply"]');
+    assert.equal(reply.disabled, false);
+    for (const click of reply.listeners.get('click')) click({ target: reply, stopPropagation() {} });
+    const staged = JSON.parse(sessionStorage.getItem(`ouro_chat_reply:${PREVIEW_SCOPE}`));
+    assert.deepEqual([staged.address, staged.snippet, staged.role], [savedAddress(4), text(4), 'system']);
+});
+
+test('reverse history replay outranks a stale delayed edit and keeps the exact saved words', async t => {
+    const f = fixture(t);
+    f.progress(liveSaved(1));
+    f.progress(held(2));
+    const newest = { ...stored(liveSaved(3), 3), text: 'Corrected checkpoint', content: 'Corrected checkpoint' };
+    assert.equal((await f.refresh([newest, stored(liveSaved(1), 1)])).painted, true);
+    const latest = f.lines()[0], reads = f.readCount();
+    f.save(confirm(2));
+    assert.equal(f.lines()[0], latest);
+    assert.deepEqual(descriptors(f), [[savedAddress(3), 'Corrected checkpoint']]);
+    assert.equal(f.readCount(), reads);
+});
+
+test('a missed save uses the existing bounded lookup for the latest edit and updates the unpinned line in place', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const f = fixture(t);
+    f.progress(liveSaved(1));
+    const line = f.lines()[0], reads = f.readCount();
+    f.progress(held(2));
+    f.progress(held(3));
+    f.lookupReceipt(confirm(3));
+    t.mock.timers.tick(6000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.pendingAsks, [[pendingKey(3)]]);
+    assert.equal(f.lines()[0], line);
+    assert.deepEqual(descriptors(f), [[savedAddress(3), text(3)]]);
+    assert.ok(line.textContent.includes(text(3)));
+    assert.equal(f.readCount(), reads);
 });

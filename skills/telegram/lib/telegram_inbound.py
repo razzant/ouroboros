@@ -1,4 +1,4 @@
-"""Inbound Telegram media → the host's shared chat-attachment path (#668).
+"""Inbound Telegram messages: accepted and pending Reply identity, and chat attachments (#668).
 
 A photo rides inline (``image_base64``). A document, video, audio, voice or
 video-note message is downloaded (within this integration's 10 MiB download
@@ -25,6 +25,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from .telegram_api import TelegramBindingChanged, TelegramDownloadTooLarge, _MAX_TELEGRAM_DOWNLOAD_BYTES
 from .telegram_i18n import Index
+from .telegram_poll_binding import InjectNotAccepted
 
 _FILE_KINDS = ("document", "video", "audio", "voice", "video_note")
 _DEFAULT_MIME = {"voice": "audio/ogg", "video_note": "video/mp4", "video": "video/mp4",
@@ -41,6 +42,135 @@ _TEXTS = Index("inbound", _TEXTS_EN, "refusals of files and message kinds the br
 
 def _texts(lang: str) -> Mapping[str, str]:
     return _TEXTS[lang]
+
+
+def owner_client_id(bot: str, chat_id: int, message_id: int) -> str:
+    return f"tg:{f'{bot}:' if bot else ''}{chat_id}:{message_id}"
+
+
+def accepted_reply_target(root, bot: str, chat_id: int, message_id: int) -> dict | None:
+    """Only this owner's accepted delivery can fix its earlier quote and anchor, including no quote."""
+    from ouroboros.chat_references import TELEGRAM_SOURCE, proven_address
+    from ouroboros.store import StoreError, acquisition_budget
+    from supervisor.message_bus import accepted_chat_message
+
+    if not message_id:
+        return None
+    client_id = owner_client_id(bot, chat_id, message_id)
+    try:
+        with acquisition_budget(0):
+            accepted = accepted_chat_message(root, chat_id, client_id)
+    except (OSError, StoreError) as exc:
+        # This lookup did not answer; a newly chosen quote could conflict with an earlier acceptance.
+        raise InjectNotAccepted("Previous Telegram acceptance could not be read") from exc
+    if accepted is None:
+        return None
+    if (accepted.get("source") != TELEGRAM_SOURCE or accepted.get("client_message_id") != client_id
+            or (bot and proven_address(accepted).get("bot_id") != bot)):
+        return {"address": "", "unavailable": True}
+    reply = accepted.get("reply_to")
+    address = str(reply.get("address") or "") if isinstance(reply, dict) else ""
+    if address.startswith("row:") and isinstance(digest := reply.get("row_sha256"), str) and digest:
+        address = address.rsplit("#", 1)[0] + "#" + digest
+    target = {"address": address}
+    transport = accepted.get("transport")
+    if isinstance(transport, dict) and transport.get("owner_message_id") == message_id:
+        target.update(child=transport.get("reply_child_task_id"), card_message_id=transport.get("reply_card_message_id"))
+    return target
+
+
+def pending_reply_address(root, record: dict, log) -> tuple[str, int]:
+    """Read one delayed original. A physical chat 0 progress row needs a proven visible Project."""
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
+    from ouroboros.dialogue_retry import resolve_pending
+    from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
+
+    try:
+        with acquisition_budget(0):
+            original = resolve_pending(root, record["pending_row"])
+            if original is None:
+                return "", 0
+            room = original.row.get("chat_id")
+            if type(room) is not int or room < HIDDEN_CHAT_ID or room != record.get("chat_id"):
+                return "", 0  # a row outside the published room is not the one this bot showed
+            project_room = 0
+            if room == HIDDEN_CHAT_ID:
+                if getattr(original, "stream", None) != "progress":
+                    return "", 0
+                from ouroboros.chat_references import history_row_destination
+                from ouroboros.project_admission import reserved_rooms
+                from ouroboros.projects_registry import RoomResolver
+
+                reservations = reserved_rooms(root)
+                rooms = RoomResolver(root, strict=True, reserved={row["id"]: row for row in reservations})
+                project_ids = {row["chat_id"] for row in reservations}
+                destination = history_row_destination(root, original.row, WEB_UI_CHAT_ID, project_ids, [], rooms)
+                if destination["state"] != "moved":
+                    return "", 0  # no owner-visible Project, including a retired one
+                project_room = destination["chat_id"]
+    except (StoreBusy, StoreMigrating) as exc:
+        raise InjectNotAccepted("Telegram reply source could not be read yet") from exc
+    except (OSError, StoreError, ValueError):
+        log("warning", "Telegram reply source could not be read; its exact quote is unavailable.")
+        return "", 0
+    address = row_address(original.row)
+    # Ingress accepts the full digest. Keep the pending key's exactness across the second read.
+    return format_address(address).rsplit("#", 1)[0] + "#" + address["row_sha256"], project_room
+
+
+def pending_work_reference(root, bot: str, chat_id: int, record: dict) -> tuple[str, int | None]:
+    """The fallback address and expected room: 0 stays ordinary, None refuses, a Project can only narrow ingress."""
+    from ouroboros.chat_references import resolve_reply, telegram_reply_room
+    from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_project_chat_id
+    from ouroboros.dialogue_retry import parse_pending
+    from ouroboros.project_admission import reserved_project_for_chat
+    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.room_membership import TARGET_NONE, reply_target_home
+    from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
+
+    ordinary, unavailable = ("", 0), ("", None)
+    room = record.get("chat_id")
+    if type(room) is not int:
+        return unavailable
+    if room < HIDDEN_CHAT_ID:
+        return ordinary
+    hidden = room == HIDDEN_CHAT_ID
+    if hidden:
+        try:
+            if parse_pending(record["pending_row"])[:2] != ("progress", HIDDEN_CHAT_ID):
+                return ordinary
+        except ValueError:
+            return ordinary
+    # A pinned host receipt's task is its subject, not the work the owner is replying to.
+    if reply_target_home({**record, "type": record.get("kind")}) == TARGET_NONE:
+        return ordinary
+    task = str(record.get("task_id") or record.get("child_task_id") or "")
+    address = f"task:{task}" if task else ""
+    shown = record.get("also_rooms") or ()
+    try:
+        with acquisition_budget(0):
+            if is_project_chat_id(room) and room != chat_id:
+                project = reserved_project_for_chat(root, room)
+                if project or record.get("connector_conversation") is not True:
+                    return (address, room) if bot and address and project.get("lifecycle") == "active" else unavailable
+                # A proved connector conversation can share the numeric range, not a Project reservation.
+            if not task:
+                collision = room == chat_id and is_project_chat_id(room) and reserved_project_for_chat(root, room)
+                return unavailable if shown or collision else ordinary
+            ref = resolve_reply(root, address, strict_transient=True)
+            if ref.get("unresolved"):
+                # A known binding or appearance cannot be silently dropped when its producer cannot be read.
+                return unavailable if shown or RoomResolver(root, strict=True)(task) else ordinary
+            target, decided = telegram_reply_room(root, ref, chat_id)
+            # The host decides the work's room, including its collision proof. An appearance can only narrow it.
+            if not decided or target is None or (target and not bot) or (shown and target not in shown):
+                return unavailable
+            return ordinary if hidden and not target else (address, target)
+    except (StoreBusy, StoreMigrating) as exc:
+        raise InjectNotAccepted("Telegram reply routing could not be read yet") from exc
+    except (OSError, ValueError, StoreError):
+        return unavailable
 
 
 def _size(media: Dict[str, Any]) -> Optional[int]:

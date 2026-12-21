@@ -291,9 +291,9 @@ def _recent_entries(root: pathlib.Path, stream: str, want: int, counts) -> list:
     return entries
 
 
-def _history_identity(entry):
+def _history_identity(entry, *, progress=False):
     from ouroboros.chat_references import projection_fields
-    return {**({"row_address": entry["row_address"]} if entry.get("row_address") else projection_fields(entry)),
+    return {**({"row_address": entry["row_address"]} if entry.get("row_address") else projection_fields(entry, progress=progress)),
             **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label", "reply_author_default") if key in entry}}
 
 
@@ -629,7 +629,7 @@ def _annotate_terminal_task_truth(
 def _make_thread_filter(
     thread_id: int,
     project_chat_ids: set,
-    project_source_refs: list,
+    project_source_refs: list | Callable[[], list],
     rooms: Any,
 ):
     """One per-request room predicate shared by durable stream and evidence readers."""
@@ -662,7 +662,8 @@ def _make_thread_filter(
     _row_matches_thread.quotes = {}  # the read's shown quotes: one strict room read, each question looked up once
     _row_matches_thread.question_project_chat = _question_project_chat
     _row_matches_thread.evidence_matches = belongs
-    _row_matches_thread.origin_identity = lambda entry: matching_project_origin(entry, project_source_refs)
+    _row_matches_thread.origin_identity = lambda entry: matching_project_origin(
+        entry, project_source_refs() if callable(project_source_refs) else project_source_refs)
     return _row_matches_thread
 
 
@@ -939,7 +940,7 @@ def _collect_progress_rows(
                 from ouroboros.gateway.task_model_wait import history_wait_row
                 reference = history_wait_row(entry)
                 if reference is not None:
-                    reference.update(_history_identity(entry))
+                    reference.update(_history_identity(entry, progress=True))
                     combined.append(reference)
                 continue
             text = str(entry.get("content", entry.get("text", "")))
@@ -954,7 +955,7 @@ def _collect_progress_rows(
                 "is_progress": True,
                 "markdown": str(entry.get("format", "")).lower() == "markdown",
                 "task_id": str(entry.get("task_id", "")),
-                **_history_identity(entry),
+                **_history_identity(entry, progress=True),
             }
             if is_review_reference:
                 rec["system_type"] = "review_reference"

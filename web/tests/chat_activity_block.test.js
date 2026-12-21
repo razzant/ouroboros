@@ -2210,8 +2210,9 @@ test('root and child narration and a child final report keep exact row addresses
 
     const directRows = (f, id = TASK) => f.card(id).querySelector('[data-live-timeline]').children
         .filter((row) => row.classList?.contains('chat-live-line'));
+    const open = (history) => fixture(history, undefined, 1, { timelineText: true });
 
-    const live = fixture();
+    const live = open();
     try {
         live.census(managed());
         live.emit('chat', rootProgress);
@@ -2224,40 +2225,52 @@ test('root and child narration and a child final report keep exact row addresses
         live.emit('chat', sysLine);
         live.emit('chat', childFinal);
         live.card(CHILD).querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
-        const rootRows = directRows(live, TASK);
-        assert.ok(rootRows.some((row) => /Coordinating\./.test(row.innerHTML)));
+        const rootLine = directRows(live).find((row) => /Coordinating\./.test(row.textContent));
         // The root's own saved words are quoted by their own address, never the card's.
-        assert.equal(rootRows.find((row) => /Coordinating\./.test(row.innerHTML))?.dataset.rowAddress, rootProgress.row_address);
-        assert.equal(rootRows.find((row) => /Coordinating\./.test(row.innerHTML))?.dataset.workReplyRow, 'assistant');
+        assert.equal(rootLine?.dataset.rowAddress, rootProgress.row_address);
+        assert.equal(rootLine?.dataset.workReplyRow, 'assistant');
         const rows = live.rows(CHILD);
         const byAddr = (addr) => rows.find((row) => row.dataset.rowAddress === addr);
-        assert.equal(byAddr(narr1.row_address), undefined, 'newer live narration replaces the earlier live note in place');
+        assert.equal(byAddr(narr1.row_address)?.dataset.workReplyRow, 'assistant', 'both saved lines keep separate Reply targets');
         assert.equal(byAddr(narr2.row_address)?.dataset.workReplyRow, 'assistant');
         assert.equal(byAddr(narr2.row_address)?.dataset.rowWords, undefined);
         assert.equal(byAddr(childFinal.row_address)?.dataset.workReplyRow, 'assistant');
         assert.equal(byAddr(childFinal.row_address)?.dataset.rowWords, undefined);
         assert.equal(byAddr(sysLine.row_address)?.dataset.workReplyRow, 'system');
         assert.equal(byAddr('row:1@t1#life00000001'), undefined, 'synthetic lifecycle rows stay unstamped');
-        const toolRow = rows.find((row) => /1 tool call/.test(row.innerHTML));
+        const toolRow = rows.find((row) => /1 tool call/.test(row.textContent));
         assert.ok(toolRow && toolRow.dataset.rowAddress === undefined && toolRow.dataset.workReplyRow === undefined);
     } finally { live.close(); }
 
-    // Newer unsaved live narration before terminal clears the replaced row's old address instead of reusing it.
-    const cleared = fixture();
+    // Unsaved updates replace only the unsaved slot, never a saved source or its Reply target.
+    const cleared = open();
     try {
         cleared.census(managed());
         cleared.emit('chat', rootProgress);
         cleared.emit('chat', narr1);
-        cleared.emit('chat', { ...narr1, content: 'Unsaved newer note.', text: 'Unsaved newer note.',
+        cleared.emit('chat', { ...narr1, content: 'Temporary note.', text: 'Temporary note.',
             ts: '2026-09-15T12:00:03Z', row_address: '' });
         cleared.card(CHILD).querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+        const oldRows = cleared.rows(CHILD), [saved, unsaved] = oldRows;
+        assert.equal(oldRows.length, 2);
+        assert.equal(saved.dataset.rowAddress, narr1.row_address);
+        assert.match(saved.textContent, /First child narration\./);
+        assert.match(unsaved.textContent, /Temporary note\./);
+        cleared.emit('chat', { ...narr2, content: 'Unsaved newer note.', text: 'Unsaved newer note.', row_address: '' });
         const rows = cleared.rows(CHILD);
-        assert.equal(rows.some((row) => row.dataset.rowAddress === narr1.row_address), false);
-        const unsaved = rows.find((row) => /Unsaved newer note\./.test(row.innerHTML));
-        assert.ok(unsaved && unsaved.dataset.rowAddress === undefined && unsaved.dataset.workReplyRow === undefined);
+        assert.equal(rows.length, 2);
+        assert.equal(rows[0], saved, 'the already mounted source stays in place');
+        assert.equal(saved.dataset.rowAddress, narr1.row_address);
+        assert.equal(saved.dataset.workReplyRow, 'assistant');
+        assert.match(saved.textContent, /First child narration\./);
+        assert.equal(rows[1], unsaved, 'the second unsaved note reuses only the unsaved slot');
+        assert.match(unsaved.textContent, /Unsaved newer note\./);
+        assert.doesNotMatch(unsaved.textContent, /Temporary note\./);
+        assert.equal(unsaved.dataset.rowAddress, undefined);
+        assert.equal(unsaved.dataset.workReplyRow, undefined);
     } finally { cleared.close(); }
 
-    const replay = fixture([
+    const replay = open([
         { ...rootProgress, history_id: 'progress:1', history_position: { source: 'progress', offset: 1 } },
         { ...narr1, history_id: 'progress:2', history_position: { source: 'progress', offset: 2 } },
         { ...narr2, history_id: 'progress:3', history_position: { source: 'progress', offset: 3 } },
@@ -2271,17 +2284,16 @@ test('root and child narration and a child final report keep exact row addresses
     try {
         await replay.instance.refreshHistory({ revision: 1 });
         replay.card(CHILD).querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
-        const rootRows = directRows(replay, TASK);
-        assert.ok(rootRows.some((row) => /Coordinating\./.test(row.innerHTML)));
-        assert.equal(rootRows.find((row) => /Coordinating\./.test(row.innerHTML))?.dataset.rowAddress, rootProgress.row_address);
-        assert.equal(rootRows.find((row) => /Coordinating\./.test(row.innerHTML))?.dataset.workReplyRow, 'assistant');
+        const rootLine = directRows(replay).find((row) => /Coordinating\./.test(row.textContent));
+        assert.equal(rootLine?.dataset.rowAddress, rootProgress.row_address);
+        assert.equal(rootLine?.dataset.workReplyRow, 'assistant');
         const rows = replay.rows(CHILD);
         const byAddr = (addr) => rows.find((row) => row.dataset.rowAddress === addr);
         assert.equal(byAddr(narr1.row_address)?.dataset.workReplyRow, 'assistant');
         assert.equal(byAddr(narr2.row_address)?.dataset.workReplyRow, 'assistant');
         assert.equal(byAddr(sysLine.row_address)?.dataset.workReplyRow, 'system');
         assert.equal(byAddr(childFinal.row_address)?.dataset.workReplyRow, 'assistant');
-        const toolRow = rows.find((row) => /1 tool call/.test(row.innerHTML));
+        const toolRow = rows.find((row) => /1 tool call/.test(row.textContent));
         assert.ok(toolRow && toolRow.dataset.rowAddress === undefined);
     } finally { replay.close(); }
 
