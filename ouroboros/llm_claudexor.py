@@ -20,10 +20,12 @@ from typing import Any
 
 from ouroboros import _usage_wait, claudexor_credit_dispatch, config, context_fit
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
-from ouroboros._usage_response import model_operation_usage as _usage, preserve_round_finish
+from ouroboros._usage_response import preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
-from ouroboros.claudexor_model_recovery import capture_flags, lookup_credit_operation, operation_dispatch_facts
+from ouroboros.claudexor_model_recovery import (
+    capture_flags, lookup_credit_operation, operation_dispatch_facts, operation_receipt as _usage,
+    processing_failure as _processing_failure, result_rejection)
 from ouroboros.credit_admission_evidence import FIELD as CREDIT_ADMISSIONS, from_dispatch
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
@@ -1038,23 +1040,16 @@ class _ModelInvocation:
             custody["reason"] = error.code if isinstance(error, ClaudexorUnavailable) else type(error).__name__
         return custody
 
-    def _result_rejection(self, result: dict) -> str | None:
-        """Classify transport rejection once for reply delivery and density evidence."""
-        problem = result.get("problem") or {}
-        if (result.get("outcome") == "failed" or self.detail.get("state") == "cancelled"
-                or not isinstance(problem, dict) or _processing_failure(result)):
-            return "operation"
-        return None if isinstance(result.get("message"), dict) else "message"
-
     def extract_usage(self, result: dict) -> tuple[dict, float | None, bool]:
-        usage, cost, final = _usage(result, effort_request_facts(self.target, self.payload))
+        usage, cost, final = _usage(result, effort_request_facts(self.target, self.payload),
+                                    operation_state=self.detail.get("state"))
         usage.update(self.credit_observation)
         # A received refusal still carries usage and price, but cannot teach
         # density. The engine owns substitution; matching route fields qualify
         # density only, and only for a reply this transport can return.
         if substitution_fact(result):
             usage["claudexor"] = {"served_other_model": True}
-        elif self._result_rejection(result) is None and isinstance(route := result.get("route"), dict):
+        elif usage["model_response"]["outcome"] == "accepted" and isinstance(route := result.get("route"), dict):
             from ouroboros.density_identity import remote_engine_scope
 
             engine = self.target.get("_density_engine")
@@ -1077,6 +1072,7 @@ class _ModelInvocation:
 
     def finish(self, result: dict) -> tuple[dict, dict]:
         usage, cost, final = self.extract_usage(result)
+        usage.pop("model_response")  # The ledger's projection; this caller gets the full operation facts below.
         # After the host's Standard retry of a refused tier the engine's receipt answers that
         # Standard request; this logical call still asked the work's tier, which its receipt keeps beside what was
         # sent and served (the physical attempt's own row keeps the engine's receipt).
@@ -1113,7 +1109,7 @@ class _ModelInvocation:
             error.model_result = copy.deepcopy(result)
             error.route = copy.deepcopy(route)
             raise
-        rejection = self._result_rejection(result)
+        rejection = result_rejection(result, self.detail.get("state"))
         if rejection == "operation":
             problem = ({"code": "model_operation_cancelled", "message": "The engine cancelled this model operation."}
                        if self.detail.get("state") == "cancelled" else result.get("problem") or {})
@@ -1269,10 +1265,6 @@ def _retry_preparation(target: dict, payload: dict, parameters: dict, error: Cla
         if exc.control_reason != "model_wait_reprepare_required" or getattr(exc, "held_native_continuation", False):
             raise
         return None
-
-
-def _processing_failure(result: dict) -> bool:
-    return (result.get("problem") or {}).get("code") == "processing_unavailable"
 
 
 def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bool:

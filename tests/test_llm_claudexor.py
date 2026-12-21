@@ -1108,8 +1108,10 @@ def test_equal_payloads_remain_separate_invocations(setup, monkeypatch):
     assert len(ledger(root)) == 2
 
 
-def test_acceptance_checkpoint_recovers_same_operation_after_crash(setup, monkeypatch):
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_acceptance_checkpoint_recovers_same_operation_after_crash(setup, monkeypatch, outcome):
     root, gateway, client = setup
+    gateway.results = [result(outcome=outcome)]
 
     def crash(_self, _raw):
         raise OSError("Process lost before retaining the response")
@@ -1121,6 +1123,17 @@ def test_acceptance_checkpoint_recovers_same_operation_after_crash(setup, monkey
     assert row["state"] == "unresolved"
     recovered = transport.recover_model_attempt(root, row, gateway_factory=lambda: gateway)
     assert recovered[0] == "settled"
+    reservation = ua.AttemptReservation(row["attempt_id"], root, MODEL, "claudexor", None)
+    stored = ua.settle_attempt(reservation, recovered[1], cost_usd=recovered[2], cost_final=recovered[3],
+                               expected_revision=row["revision"])
+    assert stored["physical_failure"] == row["physical_failure"] and stored["settle_reason"] == "late_receipt"
+    from ouroboros.route_inspection import inspect_route
+
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert stats["accepted_calls"] == int(outcome == "completed")
+    assert stats["failed_calls"] == int(outcome == "failed")
+    assert stats["settled_calls"] == 1 and stats["unresolved_calls"] == 0
     assert gateway.reads == ["op-0"]
     assert len(gateway.creates) == len(gateway.accepted_operations) == 1
 

@@ -4,12 +4,13 @@ cleanup (4A), and routing-evidence observations (2A)."""
 
 from __future__ import annotations
 
+import asyncio
 import email.utils
 import importlib
 import json
 import pathlib
-from types import SimpleNamespace
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,11 @@ from ouroboros import failure_classification as fc
 from ouroboros import llm_claudexor, llm_substitution, loop_llm_call, loop_transport, model_slots, safety
 from ouroboros.primary_route_observation import route_facts_text
 from ouroboros.settings_defaults import RETIRED_SETTING_KEYS, SETTINGS_DEFAULTS
+from tests._native_model_testing import MODEL, SIBLING, A, B, _says, _scripted_round, result
+from tests._native_model_testing import live_wait as live_wait
+from tests._native_model_testing import main_call as main_call
+from tests._native_model_testing import setup as setup
+from tests._usage_store_testing import ledger_rows
 
 FIXTURES_PATH = pathlib.Path(__file__).parent / "fixtures" / "claudexor_model_failure_problems.json"
 
@@ -64,6 +70,80 @@ def test_all_claudexor_production_parser_fixtures_classify_accurately(
     assert error.retry_after_sec == expected_retry_after
     if expected_kind == "subscription_window_exhausted":
         assert found.reset_at == "2030-03-17T17:46:40.000Z"
+
+
+def _inspect(root, monkeypatch, **selector):
+    from ouroboros.route_inspection import inspect_route_tool
+
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda *a, **kw: None)
+    ctx = SimpleNamespace(drive_root=root)
+    return json.loads(inspect_route_tool(ctx, **selector))["empirical"]
+
+
+def test_inspect_route_counts_a_received_overload_apart_from_the_answering_fallback(main_call, monkeypatch):
+    root = main_call[0].drive_root
+    case = _load_fixture_cases()["sse_error_server_is_overloaded"]
+    refused = dict(result(outcome="failed", problem=case["problem"]), message=None, usage=None)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING],
+                          {A: [(refused, case["dispatchState"])], B: [_says("fallback answer")]})
+    assert run.models == [A, B] and run.text == "fallback answer"
+    from ouroboros import observability
+
+    monkeypatch.setattr(observability, "read_call_manifest", lambda *a, **kw: pytest.fail("new receipts need no files"))
+    primary = _inspect(root, monkeypatch, role="main")
+    spare = _inspect(root, monkeypatch, role="fallback:0")
+    assert (primary["accepted_calls"], primary["failed_calls"], primary["unresolved_calls"]) == (0, 1, 0)
+    assert primary["failure_causes"] == [{"status": None, "words": "overload", "count": 1}]
+    assert (spare["accepted_calls"], spare["failed_calls"], spare["unresolved_calls"]) == (1, 0, 0)
+    for stats in (primary, spare):
+        assert stats["calls"] == stats["settled_calls"] == stats["unpriced_calls"] == 1
+        assert stats["cost"] is None
+
+
+def test_inspect_route_distinguishes_paid_refusal_incomplete_reply_and_lost_send(setup, monkeypatch):
+    root, gateway, client = setup
+    case = _load_fixture_cases()["http_503_overload_retry_after"]
+    gateway.results = [result(outcome="failed", problem=case["problem"], cash=0.25, knowledge="exact"),
+                       result(outcome="incomplete"), dict(result(), message=None), result(outcome="unknown")]
+    gateway.dispatch = ["response_received"] * 3 + ["unknown"]
+    with pytest.raises(llm_claudexor.ClaudexorModelError):
+        asyncio.run(client.chat_async([], MODEL))
+    client.chat([], MODEL)
+    for _ in range(2):
+        with pytest.raises(llm_claudexor.ClaudexorModelError):
+            client.chat([], MODEL)
+    seen = _inspect(root, monkeypatch, route=MODEL)
+    assert (seen["accepted_calls"], seen["failed_calls"], seen["unresolved_calls"]) == (1, 2, 1)
+    assert (seen["settled_calls"], seen["priced_calls"], seen["cost"]) == (3, 1, 0.25)
+    assert seen["failure_causes"] == [{"status": None, "words": "response_rejected", "count": 1},
+                                      {"status": 503, "words": "overload", "count": 1}]
+
+
+def test_inspect_route_recovers_only_matching_legacy_receipts(setup, monkeypatch):
+    from ouroboros import observability
+    from ouroboros import usage_accounting as ua
+
+    root, _, _ = setup
+    for state, dispatch, same in [("failed", "response_received", True)] * 2 + [
+        ("succeeded", "response_received", True), ("failed", "unknown", True),
+        ("failed", "response_received", False), ("interrupted", "response_received", True), (None, None, True),
+    ]:
+        attempt = ua.reserve_attempt(ua.AttemptRequest(model=MODEL, provider="claudexor", drive_root=root))
+        ua.mark_dispatched(attempt)
+        ua.settle_attempt(attempt, {"response_provider": "test"})
+        if state:
+            observability.write_call_manifest(root, task_id="task-one", call_id=f"{attempt.attempt_id}_model_response",
+                manifest={"call_type": "llm_claudexor_response", "invocation_id": attempt.attempt_id if same else "other",
+                          "operation_id": "op", "dispatch_state": dispatch, "operation_state": state})
+    before = ledger_rows(root)
+    monkeypatch.setattr("ouroboros.source_retention.retained_task_roots", lambda *a, **kw: pytest.fail("searched task placements"))
+    monkeypatch.setattr(observability, "read_call_payload", lambda *a, **kw: pytest.fail("read private payload"))
+    seen = _inspect(root, monkeypatch, route=MODEL)
+    assert seen["cost"] is None and seen["calls"] == seen["settled_calls"] == 7
+    for stats in (seen, *seen["by_upstream"]):
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (1, 2, 4)
+    assert seen["by_upstream"][0]["provider"] == "test"
+    assert before == ledger_rows(root)
 
 
 def test_parse_retry_after_rejects_signed_negatives_and_parses_seconds_and_http_date():

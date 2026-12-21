@@ -59,7 +59,7 @@ def call(client, messages=None):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_substituted_round_is_discarded_and_asked_again(setup, asynchronous):
+def test_substituted_round_is_discarded_and_asked_again(setup, asynchronous, monkeypatch):
     root, gateway, client = setup
     gateway.results = [substituted(), result()]
     gateway.dispatch = ["response_received"] * 2
@@ -86,6 +86,12 @@ def test_substituted_round_is_discarded_and_asked_again(setup, asynchronous):
     # Two settled physical attempts: the discarded generation was paid for too.
     rows = ledger_rows(root)
     assert len(rows) >= 2 and all(row["state"] == "settled" for row in rows)
+    from ouroboros.route_inspection import inspect_route
+
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["settled_calls"], stats["accepted_calls"], stats["failed_calls"]) == (2, 1, 1)
+    assert next(r for r in rows if r["attempt_id"] == row["physical_attempt_id"])["model_response"]["outcome"] == "failed"
 
 
 def test_second_request_drops_the_substituting_account_preference(setup):

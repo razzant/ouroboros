@@ -44,6 +44,24 @@ def _percentile(values: List[float], pct: float) -> Optional[float]:
     return round(ordered[idx], 1)
 
 
+def _response_outcome(root, provider, row, recorded):
+    """Project one send after closing the ledger read. A recovered result supersedes a lost read, not its bill."""
+    status = row.get("failure_status")
+    if row.get("physical_failure") and (row.get("failure_stage") == "response_body_error" or type(status) is int
+            or row.get("failure_rejected") or row.get("failure_exception") == "RejectedProviderStream"):
+        return "failed_calls", status, row.get("failure_words") or row.get("failure_exception")
+    if provider == "claudexor" and recorded:
+        response = row.get("model_outcome")
+        if not row["model_receipt"]:
+            from ouroboros.claudexor_model_recovery import legacy_response_outcome
+
+            response = legacy_response_outcome(root, row["task_id"] or "", row["attempt_id"])
+        if response == "failed":
+            return "failed_calls", row.get("model_status"), row.get("model_cause") or "model_operation_failed"
+        return ("accepted_calls" if response == "accepted" else "unresolved_calls"), None, ""
+    return ("accepted_calls" if recorded and not row.get("physical_failure") else "unresolved_calls"), None, ""
+
+
 def _empirical_route_stats(
     drive_root: pathlib.Path,
     *,
@@ -69,7 +87,7 @@ def _empirical_route_stats(
             for model_key in dict.fromkeys(m for m in model_candidates if m):
                 limit = _MAX_EMPIRICAL_ROWS + 1
                 fetched = txn.conn.execute(
-                    "SELECT attempt_id, state, settle_reason, ts_reserved, ts_dispatched, "
+                    "SELECT attempt_id, task_id, state, settle_reason, ts_reserved, ts_dispatched, "
                     "cost_usd, prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens, "
                     "json_extract(extra, '$.connection') AS attempt_connection, "
                     "json_extract(extra, '$.response_provider') AS response_provider, "
@@ -83,6 +101,10 @@ def _empirical_route_stats(
                     "json_extract(extra, '$.physical_failure.stream_rejected') AS failure_rejected, "
                     "json_extract(extra, '$.physical_failure.exception_type') AS failure_exception, "
                     "json_extract(extra, '$.physical_failure.words') AS failure_words, "
+                    "json_type(extra, '$.model_response') IS NOT NULL AS model_receipt, "
+                    "json_extract(extra, '$.model_response.outcome') AS model_outcome, "
+                    "json_extract(extra, '$.model_response.status') AS model_status, "
+                    "json_extract(extra, '$.model_response.cause') AS model_cause, "
                     "json_type(extra, '$.provider_price_receipt') IS NOT NULL AS price_receipt, "
                     "json_extract(extra, '$.provider_price_receipt.prior.state') AS prior_state, "
                     "json_extract(extra, '$.provider_price_receipt.prior.settle_reason') AS prior_settle_reason "
@@ -163,25 +185,16 @@ def _empirical_route_stats(
             "_durations": [], "_ttfts": [],
         })
         up["calls"] += 1
-        # The answer's outcome and the bill are separate facts, and no price moves the outcome. A send with a
-        # retained failure is ``failed`` only on a terminal fact of its own: a returned error reply, an HTTP status,
-        # or a stream that ended whole and was rejected (``stream_rejected``; a legacy row by that exception's
-        # name); any other failure (a cut wire, a timeout) stays ``unresolved`` however it was or will be priced.
-        # A send without one is ``accepted`` when its own settlement recorded the reply: a price applied after it
-        # (``provider_price_receipt``) settles money only, and its ``prior`` names that earlier record (a legacy
-        # receipt without one proves none).
+        # A later price settles money only; its prior names the send's own settlement, if any.
         billed = state == "settled" and settle_reason != "abandoned"
         recorded = billed and (not row.get("price_receipt") or (
             row.get("prior_state") == "settled" and str(row.get("prior_settle_reason") or "") != "abandoned"))
-        terminal = (row.get("failure_stage") == "response_body_error" or type(row.get("failure_status")) is int
-                    or bool(row.get("failure_rejected")) or row.get("failure_exception") == "RejectedProviderStream")
-        outcome = (("failed_calls" if terminal else "unresolved_calls") if row.get("physical_failure")
-                   else "accepted_calls" if recorded else "unresolved_calls")
+        outcome, status, words = _response_outcome(drive_root, provider, row, recorded)
         outcomes[outcome] += 1
         up[outcome] += 1
         if outcome == "failed_calls":
-            f_status = row.get("failure_status") if type(row.get("failure_status")) is int else None
-            f_words = str(row.get("failure_words") or row.get("failure_exception") or "").strip()[:160]
+            f_status = status if type(status) is int else None
+            f_words = str(words or "").strip()[:160]
             if f_status is not None or f_words:
                 ck = (f_status, f_words)
                 failure_cause_counts[ck] = failure_cause_counts.get(ck, 0) + 1

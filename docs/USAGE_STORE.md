@@ -305,6 +305,17 @@ API `connection` (`"default"` or named), round, `candidate_manifest_ref` and
 to the loop's classification. The installation's copy and the ledger/CAS
 outlive a task drive (`PERSISTENCE`).
 
+Claudexor settlements carry `extra.model_response.outcome` (`accepted`, `failed`,
+`unknown`), with at most a closed cause and reported HTTP status. A usable incomplete
+chat counts as answered; a rejected or substituted message does not. This receipt can
+resolve a lost read without erasing its `physical_failure`. Neither tokens nor a
+settled bill prove a reply. For older settlements without that projection, `inspect_route`
+checks the reservation drive for one `<attempt>_model_response` manifest per selected
+attempt (5,000 rows maximum, off the ledger lock). It counts the engine's received `failed` or `succeeded`
+operation, not later host acceptance or a specific cause. An interrupted, missing,
+mismatched or unreadable record leaves the response unresolved. No body, event scan,
+engine recovery or write-back is needed.
+
 A host refusal before the first credit-enabled create, including failure to save
 approval, records the attempt ID in `physical_failure`. A verified non-handoff
 does not count as a send. For that exact request, terminal recovery retries only

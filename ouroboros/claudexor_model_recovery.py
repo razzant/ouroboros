@@ -98,6 +98,73 @@ def operation_dispatch_facts(payload: dict, detail: dict, result: dict) -> dict:
                if started and dispatched and dispatched >= started else {})}
 
 
+def processing_failure(result: dict) -> bool:
+    problem = result.get("problem")
+    return isinstance(problem, dict) and problem.get("code") == "processing_unavailable"
+
+
+def result_rejection(result: dict, operation_state: str | None) -> str | None:
+    """One chat terminal test for delivery, density and the live or recovered receipt."""
+    problem = result.get("problem") or {}
+    if (result.get("outcome") == "failed" or operation_state == "cancelled"
+            or not isinstance(problem, dict) or processing_failure(result)):
+        return "operation"
+    return None if isinstance(result.get("message"), dict) else "message"
+
+
+def operation_receipt(result: dict, effort=None, *, request_kind="chat", operation_state=None):
+    """A returned result can settle before the caller raises. Keep its outcome beside, never in, the bill."""
+    from ouroboros.failure_classification import CLAUDEXOR_FAILURE_CAUSES
+    from ouroboros.llm_substitution import substitution_fact
+
+    usage, cost, final = model_operation_usage(result, effort, request_kind=request_kind)
+    outcome = result.get("outcome")
+    if outcome == "failed":
+        problem = result.get("problem")
+        context = problem.get("context") if isinstance(problem, dict) else None
+        context = context if isinstance(context, dict) else {}
+        failure = context.get("failure")
+        cause = failure.get("cause") if isinstance(failure, dict) else None
+        status = context.get("httpStatus")
+        receipt = {"outcome": "failed"}
+        if isinstance(cause, str) and cause in CLAUDEXOR_FAILURE_CAUSES:
+            receipt["cause"] = cause
+        if type(status) is int and 100 <= status <= 599:
+            receipt["status"] = status
+    elif outcome not in ("completed", "incomplete") or (request_kind == "chat" and operation_state == "cancelled"):
+        receipt = {"outcome": "unknown"}
+    elif request_kind == "chat" and (result_rejection(result, operation_state) or substitution_fact(result)):
+        receipt = {"outcome": "failed", "cause": "response_rejected"}
+    else:
+        receipt = {"outcome": "accepted"}
+    usage["model_response"] = receipt
+    return usage, cost, final
+
+
+def legacy_response_outcome(root, task_id: str, attempt_id: str) -> str:
+    """Only the addressed operation's small manifest, never the body, recovery or a gateway.
+
+    Claudexor 6.7.0 model-operation-execution.ts: a received incomplete chat is interrupted;
+    neither that state nor cancellation proves whether this host got a usable message.
+    """
+    from ouroboros.observability import call_manifest_path, read_call_manifest
+
+    call_id = f"{attempt_id}_model_response"
+    try:
+        # Model receipts live on the reservation drive. A miss there is a gap: do not make
+        # the general source reader resolve task placements for each missing attempt.
+        if not call_manifest_path(root, task_id, call_id).is_file():
+            return "unknown"
+        manifest, _ = read_call_manifest(root, task_id=task_id, call_id=call_id)
+    except (OSError, ValueError, RecursionError):
+        return "unknown"
+    if (manifest.get("call_type") != "llm_claudexor_response" or manifest.get("invocation_id") != attempt_id
+            or not manifest.get("operation_id") or manifest.get("dispatch_state") != "response_received"):
+        return "unknown"
+    state = manifest.get("operation_state")
+    return "failed" if state == "failed" else "accepted" if state == "succeeded" else "unknown"
+
+
 def capture_flags(operations: list) -> dict[str, bool]:
     """Freeze the create's optional query identity before either create or lookup."""
     return dict(zip(_CAPTURE_FLAGS, (
@@ -270,7 +337,7 @@ def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None, owned=
         if not isinstance(result, dict) or result.get("outcome") not in outcomes:
             return "abandoned", evidence, None, False
         kind = request.get("request_kind", "chat")
-        usage, cost, final = model_operation_usage(result, row.get("effort"), request_kind=kind)
+        usage, cost, final = operation_receipt(result, row.get("effort"), request_kind=kind, operation_state=operation_state)
         return "settled", {**usage, **evidence}, cost, final
     finally:
         if gateway is not None and (gateway_factory is None or remote):

@@ -337,6 +337,7 @@ def test_partial_receipt_preserves_warning_good_sibling_and_cost(engine, ctx):
     assert "cost_usd" not in facts and result.meta["artifact_registered"] is True
     row = read_usage_records(ctx.drive_root)[0]
     assert row["state"] == "settled" and row["cost_usd"] == 0.03 and row["cost_final"] is False
+    assert row["model_response"] == {"outcome": "failed"}
     assert wire.generation_count == 1
 
 
@@ -357,6 +358,7 @@ def test_late_receipt_replaces_administrative_unknown_on_original_budget_drive(e
     assert recovered["actual_cost_usd"] == 0.07 and recovered["generated"] == 2
     rows = read_usage_records(ctx.budget_drive_root)
     assert len(rows) == 1 and rows[0]["cost_usd"] == 0.07 and rows[0]["cost_final"] is True
+    assert rows[0]["model_response"] == {"outcome": "accepted"}
     assert read_usage_records(ctx.drive_root) == []
     assert Path(recovered["images"][0]["absolute_path"]).is_relative_to(ctx.drive_root)
     assert wire.generation_count == wire.upload_count == 1
@@ -406,7 +408,8 @@ def test_existing_terminal_maintenance_consumes_image_receipt(engine, ctx, monke
     ("cancelled", "unknown", "unknown"),
     ("interrupted", "unknown", "started"),
 ])
-def test_every_terminal_ready_receipt_retains_good_siblings_and_diagnostics(engine, ctx, lifecycle, outcome, dispatch):
+def test_every_terminal_ready_receipt_retains_good_siblings_and_diagnostics(engine, ctx, lifecycle, outcome, dispatch, monkeypatch):
+    from ouroboros.route_inspection import inspect_route
     from ouroboros.usage_accounting import read_usage_records
     wire = ImageWire()
     wire.lifecycle, wire.dispatch = lifecycle, dispatch
@@ -422,6 +425,11 @@ def test_every_terminal_ready_receipt_retains_good_siblings_and_diagnostics(engi
     assert Path(facts["images"][0]["absolute_path"]).read_bytes() == PNG
     rows = read_usage_records(ctx.drive_root)
     assert len(rows) == 1 and rows[0]["cost_usd"] is None and not rows[0]["cost_final"]
+    assert rows[0]["model_response"]["outcome"] == outcome
+    monkeypatch.setattr("ouroboros.llm_claudexor.metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=ctx.drive_root, route=rows[0]["model"], request_kind="image")["empirical"]
+    assert (stats["settled_calls"], stats["accepted_calls"]) == (1, 0)
+    assert (stats["failed_calls"], stats["unresolved_calls"]) == ((1, 0) if outcome == "failed" else (0, 1))
     assert wire.generation_count == 1 and not ctx.pending_events
 
 

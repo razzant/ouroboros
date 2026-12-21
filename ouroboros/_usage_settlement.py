@@ -786,6 +786,7 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
     """Normalize reported usage before the monetary transaction; no live pricing I/O."""
     normalized = dict(usage or {})
     credit = raw_fields(normalized, normalized.get(OPERATION)) if reservation.provider == "claudexor" else {}
+    response = normalized.pop("model_response", None) if reservation.provider == "claudexor" else None
     for key in HOST_USAGE_FIELDS:
         normalized.pop(key, None)  # only the engine adapter supplies validated raw admission evidence
     # Only this attempt's own host measurement (its reply or raised send) is timing; a usage dict's is no evidence.
@@ -925,5 +926,6 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
             "price_source", "cost_invalid", "response_provider", "duration_ms", "ttft_ms",
             "cache_write_tokens_by_ttl", "cache_write_tokens_invalid")
            if key in normalized},
+        **({"model_response": response} if response is not None else {}),
         **credit,
     )
