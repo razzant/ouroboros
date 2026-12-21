@@ -136,7 +136,7 @@ def test_a_pass_whose_adoption_allowance_ran_out_before_its_first_settlement_sti
     to one window, or a healthy drive beyond one budget never gets its turn (review, 18.12). The drives it cannot try
     are carried, within one budget of names; a carried turn that finds the allowance spent costs one attempt, and the
     walk moves on with the rest of the budget: it reaches the healthy drive in the third pass (the cursor that stepped
-    back to the untried drive reached it in the sixth)."""
+    back to the untried drive reached it in the fourth)."""
     monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # every adoption finds the allowance spent
     canonical = tmp_path / "data"
     canonical.mkdir()
