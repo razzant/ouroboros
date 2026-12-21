@@ -294,6 +294,39 @@ def test_new_transport_episode_does_not_forget_a_lost_answer(data_root, tmp_path
     assert usage["_pending_transport_outcome"]["physical_attempt_id"] == _ledger(data_root)[0]["attempt_id"]
 
 
+def test_retry_after_does_not_renew_a_spent_lost_answer_walk(data_root, tmp_path, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    _observe(monkeypatch, REACHED)
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_: True)  # wake even a long wait
+    busy = _http_refusal(503)
+    busy.retry_after_sec = 120
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, lambda: busy], "fb/one": [lambda: _http_refusal(400)]})
+    _text, usage, trace, _ = _run(tmp_path, llm)
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, "fb/one"]
+    assert usage["_acting_route_failure"]["retry_after_sec"] == 120
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+    assert _events(tmp_path, "network_wait")[-1]["detail"] == "unknown_recovery_exhausted"
+
+
+def test_retry_after_without_a_loss_still_waits_then_answers(data_root, tmp_path, monkeypatch):
+    import time
+    from ouroboros import failure_classification
+
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL_FALLBACKS="")
+    elapsed = []
+    now = time.time()
+    clock = SimpleNamespace(monotonic=lambda: sum(elapsed), time=lambda: now + sum(elapsed))
+    monkeypatch.setattr(loop_transport, "time", clock)
+    monkeypatch.setattr(failure_classification, "time", clock)
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda sec, wake: elapsed.append(sec) or False)
+    busy = _http_refusal(503)
+    busy.retry_after_sec = 120
+    llm = _RouteLLM(data_root, **{PRIMARY: [lambda: busy]})
+    text, usage, _, _ = _run(tmp_path, llm)
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY] and sum(elapsed) == pytest.approx(120)
+    assert text == f"answer from {PRIMARY}" and "transport_recovery" not in usage
+
+
 def test_last_walk_can_still_reach_an_unused_route(data_root, tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one,fb/two")
     _observe(monkeypatch, REACHED)

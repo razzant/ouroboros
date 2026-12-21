@@ -718,8 +718,8 @@ def transport_wait_step(
 
     previous = ((usage or {}).get("transport_recovery") or {}).get("previous_attempt") or {}
     calls = (usage or {}).get("llm_call_refs") or ()
-    recovering = (previous and calls and previous.get("round_id") == calls[-1].get("round_id")
-                  and episode.wait_cause not in PRIMARY_REFUSAL_KINDS)
+    # A vendor delay can change the pace, not renew a spent lost-answer walk.
+    recovering = previous and calls and previous.get("round_id") == calls[-1].get("round_id")
 
     def _ended(detail: str) -> bool:
         if recovering:  # a grant cleared pending custody, not the original liability
@@ -1508,8 +1508,7 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
     if kind == "provider_outcome_unknown" or accumulated_usage.get("_pending_transport_outcome"):
         if accumulated_usage.get("transport_recovery"):
             return (" An earlier dispatched attempt still has no confirmed provider outcome. "
-                    "Recovery used new task requests; their separate outcomes and any unknown costs remain recorded. "
-                    "No additional summary request was sent.")
+                    "Any unreported cost remains unknown. No additional summary request was sent.")
         return (
             " The dispatched request has no terminal provider outcome, so no "
             "retry or paid fallback was sent; either could duplicate live work."
