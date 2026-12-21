@@ -459,8 +459,8 @@ def test_the_servers_delivery_duty_writes_what_the_process_owes(tmp_path, monkey
 
     from ouroboros import server_maintenance
 
-    monkeypatch.setattr("ouroboros.dialogue_retry.drain", lambda: None)
-    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda _root: None)
+    monkeypatch.setattr("ouroboros.dialogue_retry.drain", lambda *, may_continue, after_progress: None)
+    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda _root, *, may_send: None)
     _claim(tmp_path, "t1", "op-a", pid=63888)
     repair.retire_exited_process(tmp_path, pid=63888, process_birth=INCIDENT_BIRTH)
     latch = threading.Lock()

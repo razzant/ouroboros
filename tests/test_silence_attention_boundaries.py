@@ -120,7 +120,7 @@ def test_child_settlement_rearms_source_for_real_work(attention, monkeypatch, re
 
 
 def test_pending_and_folded_child_activity_keep_their_own_progress(attention, monkeypatch):
-    from supervisor import cognitive_operations, events_budget, events_chat_delivery
+    from supervisor import cognitive_operations, events_budget, events_worker_reports
 
     child = _child(attention)
     _running(attention, child)
@@ -132,7 +132,7 @@ def test_pending_and_folded_child_activity_keep_their_own_progress(attention, mo
                        "ts": datetime.fromtimestamp(source_time, timezone.utc).isoformat()})
     attention.tick()
     assert not attention.meta.get("silence_attention")
-    for module in (cognitive_operations, events_budget, events_chat_delivery):
+    for module in (cognitive_operations, events_budget, events_worker_reports):  # the clocks that date a RUNNING row
         monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: attention.clock[0]))
     attention.drain()
     assert attention.running[child["id"]]["last_progress_at"] == source_time

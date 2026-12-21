@@ -531,7 +531,7 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
 
     monkeypatch.setattr(maintenance, "threading", SimpleNamespace(Thread=tracked))
     monkeypatch.setattr("supervisor.task_lifecycle.sweep_cancel_intents", lambda: calls.append("cancel"))
-    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda root: calls.append("delivery"))
+    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda _root, *, may_send: calls.append("delivery"))
     monkeypatch.setattr(maintenance, "_reconcile_abandoned_usage", lambda root: calls.append("usage"))
     monkeypatch.setattr(maintenance, "_periodic_zombie_reconcile", lambda **kw: calls.append("heal"))
 

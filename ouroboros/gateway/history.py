@@ -52,7 +52,7 @@ from ouroboros.project_completion_facts import (
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
 from ouroboros.room_appearances import frame_project, room_project
 from ouroboros.store import StoreError, StoreMigrating
-from ouroboros.subagent_messages import DELIVERY_KINDS, SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta
+from ouroboros.subagent_messages import DELIVERY_KINDS, SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta, terminal_subagent_execution_evidence
 from ouroboros.task_results import TASK_COST_META_FIELDS as _TASK_COST_META_FIELDS
 from ouroboros.utils import json_dumps_utf8, strip_markdown, utc_now_iso
 
@@ -291,9 +291,9 @@ def _recent_entries(root: pathlib.Path, stream: str, want: int, counts) -> list:
     return entries
 
 
-def _history_identity(entry):
+def _history_identity(entry, *, progress=False):
     from ouroboros.chat_references import projection_fields
-    return {**({"row_address": entry["row_address"]} if entry.get("row_address") else projection_fields(entry)),
+    return {**({"row_address": entry["row_address"]} if entry.get("row_address") else projection_fields(entry, progress=progress)),
             **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label", "reply_author_default") if key in entry}}
 
 
@@ -363,8 +363,12 @@ def _annotate_terminal_task_truth(
         from ouroboros.owner_continue import continuation_offer
         from ouroboros.projects_registry import task_presentation_name
         from ouroboros.task_status import FINAL_STATUSES
-
+        from ouroboros.terminal_projection import terminal_answer_page_view
         cache, rooms = (result_cache if result_cache is not None else {}), PageRooms(data_dir)
+        live = LIVE.get()
+        held = None if live is None else {tuple(pair) for pair in (
+            live.get("held_terminal_answers", ()) if live.get("custody_root") == str(data_dir) else ())}
+        terminal_answer_pending = terminal_answer_page_view(data_dir, held=held)
         ending_rows = {} if ending_rows is None else ending_rows
         summary_anchors, child_row_task_ids = set(), set()
         result_task_ids = set(ending_rows)
@@ -491,7 +495,7 @@ def _annotate_terminal_task_truth(
             synthesis = checkpoint.get("post_task_synthesis") if isinstance(checkpoint, dict) else None
             # An open post-task checkpoint still finalizes: plain roots may say completed; split-drive roots wait for copy-back.
             # Cancellation is terminal immediately; without a checkpoint the legacy semantics stand.
-            checkpoint_open = post_task_synthesis_is_open(synthesis)
+            checkpoint_open = post_task_synthesis_is_open(synthesis) or terminal_answer_pending(task_id, result)
             if checkpoint_open and (status in {"completed", "failed"} or status not in FINAL_STATUSES):
                 finalizing_tasks.add(task_id)
             elif status in FINAL_STATUSES:
@@ -500,9 +504,7 @@ def _annotate_terminal_task_truth(
                 unfinished_tasks.add(task_id)
                 if isinstance(result.get("review_overrides"), dict):
                     running_gate_by_task[task_id] = dict(result["review_overrides"])
-            open_phase = "unfinished" if task_id in unfinished_tasks or not result else None
-            if task_id in finalizing_tasks:
-                open_phase = "finalizing"
+            open_phase = "finalizing" if task_id in finalizing_tasks else "unfinished" if task_id in unfinished_tasks or not result else None
             # A receipt lookup may need the answer this compact view omitted. The page's own effective
             # read names where those words live (canonical, or the replica that lent them, at the revision
             # its view was read at; ``current_answer``); the row carries no address, and the page reads
@@ -517,25 +519,8 @@ def _annotate_terminal_task_truth(
                 # settled one, the root receipts copying its ending too); an unread one stays unknown, no axis invented.
                 terminal_truth_by_task[task_id] = restate_copied_endings(endings, result, same_attempt_ending(
                     result, current, offer, final=has_ending and task_id not in finalizing_tasks, rooms=rooms))
-            if has_ending:
-                envelope = result.get("subagent_envelope")
-                evidence = (
-                    envelope.get("execution_evidence")
-                    if isinstance(envelope, dict)
-                    else None
-                )
-                if isinstance(evidence, dict) and evidence:
-                    receipt: Dict[str, Any] = {
-                        "execution_evidence": dict(evidence),
-                    }
-                    actual_substrate = str(
-                        envelope.get("actual_substrate")
-                        or result.get("actual_substrate")
-                        or ""
-                    ).strip()
-                    if actual_substrate:
-                        receipt["actual_substrate"] = actual_substrate
-                    terminal_receipt_by_task[task_id] = receipt
+            if has_ending and (receipt := terminal_subagent_execution_evidence(result)):
+                terminal_receipt_by_task[task_id] = receipt
             if (saved_name := recorded_task_name(result)).get("suggested_name"):
                 suggested_name_by_task[task_id] = saved_name
             live = task_id in finalizing_tasks or (status and status not in FINAL_STATUSES)
@@ -644,7 +629,7 @@ def _annotate_terminal_task_truth(
 def _make_thread_filter(
     thread_id: int,
     project_chat_ids: set,
-    project_source_refs: list,
+    project_source_refs: list | Callable[[], list],
     rooms: Any,
 ):
     """One per-request room predicate shared by durable stream and evidence readers."""
@@ -677,7 +662,8 @@ def _make_thread_filter(
     _row_matches_thread.quotes = {}  # the read's shown quotes: one strict room read, each question looked up once
     _row_matches_thread.question_project_chat = _question_project_chat
     _row_matches_thread.evidence_matches = belongs
-    _row_matches_thread.origin_identity = lambda entry: matching_project_origin(entry, project_source_refs)
+    _row_matches_thread.origin_identity = lambda entry: matching_project_origin(
+        entry, project_source_refs() if callable(project_source_refs) else project_source_refs)
     return _row_matches_thread
 
 
@@ -954,7 +940,7 @@ def _collect_progress_rows(
                 from ouroboros.gateway.task_model_wait import history_wait_row
                 reference = history_wait_row(entry)
                 if reference is not None:
-                    reference.update(_history_identity(entry))
+                    reference.update(_history_identity(entry, progress=True))
                     combined.append(reference)
                 continue
             text = str(entry.get("content", entry.get("text", "")))
@@ -969,7 +955,7 @@ def _collect_progress_rows(
                 "is_progress": True,
                 "markdown": str(entry.get("format", "")).lower() == "markdown",
                 "task_id": str(entry.get("task_id", "")),
-                **_history_identity(entry),
+                **_history_identity(entry, progress=True),
             }
             if is_review_reference:
                 rec["system_type"] = "review_reference"

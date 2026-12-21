@@ -12,6 +12,7 @@ import copy
 import pathlib
 import queue
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import held_note_relay, task_pacing
@@ -24,6 +25,9 @@ from ouroboros.reply_source import addressed_target, append_reply_source
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
 from ouroboros.loop_transport import TransportWaitEpisode, finalize_now_transport_terminal as _finalize_now_transport_terminal
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+from ouroboros.owner_mailbox import stamp_owner_delivery as _stamp_owner_delivery
+from ouroboros.safety_evidence import mailbox_mail_kind
+from ouroboros.store import acquisition_budget
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import SIZE_PASS_ROWS_ATTR, departure, rewrite_view, sanction_rewrite, size_pass_host_rows
 from ouroboros.usage_accounting import invalidate_task_cache_splits
@@ -69,42 +73,13 @@ def _arrival(row: Any = None, received: Any = "", *, held: bool = False) -> Dict
     return {**ids, "ts": row["ts"]} if row.get("ts") else {**ids, "received": str(received or utc_now_iso())}
 
 
-def _stamp_owner_delivery(
-    owner_ctx: Any, *, msg_id: str, client_message_id: str, text: str, ts: str, source_ref: Any = None,
-    origin_suppressed: bool = False, reply: Any = None,
-) -> Any:
-    """Record the latest owner message this turn actually DRAINED (latest wins); returns the chat row held for it.
-
-    The steer relay reads this fact to attach its acknowledgement to the owner
-    message delivered this round. Receipt identity does not grant owner authority:
-    a task's relay remains task-authored, including during this drain window.
-    Only owner DIALOGUE stamps it: typed controls (task messages, quiz answers,
-    hurry, finalize-now, revocations) are not the owner's steering text, and a
-    message merely WRITTEN to a mailbox has not been delivered at all. The fact
-    lives for one drain: ``_drain_incoming_messages`` clears it before reading
-    the mailbox, so a later relay cannot borrow an earlier round's receipt identity.
-    """
-    if owner_ctx is None:
-        return None
-    from ouroboros.owner_relay import owner_row_identity, retain_owner_message
-    from ouroboros.chat_chain import format_address
-    held = (None if origin_suppressed else
-            retain_owner_message(owner_ctx, client_message_id=client_message_id, source_ref=source_ref, direct=True, reply=reply))
-    identity = owner_row_identity(held) if held else None
-    owner_ctx.last_owner_delivery = {
-        "msg_id": msg_id, "client_message_id": client_message_id, "text": text, "ts": ts,
-        **({"origin_suppressed": True} if origin_suppressed else {}),
-        **({"chat_id": identity["chat_id"], "source_row_address": format_address(identity)} if identity else {}),
-    }
-    return held
-
-
 def _stamp_row(owner_ctx: Any, row: Dict[str, Any]) -> Any:
     """``_stamp_owner_delivery`` of one queued or mailbox owner row, by its own fields (the one reading of them)."""
     return _stamp_owner_delivery(
         owner_ctx, msg_id=str(row.get("msg_id") or ""), client_message_id=str(row.get("client_message_id") or ""),
         text=str(row.get("text") or ""), ts=str(row.get("ts") or ""), source_ref=row.get("origin_message_ref"),
-        origin_suppressed=row.get("origin_suppressed") is True, reply=row.get("reply_reference"))
+        origin_suppressed=row.get("origin_suppressed") is True, reply=row.get("reply_reference"),
+        origin_message_row=row.get("origin_message_row"), attachment_authority=row)
 
 
 def _append_direct_input(messages, owner_ctx, drive_root, task_id, injected):
@@ -164,6 +139,80 @@ def _append_owner_mail_input(messages, owner_ctx, entry, content, fact, *, wordl
     return pos
 
 
+def _append_mail_dialogue(messages, owner_ctx, drive_root, task_id, entry, living) -> Optional[int]:
+    """Project one addressed owner letter; return its owner arrival position for the round's arrival note."""
+    from ouroboros.answer_facts import accepted_answer_stamp, mark_press_arrival, row_source
+    from ouroboros.chat_references import delivery_reply
+    from ouroboros.chat_uploads import attachment_delivery_block, delivery_manifest_refs
+    from ouroboros.delegated_owner_projection import copy_fields
+    from ouroboros.owner_held_state import stamp_input
+    from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, reply_target
+
+    held = _stamp_row(owner_ctx, entry)  # the corpus row names the same room and time as its held source
+    live_source = entry.get("origin_message_row") is not None
+    if live_source and not held:
+        words = json.dumps(str(entry.get("text") or ""), ensure_ascii=False)
+        messages.append({"role": "user", "content": f"[Host fact: this mailbox message's canonical source could not be verified. Unverified mailbox text: {words}]"})
+        return None
+
+    chats = str(getattr(owner_ctx, "budget_drive_root", "") or "") or drive_root  # the room's rows
+    dmsg = entry.get("text") or ""
+    model_msg, card_files = dmsg, False
+    if entry.get("late_answer") is not None:
+        from ouroboros.owner_quiz import late_answer_model_text, late_answer_ref, resolved_late_quiz
+        from ouroboros.server_owner_routing import mailbox_attachment_note
+
+        model_msg = late_answer_model_text(chats, entry.get("late_answer"), dmsg)
+        # A readable card's frame names a Reply's files and why any never arrived; where this work reads the
+        # staged ones is the letter's typed manifest, through the owner-mail renderer.
+        late = late_answer_ref(entry.get("late_answer"))
+        if card_files := bool(late) and resolved_late_quiz(chats, late).get("state") == "answered":
+            model_msg += mailbox_attachment_note(entry)
+    elif entry.get("card_press") is not None:  # a press on a finished author's card: its card frame
+        from ouroboros.gateway.card_decision import card_press_model_text
+
+        model_msg = card_press_model_text(chats, entry.get("card_press"), dmsg)
+    attachment_facts = {}
+    owner_content = _owner_content({**entry, "text": model_msg}, drive_root, task_id,
+                                   attachment_facts=attachment_facts)
+    source = living.get("source") or row_source(entry, "owner_mailbox", chats)
+    reference = (delivery_reply(held.get("reply_to"), entry.get("reply_reference"))
+                 if live_source else entry.get("reply_reference"))
+    with acquisition_budget(0) if live_source else nullcontext():
+        target = (living.get("reply_to") or answered_card_reply(*answered_card_source(entry, chats))
+                  or (held or {}).get("_owner_reply_target") or reply_target(chats, reference, with_source=live_source))
+    ref = entry.get("origin_message_ref")
+    owner_row = held if isinstance(ref, dict) and ref.get("row_sha256") else None
+    accepted = ref.get("ts") if isinstance(ref, dict) and ref.get("row_sha256") and ref.get("client_message_id") == entry.get("client_message_id") else None
+    if isinstance(fallback := entry.get("work_reply_fallback"), dict) and fallback:
+        from ouroboros.work_reply import append_fallback_context
+        append_fallback_context(messages, fallback, reply_target=target, reply_reference=entry.get("reply_reference"))
+
+    fact = "" if card_files else attachment_delivery_block(entry.get("attachment_manifest"))  # its frame names them
+    _loop()._record_owner_directive(
+        owner_ctx, source=source,
+        content=living["content"] if living else dmsg if fact else _owner_content(entry, drive_root, task_id),
+        words=None if living else dmsg,
+        msg_id=str(entry.get("msg_id") or ""),
+        # Keep the physical identity, the card fields and the writer's typed kind apart from the mailbox delivery id.
+        origin={**_arrival(held or {"ts": accepted}, entry.get("ts"), held=bool(held)), "client_message_id": entry.get("client_message_id"),
+                "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"), **accepted_answer_stamp(living, retained=True),
+                "mail_kind": mailbox_mail_kind(entry, living, source=source), **copy_fields(entry)},
+        reply_to=target or accepted_work_card(held.get("reply_to") if held else reference) or None,
+        attachments=living.get("attachments") or (((held or {}).get("attachments")
+                    or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
+    )
+    with acquisition_budget(0) if live_source else nullcontext():
+        append_reply_source(messages, owner_ctx, target, chats, owner_row=owner_row, owner=True)  # in the corpus now
+    wordless = bool(fact and not model_msg)
+    pos = _append_owner_mail_input(messages, owner_ctx, entry, owner_content, fact, wordless=wordless)
+    stamp_input(owner_ctx, messages[pos], held, addressed=True)
+    _note_owner_contribution(owner_ctx, messages[pos], "mailbox_input", attachment_facts, owner_words=not wordless)
+    if source == OWNER_PRESS:
+        mark_press_arrival(owner_ctx, messages[pos])
+    return pos
+
+
 def _drain_incoming_messages(
     messages: List[Dict[str, Any]],
     incoming_messages: queue.Queue,
@@ -190,7 +239,7 @@ def _drain_incoming_messages(
     arrivals: List[int] = []  # positions of my human's rows this drain delivered (typed, never merged)
     from ouroboros.answer_facts import mark_press_arrival
     from ouroboros.loop_messages import owner_input_revision
-    from ouroboros.owner_held_state import input_standings, read_restored_rows, stamp_input
+    from ouroboros.owner_held_state import input_standings, read_restored_rows, settle_carried_files, stamp_input
 
     recovering = bool(getattr(owner_ctx, "_restore_accepted_owner_mail", False))
     revision = owner_input_revision(owner_ctx) if recovering else None
@@ -289,7 +338,8 @@ def _drain_incoming_messages(
 
                         stage_live_letter(owner_ctx, entry)  # a finish holds only for one it owes (``owed_letter``)
                         continue  # only an addressed physical request may get this letter; no transcript ACK here
-                    append_reply_source(messages, owner_ctx, *addressed_target(owner_ctx, drive_root, note.get("reply_reference")))
+                    with acquisition_budget(0) if note.get("row_address") else nullcontext():
+                        append_reply_source(messages, owner_ctx, *addressed_target(owner_ctx, drive_root, note.get("reply_reference")))
                     controls["agent_note"] = True  # a fresh signed input earns consideration, not owner authority
                 arrival = entry.get("place_arrival") if isinstance(entry.get("place_arrival"), dict) else {}
                 if provenance == "place_event":
@@ -329,7 +379,6 @@ def _drain_incoming_messages(
             from ouroboros.answer_facts import (OWNER_CARD_INPUT, accepted_answer_stamp, card_input,
                                                 submission_evidence_lines)
             from ouroboros.owner_words import OWNER_PRESS
-            from ouroboros.safety_evidence import mailbox_mail_kind
             living = card_input(entry, getattr(owner_ctx, "budget_drive_root", None) or drive_root)
             if kind in (KIND_QUIZ_CLOSED, KIND_CARD_INPUT):
                 if kind == KIND_CARD_INPUT and living.get("source") == OWNER_CARD_INPUT:
@@ -374,64 +423,11 @@ def _drain_incoming_messages(
                     mark_press_arrival(owner_ctx, messages[-1])
                 ack_content(entry)
                 continue
-            chats = str(getattr(owner_ctx, "budget_drive_root", "") or "") or drive_root  # the room's rows
-            model_msg, card_files = dmsg, False
-            if entry.get("late_answer") is not None:
-                from ouroboros.owner_quiz import late_answer_model_text, late_answer_ref, resolved_late_quiz
-                from ouroboros.server_owner_routing import mailbox_attachment_note
-
-                model_msg = late_answer_model_text(chats, entry.get("late_answer"), dmsg)
-                # A readable card's frame names a Reply's files and why any never arrived; where this work reads the
-                # staged ones is the letter's typed manifest, through the owner-mail renderer.
-                late = late_answer_ref(entry.get("late_answer"))
-                if card_files := bool(late) and resolved_late_quiz(chats, late).get("state") == "answered":
-                    model_msg += mailbox_attachment_note(entry)
-            elif entry.get("card_press") is not None:  # a press on a finished author's card: its card frame
-                from ouroboros.gateway.card_decision import card_press_model_text
-
-                model_msg = card_press_model_text(chats, entry.get("card_press"), dmsg)
-            attachment_facts = {}
-            owner_content = _owner_content({**entry, "text": model_msg}, drive_root, task_id,
-                                           attachment_facts=attachment_facts)
-            from ouroboros.answer_facts import accepted_answer_stamp, row_source
-            from ouroboros.delegated_owner_projection import copy_fields
-            from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, reply_target
-
-            held = _stamp_row(owner_ctx, entry)  # the chat row is held first: its corpus row names the same room and time
-            source = living.get("source") or row_source(entry, "owner_mailbox", chats)
-            target = (living.get("reply_to") or answered_card_reply(*answered_card_source(entry, chats))
-                      or (held or {}).get("_owner_reply_target")
-                      or reply_target(chats, entry.get("reply_reference")))
-            ref = entry.get("origin_message_ref")
-            owner_row = held if isinstance(ref, dict) and ref.get("row_sha256") else None
-            accepted = ref.get("ts") if isinstance(ref, dict) and ref.get("row_sha256") and ref.get("client_message_id") == entry.get("client_message_id") else None
-            if isinstance(fallback := entry.get("work_reply_fallback"), dict) and fallback:
-                from ouroboros.work_reply import append_fallback_context
-                append_fallback_context(messages, fallback, reply_target=target, reply_reference=entry.get("reply_reference"))
-            from ouroboros.chat_uploads import attachment_delivery_block, delivery_manifest_refs
-
-            fact = "" if card_files else attachment_delivery_block(entry.get("attachment_manifest"))  # its frame names them
-            _loop()._record_owner_directive(
-                owner_ctx, source=source,
-                content=living["content"] if living else dmsg if fact else _owner_content(entry, drive_root, task_id),
-                words=None if living else dmsg,
-                msg_id=str(entry.get("msg_id") or ""),
-                # Keep the physical identity, the card fields and the writer's typed kind apart from the mailbox delivery id.
-                origin={**_arrival(held or {"ts": accepted}, entry.get("ts"), held=bool(held)), "client_message_id": entry.get("client_message_id"),
-                        "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"), **accepted_answer_stamp(living, retained=True),
-                        "mail_kind": mailbox_mail_kind(entry, living, source=source), **copy_fields(entry)},
-                reply_to=target or accepted_work_card(held.get("reply_to") if held else entry.get("reply_reference")) or None,
-                attachments=living.get("attachments") or (((held or {}).get("attachments")
-                            or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
-            )
-            append_reply_source(messages, owner_ctx, target, chats, owner_row=owner_row, owner=True)  # in the corpus now
-            arrivals.append(_append_owner_mail_input(messages, owner_ctx, entry, owner_content, fact, wordless=bool(fact and not model_msg)))
-            stamp_input(owner_ctx, messages[arrivals[-1]], held, addressed=True)
-            _note_owner_contribution(owner_ctx, messages[arrivals[-1]], "mailbox_input", attachment_facts, owner_words=not bool(fact and not model_msg))
-            if source == OWNER_PRESS:
-                mark_press_arrival(owner_ctx, messages[arrivals[-1]])
+            pos = _append_mail_dialogue(messages, owner_ctx, drive_root, task_id, entry, living)
+            if pos is not None:
+                arrivals.append(pos)
             ack_content(entry)
-            if event_queue is not None:
+            if pos is not None and event_queue is not None:
                 try:
                     event_queue.put_nowait({"type": "owner_message_injected", "task_id": task_id, "text": dmsg})
                 except Exception:
@@ -445,6 +441,8 @@ def _drain_incoming_messages(
         from ouroboros.return_facts import place_before_words
         place_before_words(owner_ctx, messages, start, before_rows)
     if owner_ctx is not None:  # the catch-up of the host's carriage at receipt: every live member below, each row once
+        if settle_carried_files(owner_ctx, messages):  # files words shown earlier left pending behind a held writer
+            controls["agent_note"] = controls["files_decided"] = True  # no new words; read before any final or stop
         from ouroboros.owner_relay import carry_to_members
         grown = len(getattr(owner_ctx, "_owner_directives", None) or []) > before_rows
         carry_to_members(owner_ctx, delivered=delivered or grown)

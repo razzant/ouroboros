@@ -943,7 +943,8 @@ def test_history_sized_steps_stay_off_the_cancel_sweep(quiet_tick, monkeypatch):
     done: list = []
     _quiet_reconcile_steps(monkeypatch, sm, done)
     monkeypatch.setattr("supervisor.task_lifecycle.sweep_cancel_intents", lambda: done.append(("cancel", "")) or {})
-    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda root: done.append(("delivery", "")))
+    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries",
+                        lambda root, *, may_send: done.append(("delivery", "")))
     monkeypatch.setattr(sm, "_reconcile_abandoned_usage", lambda root: done.append(("usage", "")))
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
     monkeypatch.setattr(sm, "_CANCEL_INTENT_SWEEP_LOCK", threading.Lock())

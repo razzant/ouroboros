@@ -1422,6 +1422,122 @@ test('docking-box geometry and changed text settle descendants before paint, wit
     assert.equal(thumb.style.left, '180px', 'already queued deliveries after destroy cannot write');
 });
 
+/* Main keeps its box behind another page (style.css), so its return resizes no docking box, while its composer comes
+   back from no box at all. The switch's own microtask (layout.js onPageActivated) fits the closed line before the
+   browser lays it out; the row's own observer still waits a frame for every ordinary resize. */
+test('Main\'s return fits the closed names in its switch\'s microtask, without a frame; a Project panel hears none', () => {
+    const sizes = [], classes = [], frames = new Map();
+    let nextFrame = 0;
+    const recorder = (list) => class {
+        constructor(callback) { this.callback = callback; this.nodes = []; list.push(this); }
+        observe(node, options) { this.nodes.push(node); this.options = options; }
+        disconnect() { this.disconnected = true; }
+    };
+    const engine = (mutations) => ({
+        ...hoverWindow(false), ResizeObserver: recorder(sizes), MutationObserver: recorder(mutations),
+        requestAnimationFrame(callback) { frames.set(++nextFrame, callback); return nextFrame; },
+        cancelAnimationFrame(id) { frames.delete(id); },
+    });
+    const m = mountPair({ win: engine(classes), withBox: true, boxClass: 'page active' });
+    const returns = classes.find((observer) => observer.nodes.includes(m.box));
+    assert.deepEqual(returns?.options, { attributes: true, attributeFilter: ['class'] }, 'Main\'s own class, nothing under it');
+    assert.equal(classes.length, 2, 'beside the row\'s words, only the page');
+    const deliver = () => returns.callback([{ type: 'attributes', attributeName: 'class', target: m.box }]);
+    // Settings opens: Main keeps its box and its composer has none. Another class while away is no return either.
+    m.box.classList.remove('active');
+    deliver();
+    m.box.classList.add('chat-idle');
+    deliver();
+    assert.equal(m.row.dataset.ownerCompact, undefined);
+    // Back where the closed line would wrap: nothing resized Main's box, so only the switch's microtask can fit it.
+    m.effortEl.getBoundingClientRect = () => ({ top: 40, bottom: 72, width: 130 });
+    m.box.classList.add('active');
+    deliver();
+    assert.equal(m.row.dataset.ownerCompact, 'true', 'fitted before the first frame');
+    assert.equal(frames.size, 0, 'no frame waited for');
+    // A commit of Main while shown is no return; what changes then is the row's own observer's, a frame later.
+    m.effortEl.getBoundingClientRect = () => ({ top: 0, bottom: 32, width: 130 });
+    m.box.classList.remove('active');
+    m.box.classList.add('active');
+    deliver();
+    assert.equal(m.row.dataset.ownerCompact, 'true');
+    sizes.filter((observer) => observer.nodes.includes(m.row)).forEach((observer) => observer.callback());
+    assert.ok(frames.size > 0, 'an ordinary resize still fits in a frame');
+    for (const [id, callback] of [...frames]) { frames.delete(id); callback(); }
+    assert.equal(m.row.dataset.ownerCompact, undefined, 'names return when room returns');
+    // Destroy releases the page's observer, and a return it had already queued fits nothing.
+    m.box.classList.remove('active');
+    deliver();
+    m.effortEl.getBoundingClientRect = () => ({ top: 40, bottom: 72, width: 130 });
+    m.box.classList.add('active');
+    m.controls.destroy();
+    assert.equal(returns.disconnected, true);
+    deliver();
+    assert.equal(m.row.dataset.ownerCompact, undefined);
+    // A Project's panel is never shown by .active, so its class has no observer.
+    const panelClasses = [];
+    const panel = mountPair({ win: engine(panelClasses), withBox: true, boxClass: 'chat-instance-panel' });
+    assert.equal(panelClasses.some((observer) => observer.nodes.includes(panel.box)), false);
+    panel.controls.destroy();
+});
+
+/* Context left open beside the others while the keyboard took Main to Settings; the press that brings Main back
+   closes it while its row has no box, so no transition runs and only the collapse's fallback (capsule.js COLLAPSE_MS)
+   would end it and let the names fit. The return snaps that collapse and fits the closed line in the switch's
+   microtask; a strip still open keeps its place, and a collapse in sight runs to its own end. */
+test('a strip the return press closed while Main had no box snaps on the return, and the closed line fits at once', async () => {
+    const sizes = [], classes = [];
+    let requests = 0;
+    const recorder = (list) => class {
+        constructor(callback) { this.callback = callback; this.nodes = []; list.push(this); }
+        observe(node) { this.nodes.push(node); }
+        disconnect() {}
+    };
+    const win = { ...hoverWindow(false), ResizeObserver: recorder(sizes), MutationObserver: recorder(classes),
+        requestAnimationFrame() { requests += 1; return requests; }, cancelAnimationFrame() {} };
+    const m = mountPair({ win, withBox: true, boxClass: 'page active' });
+    const context = m.controls.context.capsule;
+    const returns = classes.find((observer) => observer.nodes.includes(m.box));
+    const deliver = () => returns.callback([{ type: 'attributes', attributeName: 'class', target: m.box }]);
+    const away = () => { m.box.classList.remove('active'); deliver(); };
+    const back = () => { m.box.classList.add('active'); deliver(); };
+    // Open beside the others on a wide row (the stub row is not laid out, so its fit is said here).
+    const openInline = async () => { await m.press(m.contextHead); m.contextEl.dataset.fit = 'inline'; };
+    const wraps = (yes) => { m.effortEl.getBoundingClientRect = () => ({ top: yes ? 40 : 0, bottom: yes ? 72 : 32, width: 130 }); };
+    const body = m.contextEl.querySelector('.chat-capsule-body');
+    try {
+        await openInline();
+        away();
+        m.docDown(new ElementStub('div', m.doc));
+        assert.equal(context.isOpen(), false, 'the return press closes it');
+        assert.equal(context.isSettled(), false, 'collapsing, with nothing to animate');
+        wraps(true);  // Main is back narrower: the closed line would wrap
+        const asked = requests;
+        back();
+        assert.equal(context.isSettled(), true, 'the collapse snapped in the switch\'s microtask');
+        assert.equal(m.row.dataset.ownerCompact, 'true', 'and the names fitted before the first frame');
+        assert.equal(requests, asked, 'no frame asked for');
+
+        wraps(false);
+        await openInline();
+        away();
+        back();
+        assert.equal(context.isOpen(), true, 'a strip still open keeps its place');
+        assert.equal(m.contextHead.getAttribute('aria-expanded'), 'true');
+
+        // In sight, neither a resize of the page nor a class that brings nothing back cuts a collapse short.
+        m.docDown(new ElementStub('div', m.doc));
+        sizes.find((observer) => observer.nodes.includes(m.box)).callback();
+        m.box.classList.add('chat-idle');
+        deliver();
+        assert.equal(context.isSettled(), false, 'still collapsing');
+        for (const fn of body.listeners.get('transitionend')) fn({ target: body, propertyName: 'max-width' });
+        assert.equal(context.isSettled(), true, 'its own transition ends it');
+    } finally {
+        m.controls.destroy();
+    }
+});
+
 /* The refit of a wrapped row shrinks the composer that chat.js observes higher in the tree. Inside ResizeObserver
    delivery that is a resize of a box the pass cannot deliver (WebKit: "loop completed with undelivered notifications"),
    so the observer only schedules and the fit runs in a frame; a window resize, which precedes layout, fits at once. */

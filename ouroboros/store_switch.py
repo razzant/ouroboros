@@ -1070,7 +1070,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     """The seam at the restart exit. ``cleanup`` is ``server._emergency_process_cleanup``'s
     census: ``worker_exits`` the pool's kill census (``supervisor.workers.last_worker_exit_census``),
     ``live_children`` the handles still alive after it, ``owned_stop`` ``stop_owned_work``'s
-    outcome. Missing or unconfirmed stops and display, telemetry or alarm passes still accessing the
+    outcome. Missing or unconfirmed stops and supervisor (including progress), delivery, display, telemetry or alarm passes still accessing the
     stores past their grace block handoff without another wait. The door owner's bounded Git runs as this
     exit's own finalization (``shell_process.exit_finalization``); Panic still ends it. Never raises."""
     root = pathlib.Path(root)
@@ -1085,6 +1085,8 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         ("display_pass_alive", bool(facts.get("display_pass_alive"))),
         ("telemetry_pass_alive", bool(facts.get("telemetry_pass_alive"))),
         ("consciousness_pass_alive", bool(facts.get("consciousness_pass_alive"))),
+        ("supervisor_alive", bool(facts.get("supervisor_alive"))),
+        ("terminal_delivery_replay_alive", bool(facts.get("terminal_delivery_replay_alive"))),
     ) if blocked]
     from supervisor.state_initialization import hand_off_runtime_reset
 

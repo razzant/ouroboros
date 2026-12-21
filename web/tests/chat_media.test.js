@@ -638,6 +638,11 @@ test('releasing one history subtree stops only its player and leaves another pag
 
 test('live gallery items adopt separate history identities and older photos do not join the newer tail', () => {
     const fx = fixture();
+    // History stamps a tile in place and finds its enclosing gallery through Element.closest().
+    Object.defineProperty(NodeStub.prototype, 'closest', { configurable: true, value(selector) {
+        for (let node = this; node; node = node.parentNode) if (node.matches(selector)) return node;
+        return null;
+    } });
     try {
         const seen = new Set();
         const delivery = fx.controller.wireDeliveries({
@@ -650,17 +655,19 @@ test('live gallery items adopt separate history identities and older photos do n
         });
         const photo = (seconds) => ({ type: 'photo', role: 'assistant', task_id: 'gallery',
             image_base64: 'aGVsbG8=', mime: 'image/png', ts: `2026-09-12T12:00:0${seconds}Z` });
+        const address = (seconds) => `row:1@${photo(seconds).ts}#album-${seconds}`;
         delivery.appendMediaBubble(photo(2));
         delivery.appendMediaBubble(photo(3));
         const newerWrapper = fx.inserted[0];
         const originalItems = newerWrapper.querySelectorAll('.chat-gallery-item');
         assert.equal(originalItems.length, 2);
         for (const seconds of [2, 3]) assert.equal(delivery.appendMediaBubble({
-            ...photo(seconds), history_id: `chat:${seconds}`,
+            ...photo(seconds), history_id: `chat:${seconds}`, row_address: address(seconds),
             history_position: { source: 'chat:rotation-1', offset: seconds * 100 },
         }), false);
         assert.deepEqual(newerWrapper.querySelectorAll('.chat-gallery-item'), originalItems);
-        assert.deepEqual(originalItems.map((item) => item.dataset.historyId), ['chat:2', 'chat:3']);
+        assert.deepEqual(originalItems.map(({ dataset }) => [dataset.historyId, dataset.rowAddress, dataset.historySource, dataset.historyOffset]),
+            [2, 3].map(seconds => [`chat:${seconds}`, address(seconds), 'chat:rotation-1', String(seconds * 100)]));
         assert.equal(newerWrapper.dataset.historyId, undefined, 'physical IDs belong to items, not their shared gallery');
         seen.clear(); // The live-key FIFO can expire while this page stays mounted.
         for (const seconds of [2, 3]) assert.equal(delivery.appendMediaBubble({
@@ -675,6 +682,7 @@ test('live gallery items adopt separate history identities and older photos do n
         assert.equal(newerWrapper.parentNode, globalThis.document.body);
         assert.deepEqual(newerWrapper.querySelectorAll('.chat-gallery-item'), originalItems);
     } finally {
+        delete NodeStub.prototype.closest;
         fx.controller.destroy();
         fx.restore();
     }

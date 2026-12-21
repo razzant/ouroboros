@@ -352,7 +352,7 @@ class ToolRegistry:
         "recent_tasks",
         "query_code", "query_data", "review", "review_change", "search", "secret_hitl", "services", "shell", "skill_exec",
         "skill_publish", "skill_preflight", "skill_source_tools", "subagent_integration", "task_retention", "task_tree",
-        "tool_discovery", "vcs_read", "verify", "vision",
+        "tool_discovery", "vcs_read", "verify", "video_tools", "vision",
     ]
 
     def _load_modules(self) -> _ToolCatalog:

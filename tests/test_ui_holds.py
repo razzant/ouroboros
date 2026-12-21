@@ -73,7 +73,9 @@ def test_a_card_published_in_another_room_is_named_there(tmp_path, client, rows)
     from ouroboros.card_store import record_publication
 
     card = _app_card(tmp_path, chat_id=7)
-    record_publication(tmp_path, card["card_id"], 42)
+    row = {"ts": card["created_at"], "chat_id": 42, "direction": "out", "type": "card",
+           "card": {"card_id": card["card_id"]}, "text": card["fallback_text"]}
+    assert record_publication(tmp_path, card["card_id"], 42, row=row)
     client.post("/api/ui/holds", json={"holds": [{"key": f"app:{card['card_id']}", "rev": card["app"]["sha256"]}]})
     assert [chat_id for chat_id, _text, _kw in rows] == [42], "the room the card was published in, not its origin"
 

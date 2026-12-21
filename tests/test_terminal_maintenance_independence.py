@@ -59,7 +59,8 @@ def test_each_blocked_duty_leaves_the_other_four_runnable(subtests, tmp_path, mo
 
             monkeypatch.setattr(sm, "threading", SimpleNamespace(Thread=tracked))
             monkeypatch.setattr("supervisor.task_lifecycle.sweep_cancel_intents", lambda: run("cancel"))
-            monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda _root: run("delivery"))
+            monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries",
+                                lambda _root, *, may_send: run("delivery"))
 
             async def questions(_root):
                 run("questions")

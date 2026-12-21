@@ -167,10 +167,13 @@ def test_the_next_answer_to_a_live_head_of_the_same_asker_arrives_as_mail_withou
     assert _intake(root, monkeypatch, bridge) == []
     [entry] = drain_owner_entries(root, "head-1", set())
     assert (entry["late_answer"]["task_id"], entry["text"]) == (ASKER, "2. postgres")
-    owner_ctx = SimpleNamespace()
+    # A worker's context names its canonical root; only there can the letter's accepted row be checked.
+    owner_ctx = SimpleNamespace(drive_root=root)
     messages = [{"role": "user", "content": "the first late answer"}]
     _drain_incoming_messages(messages, queue_mod.Queue(), root, "head-1", None, set(), owner_ctx=owner_ctx)
     delivered = json.dumps(messages[1:], ensure_ascii=False)
+    assert "canonical source could not be verified" not in delivered
+    assert owner_ctx.last_owner_delivery["text"] == "2. postgres", "the verified accepted row, not unverified mail"
     assert LATE_HEAD.format(ASKER) in delivered and (
         f"The owner pressed option 2 and wrote no words. The label «postgres» is the text of task {ASKER}") in delivered
     assert NOTE not in delivered and "[ASKER_NOTES]" not in delivered

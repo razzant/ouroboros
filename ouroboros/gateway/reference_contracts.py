@@ -92,6 +92,7 @@ class ChatReplyReference(TypedDict, total=False):
 
 class ChatReferenceFields(TypedDict, total=False):
     row_address: str
+    pending_row: str  # instead of row_address while the row waits for its write: a name, never an address (``chat_row_saved``)
     row_client_message_id: str  # a row's own saved name (outgoing or host-fact ingress); never the owner's submission id
     reply_author_label: str  # whom a Reply to this row names: You, Ouroboros, System or the recorded speaker
     reply_author_default: Literal[True]  # host-derived role label; an equal supplied name is literal

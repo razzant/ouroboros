@@ -868,18 +868,20 @@ def test_activity_retry_uses_only_the_remaining_consumer_time(tmp_path, monkeypa
 
 
 def test_an_unserved_activity_is_withdrawn_and_counted_once_for_silence(tmp_path, monkeypatch):
+    from supervisor import events_worker_reports
+
     bus = _server_bus(monkeypatch)
     delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
     with monkeypatch.context() as producer:
         producer.setattr("ouroboros.utils.utc_now_iso", lambda: "1970-01-01T00:20:34Z")
         _publish(_body(tmp_path), *_steps(1, 2), after=0)
     assert bus.pending_idle_inputs() == {"child"}
-    monkeypatch.setattr(events_chat_delivery, "time", SimpleNamespace(monotonic=time.monotonic, time=lambda: 4_321.0))
-    refusals = _busy_rooms(monkeypatch, 2)
-    assert _drain(bus, delivery) is False and (bus.qsize(), live, refusals) == (0, [], [0])
-    assert bus.pending_idle_inputs() == set() and bus.delivered_activity("child", "run-1") == []
-    assert delivery.RUNNING["child"]["last_progress_at"] == 1234
-    monkeypatch.setattr(events_chat_delivery, "time", time)
+    with monkeypatch.context() as contended:
+        contended.setattr(events_worker_reports, "time", SimpleNamespace(time=lambda: 4_321.0))
+        refusals = _busy_rooms(contended, 2)
+        assert _drain(bus, delivery) is False and (bus.qsize(), live, refusals) == (0, [], [0])
+        assert bus.pending_idle_inputs() == set() and bus.delivered_activity("child", "run-1") == []
+        assert delivery.RUNNING["child"]["last_progress_at"] == 1234
     delegate_activity.reset_process_memo()
     delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
     assert _drain(bus, delivery) is False and _shown(live) == [(0, 2)]

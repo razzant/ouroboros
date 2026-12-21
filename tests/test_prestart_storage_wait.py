@@ -1157,6 +1157,7 @@ def test_a_pooled_worker_judges_a_fresh_turn_at_the_spent_budget_before_its_cont
 
     from ouroboros.agent import OuroborosAgent
     from ouroboros.host_notice import STEPS
+    from ouroboros.task_finalization import UNREGISTERED_FINAL_DELIVERY
     from ouroboros.task_results import load_task_result
     from supervisor import state
     from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
@@ -1184,6 +1185,7 @@ def test_a_pooled_worker_judges_a_fresh_turn_at_the_spent_budget_before_its_cont
     _spend(lane.root, 5.0)  # $5 known: the $5 limit is spent, the $7 one is not
     asked, read = [], state.budget_remaining
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: asked.append(a) or read(*a, **k))
+    lane.task.pop("_attempt")  # fresh ingress has no worker ordinal until admission assigns one
     ran = lane.run(_carrier_agent(lane, repo))
     assert asked == [], "the gate's one read is the question's own"
     assert [(model, thread) for model, thread, _q in tariffs.reads] == (
@@ -1199,6 +1201,9 @@ def test_a_pooled_worker_judges_a_fresh_turn_at_the_spent_budget_before_its_cont
     finals = [event for event in lane.events if event.get("type") == "send_message" and event.get("task_id") == "S"]
     assert [(final["text"], final["system_type"], final["progress_meta"]["notice"]["step"]) for final in finals] == [
         ("The total budget is spent, so this turn did not start.", "task_not_started", "raise_total_budget")]
+    [final] = finals
+    assert stored["task_attempt"] == final["task_attempt"] == 0  # first direct attempt, not its queue ordinal
+    assert stored[UNREGISTERED_FINAL_DELIVERY] == {"task_attempt": 0, "delivery_id": final["delivery_id"]}
     [done] = [event for event in lane.events if event.get("type") == "task_done"]
     assert (done["task_id"], done["status"], done["reason_code"], done["worker_id"]) == (
         "S", "failed", "budget_exhausted", lane.spare.wid)

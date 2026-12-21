@@ -544,8 +544,8 @@ def test_the_public_log_and_task_event_readers_hand_clients_the_whole_thread(tmp
     assert ds.thread_references(ds.decode(_stored(tmp_path, receipt.seq))["transport"]["conversation"])  # by reference
 
     assert [served for _line, served in logs._dialogue_tail(tmp_path, "chat", 10, None, lambda _row: True)] == [row]
-    delta = _TaskEventFollower(tmp_path, row["task_id"])._read_dialogue_delta(tmp_path, "chat")
-    assert [served for served, _line in delta] == [row]
+    delta = _TaskEventFollower(tmp_path, row["task_id"])._read_dialogue_delta(tmp_path, "chat", None)  # no cut: to the live end
+    assert [served for served, _line, _seq in delta] == [row]
 
 
 @pytest.mark.parametrize("seals", ["reply", "reply_and_old_finish", "crossing"],

@@ -138,6 +138,22 @@ export function onLayoutChange(handler, { w = win() } = {}) {
     return () => w.removeEventListener('ouro:layout-changed', listener);
 }
 
+/** Main keeps its box behind other pages, but its header and composer lose theirs. Fit them when `commitPage`
+ * activates the page: the class mutation arrives after the synchronous switch and before resize delivery and paint.
+ * A Project panel has no such switch. Returns the disposer. */
+export function onPageActivated(page, handler, { w = page?.ownerDocument?.defaultView ?? win() } = {}) {
+    const Observer = w?.MutationObserver;
+    if (typeof Observer !== 'function' || !page?.classList?.contains?.('page')) return () => {};
+    let active = page.classList.contains('active');
+    const observer = new Observer(() => {
+        const was = active;
+        active = page.classList.contains('active');
+        if (active && !was) handler();
+    });
+    observer.observe(page, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+}
+
 /** Does a section (Settings, the Dashboard) hold its list beside the open page? The sheets draw that from a 40rem box
  * with a container query (ui.css `@container sectionplace`), and the section's module asks here before it treats a page
  * as standing beside the list. An engine without container queries (WebKit before 16, Chromium before 105) draws one

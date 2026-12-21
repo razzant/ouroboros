@@ -14,9 +14,10 @@ import time
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
-from ouroboros.server_process import DATA_DIR, _restart_requested, _supervisor_stop, log
-from ouroboros import display_projections, host_notice
+from ouroboros.server_process import DATA_DIR, _exit_signalled, _restart_requested, _supervisor_stop, log
+from ouroboros import custody_owed, display_projections, host_notice, owned_shutdown, server_control
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
+from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage as _reconcile_abandoned_usage
 from ouroboros.utils import utc_now_iso
 from supervisor import schedule_watch
 
@@ -161,8 +162,12 @@ def queue_owned_task_ids() -> frozenset:
 def _stop_requested(stop_event: Any = None) -> bool:
     """Closed generation, stop or restart: no mutation or daemon start afterward.
     The per-generation token also keeps an old off-loop pass from writing."""
-    return bool(_restart_requested.is_set() or _supervisor_stop.is_set()
+    return bool(_restart_requested.is_set() or _supervisor_stop.is_set() or _exit_signalled.is_set()
                 or (stop_event is not None and stop_event.is_set()))
+
+
+def _serving_generation(stop_event: Any) -> bool:
+    return not (_stop_requested(stop_event) or owned_shutdown.stop_begun() or server_control.panic_termination_requested())
 
 
 def _live_task_ids() -> set:
@@ -186,14 +191,20 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
                 log.info("Cancel-intent watchdog custody outcomes: %s", custody)
             close_abandoned_helpers()  # discovery only, after the watchdog: the next sweep settles what it requests
         elif step == "terminal_delivery_replay":
-            from ouroboros import custody_owed
             from ouroboros.dialogue_retry import drain, _requested
+            from supervisor.events_chat_delivery import held_delivery_pass
             from supervisor.terminal_delivery import replay_pending_deliveries
+            serving = lambda: _serving_generation(stop_event)  # noqa: E731
+            continue_held = held_delivery_pass(drive_root, may_send=serving)
             _requested.clear()
             _DELIVERY_WAKE.clear()
-            drain()
-            custody_owed.drain()  # local custody facts this server process knows but could not write yet
-            replay_pending_deliveries(drive_root)
+            # Give each ready fence one early look, before the next retained write.
+            # The last step is the one registry-wide replay; all four stop starting work at generation close.
+            for run in (continue_held, lambda: drain(may_continue=serving, after_progress=continue_held),
+                        custody_owed.drain, lambda: replay_pending_deliveries(drive_root, may_send=serving)):
+                if not serving():
+                    break
+                run()
         elif step == "question_delivery_replay":
             import asyncio
             from ouroboros.gateway.task_decision import recover_question_deliveries
@@ -259,13 +270,6 @@ def _run_schedule_duty(stop_event: Any, latch: Any) -> None:
             _step_failed("schedule_admission")
     finally:
         latch.release()
-
-
-def _reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
-    """Compatibility seam for the existing terminal-maintenance duty."""
-    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
-
-    reconcile_abandoned_usage(drive_root)
 
 
 # Memory-only failure streaks per periodic step: WARNING with traceback on failures
@@ -363,16 +367,10 @@ def _periodic_supervisor_maintenance(
         return
     now = time.time()
     from supervisor import queue, schedule_time
-    from ouroboros import custody_owed
     from ouroboros.dialogue_retry import bind_wake
 
     bind_wake(_DELIVERY_WAKE.set)
     custody_owed.bind_wake(_DELIVERY_WAKE.set)
-    if (now - _LAST_CANCEL_INTENT_SWEEP[0] <= BODY_MAINTENANCE_INTERVAL_SEC
-            and _DELIVERY_WAKE.is_set() and _DELIVERY_SWEEP_LOCK.acquire(blocking=False)):
-        _DELIVERY_WAKE.clear()
-        _start_maintenance_thread(_DELIVERY_SWEEP_LOCK, "terminal_delivery_replay", _run_terminal_duty,
-                                  (pathlib.Path(DATA_DIR), "terminal_delivery_replay", _DELIVERY_SWEEP_LOCK, stop_event))
     if now - _LAST_CANCEL_INTENT_SWEEP[0] > BODY_MAINTENANCE_INTERVAL_SEC:
         # One existing cadence, independent single-flight operations: its stamp
         # advances on dispatch, never on a slow duty's completion.
@@ -398,6 +396,9 @@ def _periodic_supervisor_maintenance(
                                           (pathlib.Path(DATA_DIR), duty.name, duty.latch, stop_event))
             else:
                 _duty_busy(duty.latch, BODY_MAINTENANCE_INTERVAL_SEC)
+    elif _DELIVERY_WAKE.is_set() and _DELIVERY_SWEEP_LOCK.acquire(blocking=False):
+        _start_maintenance_thread(_DELIVERY_SWEEP_LOCK, "terminal_delivery_replay", _run_terminal_duty,
+                                  (pathlib.Path(DATA_DIR), "terminal_delivery_replay", _DELIVERY_SWEEP_LOCK, stop_event))
     try:  # once a remote session holds a permission, it renews on its own light rhythm, never behind a transfer
         from ouroboros.remote_deadline import ensure_renewer
         ensure_renewer()  # a listing of the live records' index each tick, never the sessions' history
@@ -598,12 +599,10 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) 
     from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
     from ouroboros.delegate_custody_reconcile import prepare_periodic_pause_claim_guard
-    from ouroboros.owned_shutdown import stop_begun
-    from ouroboros.server_control import panic_termination_requested
 
     # Restart grace and Panic make this sweep attach-only before the stop events. Only the sweep replays ended
     # owners' starts; it observes live/paused owners. Recovery-only daemons wait for the next sweep (§9).
-    running = lambda: not (stop_begun() or panic_termination_requested() or _stop_requested(stop_event))  # noqa: E731
+    running = lambda: _serving_generation(stop_event)  # noqa: E731
     outcomes = reconcile_orphaned_runs(
         DATA_DIR, running_task_ids=running_task_ids,
         gateway_factory=lambda: ensure_owned_gateway(admission_wait_sec=0) if running() else read_owned_gateway(),

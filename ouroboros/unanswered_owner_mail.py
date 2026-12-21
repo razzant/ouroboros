@@ -122,7 +122,7 @@ def _answers_may_still_be_queued(task_id: str, may_send: Optional[bool] = None, 
         may_send = False if lane else producer_may_send(task_id)  # the lane is past the producer; else the queue lock
     if may_send:
         return True  # a live or unprovable producer may still send its answer
-    from supervisor import workers
+    from supervisor import progress_delivery, workers
 
     try:
         bus = workers.get_event_q(create=False)
@@ -132,8 +132,8 @@ def _answers_may_still_be_queued(task_id: str, may_send: Optional[bool] = None, 
         return False  # no bus was ever attached in this process: nothing was ever queued for a consumer here
     from supervisor.event_observation import answers_delivery_outstanding
 
-    outstanding = answers_delivery_outstanding(bus, task_id)
-    return True if outstanding is None else outstanding  # an unobservable membership is never an empty one
+    return (answers_delivery_outstanding(bus, task_id) is not False
+            or progress_delivery.awaiting_owner_answer(root, task_id))  # observe the bus before its local successor
 
 
 def unanswered_reason(result: Dict[str, Any], unread: bool, *, reply: bool = False) -> str:
@@ -311,6 +311,35 @@ def settle_after_receipt(ctx: Any, task_id: str, client_message_id: str, status:
                                          only={(str(client_message_id), address)}) or 0
 
 
+def _named_answer_debt(root, task_id):
+    """Preserve a named answer's possible coverage across handoff, without calling an unconfirmed word answered."""
+    from ouroboros.terminal_outbox import FIRST_SEND_UNCONFIRMED, _mapping_rows, _read_registry
+    from supervisor.progress_delivery import unconfirmed_owner_answers
+
+    local = unconfirmed_owner_answers(root, task_id)
+    data = _read_registry(root)
+    pending = _mapping_rows(data, "pending", strict=True).values()
+    uncertain = [row for row in _mapping_rows(data, "exhausted", strict=True).values()
+                 if isinstance(row, dict) and row.get("reason") == FIRST_SEND_UNCONFIRMED]
+    uncertain.extend(local)
+
+    def coverage(rows):
+        addresses = set()
+        for row in rows:
+            if not (isinstance(row, dict) and row.get("task_id") == task_id and row.get("role") != "system"
+                    and not row.get("is_progress") and row.get("system_type") in _LIVE_TEXT_KINDS and row.get("text")):
+                continue
+            meta = row.get("progress_meta")
+            if isinstance(meta, dict) and "answers_owner_rows" in meta:
+                stamp = meta["answers_owner_rows"]
+                if not isinstance(stamp, list):
+                    return None  # the producer could not bound which words this exact send answered
+                addresses.update(item for item in stamp if isinstance(item, str))
+        return addresses
+
+    return coverage(pending), coverage(uncertain)
+
+
 def _settle(root: pathlib.Path, task_id: str, bridge: Any, only: Optional[Iterable[tuple]],
             result: Optional[Dict[str, Any]], lane: bool, may_send: Optional[bool]) -> Optional[int]:
     from ouroboros.chat_annotations import ROUTING_RECEIPT_FIELDS, addressed_chat_annotations, append_chat_annotation
@@ -333,6 +362,7 @@ def _settle(root: pathlib.Path, task_id: str, bridge: Any, only: Optional[Iterab
         return 0
     may_write = not _answers_may_still_be_queued(task_id, may_send, root=root, lane=lane)
     moved, declined, owed = 0, False, False
+    named_debt = None
     annotated = addressed_chat_annotations(root, message_ids=ids)
     # A row whose first receipt was never written (the journal was busy when routing sent its live ack) stands
     # nowhere yet: the custody's keyed acceptance may open it, under the same compare, when nothing is there.
@@ -363,6 +393,11 @@ def _settle(root: pathlib.Path, task_id: str, bridge: Any, only: Optional[Iterab
             if stands:
                 continue  # its one answer to this Reply is saved, owed, or not provably absent
         else:
+            if named_debt is None:
+                try:
+                    named_debt = _named_answer_debt(root, task_id)
+                except (OSError, ValueError):
+                    named_debt = (None, set())  # a missing read is not absence of a named answer
             answers = _answer_witness(root, task_id, room, client_id, address)
             if answers is _UNKNOWN:
                 owed = True  # the store is busy now: the next pass reads it
@@ -373,6 +408,12 @@ def _settle(root: pathlib.Path, task_id: str, bridge: Any, only: Optional[Iterab
                 continue  # a saved text of this turn names this row (it wins over custody's unread)
             if answers["unstamped"]:
                 continue  # a saved text may have answered it despite a missing ACK; another pass adds no evidence
+            pending, uncertain = named_debt
+            if pending is None or address in pending:
+                owed = True
+                continue
+            if uncertain is None or address in uncertain:
+                continue  # a closed, unresolved first send is never a negative answering receipt
         if row is None:
             from supervisor.events_project_routing import _routing_project_address
 

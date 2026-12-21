@@ -31,7 +31,7 @@ def test_real_maintenance_recovers_unsent_phase_while_usage_duty_is_blocked(work
         monkeypatch.setattr(sm, name, threading.Lock())
     monkeypatch.setattr(workers, "get_event_q", lambda **kw: bus)
     monkeypatch.setattr("supervisor.task_lifecycle.sweep_cancel_intents", lambda: {})
-    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda *a: None)
+    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda _root, *, may_send: None)
     monkeypatch.setattr("ouroboros.pause_notices.reconcile_pause_notices", lambda *a, **kw: None)
     def held(_root):
         entered.set()

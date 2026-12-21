@@ -18,8 +18,8 @@ from ouroboros.deadline_utils import activity_now
 from ouroboros.terminal_time import captured_task_attempt
 from ouroboros.utils import atomic_write_json, utc_now_iso
 from ouroboros.outcomes import normalize_outcome_axes
-from supervisor.event_observation import source_epoch as _source_epoch
-from supervisor.events_chat_delivery import _bound_project_chat_id
+from supervisor.event_observation import HOST_NARRATION, source_epoch as _source_epoch
+from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +73,57 @@ def note_progress(evt: Dict[str, Any], meta: Dict[str, Any], *, now: float | Non
             return previous
         meta["last_progress_at"] = stamp
         return stamp
+
+
+def _stamp_root_progress(evt: dict, meta: dict, *, direct: bool) -> None:
+    """Keep a proved root's controls and, on its own direct narration only, its authorship."""
+    meta["cancelable"] = True
+    if (direct and meta.get("narration") is True and evt.get("role") != "system" and not evt.get(HOST_NARRATION)
+            and not any(meta.get(key) for key in ("delegation_role", "subagent_task_id", "parent_task_id"))):
+        meta["delegation_role"] = "root"
+
+
+def message_sender_facts(evt: dict, running: Any) -> tuple[dict, dict | None]:
+    """The producer's lineage, source clock and card action facts before routing a send."""
+    from ouroboros.subagent_messages import subagent_message_meta
+
+    task_id = str(evt.get("task_id") or "")
+    fields = evt.get("progress_meta")
+    fields = fields if isinstance(fields, dict) else None
+    active = running.get(task_id) if task_id and isinstance(running, dict) else None
+    task = active.get("task") if isinstance(active, dict) else None
+    task = task if isinstance(task, dict) else {}
+    if child := subagent_message_meta(task, task_id=task_id):
+        fields = {**child, **(fields or {})}
+    if not evt.get("is_progress"):
+        return task, fields
+
+    fields = dict(fields or {})
+    if type(attempt := evt.get("task_attempt")) is int and attempt >= 0:
+        fields["task_attempt"] = attempt  # the physical producer's stamp, not the current RUNNING attempt
+    if evt.get("_is_direct_chat") is True:
+        fields["_is_direct_chat"] = True
+    for key in ("root_task_id", "parent_task_id", "subagent_task_id", "delegation_role"):
+        if not fields.get(key) and (value := evt.get(key) or task.get(key)):
+            fields[key] = str(value)
+    if isinstance(active, dict):
+        if not evt.get(HOST_NARRATION):
+            note_progress(evt, active)  # #5612's single attempt/source-clock rule; never date liveness from receipt time
+        try:
+            from ouroboros.task_results import resolve_task_lineage
+
+            lineage = resolve_task_lineage(task_id, **{key: task.get(key) for key in (
+                "metadata", "root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")})
+            if lineage["is_root_task"]:
+                _stamp_root_progress(evt, fields, direct=fields.get("_is_direct_chat") is True or task.get("_is_direct_chat") is True)
+        except Exception:
+            log.debug("cancelable lineage resolution failed for %s", task_id, exc_info=True)
+    elif task_id and isinstance(running, dict):
+        from supervisor import workers
+
+        if workers.direct_chat_turn(task_id) is not None:
+            _stamp_root_progress(evt, fields, direct=True)
+    return task, fields
 
 
 def pending_heartbeat_rows(ctx: Any) -> list | tuple:
@@ -316,6 +367,13 @@ def _handle_update_progress_changed(evt: Dict[str, Any], ctx: Any) -> None:
     holds the windows, so it asks them to read the update status again. The record is the
     truth: the frame carries nothing else."""
     ctx.bridge.broadcast({"type": "update_progress_changed"})
+
+
+def _handle_chat_row_saved(evt: Dict[str, Any], ctx: Any) -> None:
+    """A worker's committed dialogue row was already shown; relay only its address to the windows."""
+    from ouroboros.gateway.chat_receipts import broadcast_saved
+
+    broadcast_saved(ctx.DRIVE_ROOT, evt, ctx.bridge.broadcast)
 
 
 def _handle_ui_preferences_changed(evt: Dict[str, Any], ctx: Any) -> None:

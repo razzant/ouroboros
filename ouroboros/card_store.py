@@ -15,6 +15,7 @@ import json
 import pathlib
 import re
 import uuid
+from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso, write_bytes_atomic
@@ -27,6 +28,7 @@ MAX_PINS = 50
 MAX_APP_BYTES = 512 * 1024
 _CARD_ID = re.compile(r"card_[0-9a-f]{16}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_SHORT_FRACTION = re.compile(r"(?<=:[0-9]{2})\.([0-9]{1,5})(?=[+-])")
 _BODY_KEYS = ("components", "data", "widget", "app")
 
 
@@ -108,19 +110,132 @@ def write_card(root: Any, *, chat_id: int, task_id: str, title: str, fallback_te
     return _update(_card_path(root, replace), mutate)
 
 
-def record_publication(root: Any, card_id: str, chat_id: int, *, address: str = "") -> Optional[Dict[str, Any]]:
-    """The chat the card's row was written to, and once stored that row's address: a late
-    press is forwarded there as the owner's reply to the card."""
+def _is_publication_row(row: Any, card_id: str) -> bool:
+    return (isinstance(row, dict) and row.get("direction") == "out" and row.get("type") == "card"
+            and isinstance(row.get("card"), dict) and row["card"].get("card_id") == card_id)
+
+
+def _trim_publication_rows(record: Dict[str, Any]) -> None:
+    """Keep a single copy for the current publication and each one named by a retained press."""
+    if rows := record.get("publication_rows"):
+        kept = {record.get("publication_pending")}
+        kept.update((press.get("publication") or {}).get("publication_pending") for press in record.get("submissions", ()))
+        record["publication_rows"] = {key: row for key, row in rows.items() if key in kept}
+
+
+def record_publication(root: Any, card_id: str, chat_id: int, *, row: Dict[str, Any]) -> str:
+    """Bind and retain the exact row before its append or live exposure; its pending name, or empty on conflict.
+
+    The same bytes can be written on demand if the best-effort buffer loses them. A newer publisher can
+    replace the current selection, never a recorded press's selection. The regular drain needs no sidecar.
+    """
+    from ouroboros.dialogue_retry import parse_pending, pending_key
+
+    pending = pending_key("chat", row)
+    if not pending or not _is_publication_row(row, card_id) or row.get("chat_id") != chat_id:
+        raise ValueError("card publication must name its card in its own chat")
+    stamp = parse_pending(pending)[2]
+    if _publication_time(stamp) is None:
+        raise ValueError("card publication must name a dated row in its own chat")
+
     def mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        if not current or (current.get("publication_chat_id") == chat_id
-                           and (not address or current.get("publication_address") == address)):
+        if not current:
+            return None
+        if current.get("publication_pending") == pending:
+            if pending in (current.get("publication_rows") or {}):
+                return None
+        elif not _earlier_publication(current, stamp):
             return None
         current["publication_chat_id"] = chat_id
-        if address:
-            current["publication_address"] = address
+        current["publication_pending"] = pending
+        current.pop("publication_address", None)
+        current.setdefault("publication_rows", {})[pending] = row
+        _trim_publication_rows(current)
         return current
 
-    return _update(_card_path(root, card_id), mutate) or None
+    record = _update(_card_path(root, card_id), mutate)
+    return pending if (record.get("publication_chat_id"), record.get("publication_pending")) == (chat_id, pending) else ""
+
+
+def _publication_time(stamp: str) -> Optional[datetime]:
+    stamp = stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp
+    # The bundled Python 3.10 reader only accepts a three- or six-digit fractional part.
+    stamp = _SHORT_FRACTION.sub(lambda m: "." + m[1].ljust(6, "0"), stamp, count=1)
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _earlier_publication(current: Dict[str, Any], stamp: str) -> bool:
+    """Compare instants, preserving the bytes of the actual row's name for lookup."""
+    from ouroboros.chat_chain import parse_address
+    from ouroboros.dialogue_retry import parse_pending
+
+    try:
+        if named := current.get("publication_pending"):
+            old_stamp = parse_pending(named)[2]
+        elif named := current.get("publication_address"):
+            old_stamp = parse_address(named)["ts"]
+        else:
+            return True
+    except ValueError:
+        return False
+    before, after = _publication_time(old_stamp), _publication_time(stamp)
+    return before is not None and after is not None and before < after
+
+
+def _row_address_text(row: Dict[str, Any], *, exact: bool) -> str:
+    from ouroboros.chat_chain import format_address, row_address
+
+    address = row_address(row)
+    if exact:
+        return f"row:{address['chat_id']}@{address['ts']}#{address['row_sha256']}"
+    return format_address(address)
+
+
+def publication_address(root: Any, record: Dict[str, Any], *, exact: bool = False) -> str:
+    """Read only the exact slot to which this publication bound itself; a held or lost row has no address."""
+    from ouroboros.chat_chain import parse_address
+    from ouroboros.dialogue_retry import parse_pending, resolve_pending
+
+    room = record.get("publication_chat_id", record.get("chat_id"))
+    try:
+        if pending := record.get("publication_pending"):
+            if parse_pending(pending)[:2] != ("chat", room):
+                return ""
+            saved = resolve_pending(root, pending)
+            if saved is not None and _is_publication_row(saved.row, record["card_id"]):
+                return _row_address_text(saved.row, exact=exact)
+        elif address := record.get("publication_address"):
+            if parse_address(address)["chat_id"] == room:
+                return str(address)
+    except ValueError:
+        pass  # A bad name does not designate another row, even in the same slot.
+    return ""
+
+
+def restore_publication(root: Any, record: Dict[str, Any], publication: Dict[str, Any]) -> tuple[str, Any]:
+    """After an authoritative miss, restore an evicted publication from its bound row, if available.
+
+    Keep the original room and unread increment. A racing drain or another press may save the same row;
+    the idempotent append returns that receipt. Only a newly saved row needs a live receipt.
+    """
+    from ouroboros import dialogue_retry, dialogue_store
+    from ouroboros.store import acquisition_budget
+
+    pending = publication["publication_pending"]
+    room = publication.get("publication_chat_id", publication.get("chat_id"))
+    rows = record.get("publication_rows")
+    row = rows.get(pending) if isinstance(rows, dict) and isinstance(pending, str) else None
+    if (not _is_publication_row(row, record["card_id"]) or row.get("chat_id") != room
+            or dialogue_retry.pending_key("chat", row) != pending or dialogue_retry.holds_pending(root, pending)):
+        return "", None
+    # A standalone outgoing card is not a room_appearances candidate: known empty (not an owed derivation).
+    with acquisition_budget(0):
+        saved = dialogue_store.append(root, "chat", row, feed=True, idempotent=True, emit_live=False, appearances=[])
+    return _row_address_text(saved.row, exact=True), None if saved.duplicate else saved
 
 
 def find_submission(record: Dict[str, Any], request_id: str) -> Optional[Dict[str, Any]]:
@@ -170,9 +285,15 @@ def record_submission(root: Any, card_id: str, *, request_id: str, action_id: st
                       **({"entered": [str(name) for name in entered]} if entered is not None else {}),
                       "at": utc_now_iso(), "delivered": "owed",
                       "task_id": str(current.get("task_id") or ""), "title": str(current.get("title") or "")}
+        # A retry keeps the room and row that stood at acceptance, including when no row was yet named.
+        submission["publication"] = {key: current[key] for key in
+                                     ("card_id", "chat_id", "publication_chat_id", "publication_pending",
+                                      "publication_address") if key in current}
         submissions.append(submission)
         dropped = max(0, len(submissions) - MAX_SUBMISSIONS)
-        del submissions[:dropped]
+        if dropped:
+            del submissions[:dropped]
+            _trim_publication_rows(current)
         current["submissions_dropped"] = int(current.get("submissions_dropped") or 0) + dropped
         outcome.update(submission=submission, duplicate=False)
         return current
@@ -405,6 +526,7 @@ def unpin_card(root: Any, card_id: str) -> bool:
 __all__ = [
     "CARD_KINDS", "CardStoreError", "MAX_APP_BYTES", "MAX_PINS", "MAX_SUBMISSIONS", "acknowledge_press",
     "find_submission", "late_press_ref", "load_card", "mark_delivery", "pin_card", "pinned_cards", "press_wait",
-    "read_app_bytes", "record_publication", "record_submission", "store_app_bytes", "submissions_summary",
+    "publication_address", "read_app_bytes", "record_publication", "record_submission", "restore_publication",
+    "store_app_bytes", "submissions_summary",
     "unpin_card", "valid_card_id", "write_card",
 ]

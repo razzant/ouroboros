@@ -44,7 +44,7 @@ from ouroboros.config import (
 from ouroboros.preflight_receipts import bind_execution_exhibit
 from ouroboros.review_body_fact import body_fact, layer_for
 from ouroboros.review_ledger import (
-    NOT_PERFORMED_PHRASES, PART_CHANGE, PART_RESULT, PART_SKILL, build_wave_record, ledger_root,
+    NOT_PERFORMED_PHRASES, PART_CHANGE, PART_RESULT, PART_SKILL, _blank_answer, build_wave_record, ledger_root,
     load_record, new_record_id, panel_facts, panel_not_reached, reduce_verdict, retain_text_source, revise_record, row_verdict,
     seat_findings, settle_pending_payload, write_record,
 )
@@ -986,17 +986,16 @@ def system_review_row(reviewer: str = "", effort: str = "") -> Any:
 
 
 def _as_report(record: Any, drive: Any, text: str) -> None:
-    """The system seat answers ``report``, outside the verdict questions: the verdict
-    is recomputed over no question (never PASS) and the report is retained as the
-    seat's answer."""
+    """The system seat answers ``report`` alone, never a verdict question: no change or coupling answer, no verdict,
+    its own status kept. The verdict is recomputed over no question (never PASS); a delivered report is retained."""
     for seat in record.rows:
-        seat["parts"], seat["parts_answered"] = [REPORT_PART], [REPORT_PART] if seat["parts_answered"] else []
+        seat["parts"], seat["parts_answered"] = [REPORT_PART], [REPORT_PART] if text else []
+        seat["answers"] = {REPORT_PART: _blank_answer(REPORT_PART, seat["status"])}
         if text:
             seat["source_refs"].append(retain_text_source(drive, record.task_id, record_id=record.record_id,
                                                           seat_id=seat["seat_id"], role="response", part=REPORT_PART,
                                                           text=text))
-    verdict = reduce_verdict(record.rows, quorum_required=None, gate_blocked=False, gate_reason="",
-                             dispatch_refusal=record.dispatch_refusal, pending=False)
+    verdict = reduce_verdict(record.rows, dispatch_refusal=record.dispatch_refusal)
     verdict["per_row"] = {seat["seat_id"]: REPORT_PART if seat["parts_answered"] else row_verdict(seat)
                           for seat in record.rows}
     record.verdict = {**dict(record.verdict or {}), **verdict, "report": {"delivered": bool(text), "chars": len(text)}}

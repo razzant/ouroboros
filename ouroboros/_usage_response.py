@@ -996,7 +996,7 @@ class ProviderAnswer:
         return {key: value for key, value in facts.items() if value}
 
 
-def provider_answer(source: Any) -> ProviderAnswer:
+def provider_answer(source: Any, *, exclude_attempt_history: bool = False) -> ProviderAnswer:
     """Read one provider answer structurally; no gateway is named and no phrase matched.
 
     ``source`` is an exception (its received body, then its explicit causes') or a body. Every error object at
@@ -1007,6 +1007,7 @@ def provider_answer(source: Any) -> ProviderAnswer:
     ``provider_name`` names who speaks below it. A list holds earlier attempts (history) only where its own
     document also states a sentence outside lists; otherwise the list is the answer. An engine-typed problem
     (``problem``) keeps its typed attributes only (``typed_values``): its message is the engine's, its body private.
+    Effort repair excludes explicit attempt histories even when the current refusal has no prose.
     """
     said: List[Tuple[str, str, bool]] = []
     codes: List[Tuple[str, str, bool]] = []
@@ -1067,6 +1068,8 @@ def provider_answer(source: Any) -> ProviderAnswer:
             speaker = node["provider_name"].strip()
         inner, error_text, message = [], [], ""
         for key, value in sorted(node.items(), key=lambda item: item[0] != "message"):  # its message leads
+            if exclude_attempt_history and key in ("previous_errors", "attempts", "history"):
+                continue
             if key in _ANSWER_CODE_KEYS:
                 if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
                     codes.append((speaker, str(value).strip(), history))
@@ -1164,9 +1167,8 @@ class _FailureBill(NamedTuple):
     disputed: bool = False
 
 
-def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False):
-    """Terminal bills agree; older snapshots can be lower. Routing metadata constrains a bill; only AI/ML API's
-    own cash leaf can fill a missing standard amount. A finished AI/ML phase tries its standard reports first."""
+def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider="", prefer_standard=False, strict_wallet=False):
+    """Terminal bills agree; older snapshots can be lower. Only AI/ML API can fill a missing bill from metadata."""
     hints = [node for meta in (*routing, *(m for body, _, _ in reports for m in _metadata_carriers(body)))
              for node in (meta, meta.get("usage")) if isinstance(node, dict)]
     has_byok = (any(node.get("is_byok") is True for node in hints)
@@ -1177,7 +1179,6 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
     gateway_min = upstream_min = unlabelled_min = 0.0
     malformed = partial_wallet = False
     conflict = _FailureBill(invalid=True, disputed=True)
-
     for index, (body, sdk_total, raw) in enumerate([*reports, *((None, None, node) for node in hints)]):
         total = body.get("total_cost_usd") if body is not None else None
         meta = aimlapi_reply_meta(body, provider, "usage", "usd_spent") if not prefer_standard else None
@@ -1189,15 +1190,13 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
         unlabelled_min = max(unlabelled_min, price.unlabelled_min)
         malformed |= price.malformed
         partial_wallet |= price.partial_wallet
-        if price.total is None:
-            continue
-        if body is None:
-            unlabelled_min = max(unlabelled_min, price.total)  # Metadata bounds, never supplies a bill.
+        if price.total is None or body is None:
+            unlabelled_min = max(unlabelled_min, price.total or 0.0)  # Metadata bounds, never supplies a bill.
             continue
         if index < terminal_count and price.total == 0:
             confirmed_zero |= bool(price.basis) or any(provider_cost_value(v) == 0 for v in (
                 total, sdk_total, raw.get("total_cost"), raw.get("total_cost_usd")))
-        if chosen is None:
+        if chosen is None or (strict_wallet and not basis and index < terminal_count and price.basis and price.total == chosen[0]):
             chosen, basis = (price.total, index), price.basis
         elif price.total != chosen[0] and not (index >= terminal_count and price.total < chosen[0]):
             return conflict
@@ -1210,8 +1209,8 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
             # The provisional zero cannot settle the fee or discharge the missing wallet share.
             return _FailureBill(invalid=True, disputed=partial_wallet)
         return bill
-    disputed = chosen is None and (partial_wallet or minimum > 0)
-    return _FailureBill(chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
+    disputed = (chosen is None and (partial_wallet or minimum > 0)) or (strict_wallet and has_byok and not basis)
+    return _FailureBill(None if disputed else chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
 
 
 def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bool:
@@ -1328,6 +1327,29 @@ def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
         for node, _, raw in reports)
 
 
+def quoted_replies(raw: Any, limit: int = _ANSWER_WALK_LIMIT) -> Optional[list]:
+    """The replies a gateway quotes (``metadata.raw``): a JSON document or list, or SSE frames (the gateway can quote
+    only the frame data, omitting its final blank line); [] for plain words. None when the quote is not read whole:
+    malformed, past ``limit`` replies, an SSE frame of another event type, or SSE events with no frame but [DONE]."""
+    try:
+        if isinstance(raw, str) and raw.lstrip().startswith(("{", "[")):
+            raw = json.loads(raw)
+        elif isinstance(raw, str):
+            from itertools import islice
+            from ouroboros.llm_stream import _SSEFrames
+
+            events = list(islice(_SSEFrames().feed((raw + "\n\n").encode(), final=True), limit + 1))
+            frames = [(event, json.loads(data)) for event, data in events if (event, data) != ("", "[DONE]")]
+            if len(events) > limit or (events and not frames) or not all(isinstance(frame, dict) and (
+                    event in ("", "message") or event == frame.get("type")) for event, frame in frames):
+                return None
+            return [frame for _, frame in frames]
+    except (ValueError, RecursionError):
+        return None
+    replies = raw if isinstance(raw, list) else [raw]
+    return replies if 0 < len(replies) <= limit and all(isinstance(reply, dict) for reply in replies) else None
+
+
 def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero: bool = False, validate_rejection=None) -> bool:
     if not isinstance(body, dict):
         return False
@@ -1345,32 +1367,12 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero:
     if not quoted:
         return bool(validate_rejection and not validate_rejection(status or body_status, error))
     # Read each quoted JSON/SSE reply, not just the recognizable objects in a diagnostic excerpt.
-    raw = quoted
+    replies = quoted_replies(quoted)
     try:
-        if isinstance(raw, str) and raw.lstrip().startswith(("{", "[")):
-            raw = json.loads(raw)
-        elif isinstance(raw, str):
-            from ouroboros.llm_stream import _SSEFrames
-
-            # The gateway can quote only the frame data, omitting its final blank line.
-            events = _SSEFrames().feed((raw + "\n\n").encode(), final=True)
-            raw = []
-            for i, (event, data) in enumerate(events):
-                if i >= _ANSWER_WALK_LIMIT:
-                    return True
-                if (event, data) == ("", "[DONE]"):
-                    continue
-                frame = json.loads(data)
-                if not isinstance(frame, dict) or (event not in ("", "message") and event != frame.get("type")):
-                    return True
-                raw.append(frame)
-        replies = raw if isinstance(raw, list) else [raw]
-        if not replies or any(not isinstance(reply, dict) for reply in replies):
-            return True
-        answer = provider_answer({"raw": replies})
+        answer = provider_answer({"raw": replies}) if replies else None
     except (ValueError, RecursionError):
         return True
-    if not answer.walk_complete:
+    if answer is None or not answer.walk_complete:
         return True
     outer_status = status or body_status
     rejected = False
@@ -1505,13 +1507,15 @@ def _provider_exception_facts(exc: BaseException, *, payload=_UNREAD_PAYLOAD) ->
     return status, str(code or ""), str(error_type or type(exc).__name__), message
 
 
-def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, response=None) -> Optional[dict]:
+def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, response=None, job_failure=False,
+                              private_body=None) -> Optional[dict]:
     """Retain full failure source in private CAS and expose only structural facts.
 
     A returned reply is a failure exactly when the adapters find it no result (``_response_failed``: a provider error
     beside no usable completion, a Chat ``error`` finish; a Responses body as its adapter reads it, a typed refusal
     without a valid call included), even when its monetary evidence settles; a raised one marks ``stream_rejected``
-    when its stream ended whole and was judged unusable, whatever it cost. Retention failure leaves an explicit gap.
+    when its stream ended whole and was judged unusable, whatever it cost. A provider job's adapter has already judged
+    its terminal state (``job_failure``). Retention failure leaves an explicit gap.
     """
     from ouroboros.credit_admission_evidence import create_refusal_fields
     from ouroboros.llm_stream import AssembledResponse
@@ -1524,7 +1528,7 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
             payload = response.json()
         except Exception:
             pass
-    if exc is None and not (body_usability(payload) == "unusable" if responses_body(payload) else _response_failed(payload)):
+    if exc is None and not job_failure and not (body_usability(payload) == "unusable" if responses_body(payload) else _response_failed(payload)):
         return None
     error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
     status, code, error_type, _ = _provider_exception_facts(exc, payload=payload) if exc is not None else (
@@ -1547,7 +1551,7 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     carrier = exc if exc is not None else response if isinstance(response, AssembledResponse) else None
     prior = getattr(carrier, "stream_prior_usage", None)
     try:
-        facts["evidence_ref"] = write_blob(root, {"attempt_id": attempt_id, "body": payload,
+        facts["evidence_ref"] = write_blob(root, {"attempt_id": attempt_id, "body": payload if private_body is None else private_body,
             "exception_type": facts["exception_type"], "message": str(exc) if exc is not None else None,
             "provider_code": code, "provider_error_type": error_type,
             **({"reported_total_cost_usd": sdk_total} if sdk_total is not None else {}),

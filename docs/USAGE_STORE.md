@@ -95,6 +95,15 @@ types match its encoding. No network work runs in the transaction.
   finalize a nonfinal `settled` price, including after an error reply with a
   malformed bill. It cannot release the attempt or replace a final price, and
   leaves open-set/continuation ownership unchanged.
+- An accepted pending `ProviderJob` ([video generation](VIDEO_GENERATION.md))
+  stays `unresolved` without a physical failure. `local_response_ended` tells
+  the writer census that the local reply arrived, including when the
+  first write of a terminal bill fails. A finished unbound send can also keep
+  this fact when exception evidence could not be written; the tool owns its work
+  until it returns. Settlement records the observed terminal
+  `provider_job_status` and any failure. A later bill refines the same attempt.
+  A documented OpenRouter create rejection with matching error code and
+  no conflicting job or usage evidence settles at $0 (`video_create_rejected`).
 - `mark_dispatched` re-checks known spend against the global, root and group
   limits and the owner Pause/admission fences in the same transaction. Reserve
   records a request's independent root maximum apart from the original root
@@ -187,6 +196,17 @@ then sequence order for the same money reduction. The open-set indexes
   Lookup misses defer by `recovery.due_at` (honoring a
   later `Retry-After`); a confirmed unsupported catalog can defer until the engine
   descriptor changes. Neither ends unknown spend or licenses a resend.
+- For an ended owner's video order, the same maintenance pass consults its
+  fixed receipt records before closing open spend. `video_price_recovery`
+  addresses an order before a new receipt or billing mode can make a bill
+  complete, even while the row is open: another reader may settle without a
+  price. `video_order_receipts` uses the same attempt and payer evidence as
+  `recover_video`, including a retained raised-create failure with no job ID.
+  The first qualifying split can arrive before the BYOK marker; both stay
+  addressable even if the terminal receipt came first. The first complete
+  bill and its basis stand. Conflicting evidence within a receipt or
+  an incomplete bill leaves the price unknown. The pass does no provider
+  request, media read, or settled-history scan.
 - A partial root index seeks possible handoffs (dispatched or unresolved),
   falling back to the old open index. Paused cards batch sends per owned
   payer (queue row, else metadata, else local). A display reads only published
@@ -591,11 +611,18 @@ Safety. AI/ML API uses reported prices only: a usable standard bill (zero includ
 `meta.usage.usd_spent`. A provisional zero does not price work; an unreadable amount with no valid bill sets
 `cost_invalid`. The bounded `meta.provider` can survive independently as `response_provider`, even on failure.
 Raised HTTP, returned body errors and SSE read the envelope's and nested error's usage and routing metadata
-together for billing and pre-work refusal. A BYOK label alone does not show work. Partial charges constrain a whole
+together for billing and pre-work refusal. Routing metadata constrains a bill; it does not supply one.
+Video applies the strict wallet rule to both raised creates and returned jobs: the bill needs a proved retail mode
+or a complete BYOK split, and missing or conflicting amounts stay unknown. A BYOK label alone does not show work. Partial charges constrain a whole
 bill and keep its late-receipt right. An attributed, fully read typed refusal can support a wire repair, while its
 routing evidence still vetoes a bare `usage.cost: 0`. A consistent
 explicit total (`total_cost_usd` on the envelope, `total_cost` or `total_cost_usd` in usage) or a complete wallet pair
 can still settle, including at zero. A received empty 401 establishes access refusal, not a bill.
+The failure reader exposes structural facts and an evidence address. It keeps failure bodies privately, without
+turning a usable response into a failure; `_response_failed` and `body_usability` classify the body. A raised response
+marks `stream_rejected` when its stream ended whole and was judged unusable, whatever it cost. If private retention
+fails, the evidence gap stays visible.
+Settlement prepares evidence outside the write transaction. Admission cannot veto recording provider spend that already occurred.
 Absent cash permits nonfinal text-token estimates, never media pricing;
 OpenRouter's sealed `unpriced_add_on` needs a reported total even after reconciliation.
 `provider_reported_cost_only` (non-public namespaces, compatible or relocated endpoints) bars public rates for

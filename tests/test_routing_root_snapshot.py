@@ -172,7 +172,8 @@ def test_web_project_context_requires_membership_when_numeric_chat_matches(tmp_p
     monkeypatch.setattr(server_owner_routing, "_route_project_chat_to_running_task", lambda *_a, **_kw: "")
     monkeypatch.setattr(routing, "_recent_root_results", lambda *_a: ([], {}))
 
-    def carry(_drive, source, message, members, routed_to, *, reply=None, source_ref=None, delivery_unconfirmed=False):
+    def carry(_drive, source, message, members, routed_to, *, reply=None, source_ref=None, delivery_unconfirmed=False,
+              accepted_row=None):
         assert delivery_unconfirmed is False
         relays.append((source, message, [member["task_id"] for member in members], routed_to, source_ref))
 

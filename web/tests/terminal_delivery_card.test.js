@@ -51,6 +51,35 @@ test('an exhausted delivery without a preserved copy never claims one', () => {
     assert.doesNotMatch(taskReasonDetail(row), /saved at/);
 });
 
+test('an unconfirmed first delivery uses its cause and copy, rather than saying attempts ran out', async () => {
+    const path = '/saved/answer.txt';
+    const cause = 'The first attempt to send the final answer could not be confirmed';
+    const delivery = { state: 'exhausted', reason: 'first_send_unconfirmed', preserved_path: path };
+    assert.equal(taskReasonDetail(card(delivery)), `${cause}; a copy of the answer is saved at ${path}.`);
+    assert.equal(taskReasonDetail(card({ ...delivery, preserved_path: null })),
+        `${cause}; the saved copy for this answer could not be verified.`);
+    const key = CODE_PREFIX + 'task.delivery.first_send_unconfirmed';
+    const translated = 'Не удалось подтвердить первую отправку ответа';
+    try {
+        applyPayload({ language: 'ru', entries: { [key]: { provenance: 'owner', source: cause, text: translated } } });
+        assert.equal(taskReasonDetail(card(delivery)), `${translated}; a copy of the answer is saved at ${path}.`);
+    } finally {
+        applyPayload({ language: 'en' });
+        await flushMisses();
+    }
+});
+
+test('a task-scoped exhausted delivery stays neutral: unconfirmed, no answer attributed', () => {
+    // Zero replay dispatches can close first_send_unconfirmed into task scope: the sentence
+    // claims no exhausted attempts and attributes nothing to answer bytes or a saved copy.
+    const NEUTRAL = 'Delivery of a terminal message from this task could not be confirmed. The affected answer is unknown.';
+    assert.equal(terminalDeliveryClause({ state: 'exhausted', scope: 'task' }), NEUTRAL);
+    for (const delivery of [
+        { state: 'exhausted', scope: 'task', reason: 'first_send_unconfirmed', preserved_path: '/saved/t1.txt' },
+        { state: 'exhausted', scope: 'task' },
+    ]) assert.equal(taskReasonDetail(card(delivery)), NEUTRAL);
+});
+
 test('an unreadable delivery registry is shown, not hidden', () => {
     const row = card({ state: 'unknown', registry: 'unreadable' });
     assert.equal(taskTerminalPhase(row), 'warn');

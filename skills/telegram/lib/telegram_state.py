@@ -15,6 +15,8 @@ from ouroboros.utils import iter_jsonl_objects, truncate_review_artifact
 from ..scripts.telegram_settings import load_settings
 from .telegram_api import OUTBOUND_JOURNAL
 from .telegram_i18n import Index
+from .telegram_inbound import accepted_reply_target, owner_client_id, pending_reply_address, pending_work_reference
+from .telegram_poll_binding import InjectNotAccepted
 
 
 _RUNTIME_STATE_TIMEOUT_SEC = 2.0
@@ -105,17 +107,13 @@ def _owner_message_seen(api, bot: str, chat_id: int, message_id: int) -> None:
     })
 
 
-def _owner_client_id(bot: str, chat_id: int, message_id: int) -> str:
-    return f"tg:{f'{bot}:' if bot else ''}{chat_id}:{message_id}"
-
-
 def _owner_ingress_fields(api, bot: str, chat_id: int, message: dict, update_id: int, target=None) -> dict:
     """The owner message's identity at the host, under the bot that polled it: in a private
     chat the chat id is the owner's for every bot, and each bot numbers its own messages.
     ``reply_to`` is the address of what it replies to: its ``_reply_target``, or, for Panic's own
     door, which never waits on the store, what this bot's map alone names (``_reply_reference``)."""
     message_id = int(message.get("message_id") or 0)
-    client_id = _owner_client_id(bot, chat_id, message_id or update_id)
+    client_id = owner_client_id(bot, chat_id, message_id or update_id)
     if message_id:
         _remember_message(api, bot, chat_id, message_id, {
             **_message_ref(api, bot, chat_id, message_id), "direction": "in", "chat_id": chat_id,
@@ -127,8 +125,25 @@ def _owner_ingress_fields(api, bot: str, chat_id: int, message: dict, update_id:
     return {"client_message_id": client_id, **({"reply_to": address} if address else {})}
 
 
-def _reply_target(api, bot: str, chat_id: int, message: dict) -> dict:
-    """What an owner's Reply points at in this bot's chat, read from Telegram's own facts and this bot's maps.
+def _reply_target(api, bot: str, chat_id: int, message: dict, observed: dict | None = None,
+                  *, global_command: bool = False) -> dict:
+    """Keep prior acceptance for mirrors that can gain or change their address, before choosing any new quote."""
+    observed = _observe_reply(api, bot, chat_id, message) if observed is None else observed
+    if "address" in observed:
+        return observed  # stable target: no extra acceptance read
+    try:
+        if accepted := accepted_reply_target(_data_dir(api), bot, chat_id, int(message.get("message_id") or 0)):
+            return accepted
+        if "saved_target" in observed:
+            return observed["saved_target"]
+        return _pending_target(api, bot, chat_id, observed, global_command=global_command)
+    except InjectNotAccepted as exc:
+        exc.reply_observation = observed
+        raise
+
+
+def _observe_reply(api, bot: str, chat_id: int, message: dict) -> dict:
+    """What the owner replied to in this bot's chat, before checking prior acceptance or a delayed original.
 
     ``address``: the host row or ``task:`` reference ("" for none). The owner's own words are quoted by
     their accepted row (``tg:<bot>:<chat>:<message>``) when it exists. A bot bubble no map holds names
@@ -136,6 +151,7 @@ def _reply_target(api, bot: str, chat_id: int, message: dict) -> dict:
     no bot holds that number, so the owner is told rather than a link guessed). ``card_message_id``: a card
     the owner pressed (any ``work_card``, its record however old), else the card of the helper (``child``) a notice
     is about, as the maps hold it now; 0 when none is known.
+    Only a pending source or a replaceable progress copy wraps those facts for the acceptance lookup.
     """
     reply = message.get("reply_to_message")
     target = int(reply.get("message_id") or 0) if isinstance(reply, dict) else 0
@@ -150,19 +166,55 @@ def _reply_target(api, bot: str, chat_id: int, message: dict) -> dict:
     if own:
         record = _bind_owner_row(api, bot, chat_id, target, {
             **record, "direction": "in", "chat_id": chat_id,
-            "client_message_id": str(record.get("client_message_id") or _owner_client_id(bot, chat_id, target))})
+            "client_message_id": str(record.get("client_message_id") or owner_client_id(bot, chat_id, target))})
         return {"address": str(record.get("row_address") or "")}
-    address = _reply_reference(api, bot, chat_id, target)
+    address = _mapped_reply_address(record)
     child, card = str(record.get("child_task_id") or ""), record.get("kind") == "work_card"
-    if address and not (child or card) and record.get("task_id") and _helper_card(api, bot, chat_id, record["task_id"]):
-        child = str(record["task_id"])  # a helper's row saved before its record named the helper: its card does
+    if not address and record.get("pending_row"):
+        # Freeze transport facts before the store read, without capturing the bubble's words or deciding its room.
+        task = str(record.get("task_id") or "")
+        if not task and (indexed_child := _subagent_for_message(api, bot, chat_id, target)):
+            child, card, record = indexed_child, True, {**record, "task_id": indexed_child}
+        indexed_card = _get_subagent_msg(api, bot, chat_id, child or task) if child or task else 0
+        child = child or (task if indexed_card else "")
+        anchor = target if card else indexed_card or _retained_child_card(api, bot, chat_id, child or task)
+        return {"pending_source": record, "child": child, "card_message_id": anchor}
     if not address and (child := _subagent_for_message(api, bot, chat_id, target)):
         address, card = f"task:{child}", True
     if not address:
-        return {"address": "", "unlinked": bool(bot and _reply_reference(api, "", chat_id, target))}
-    # A Reply to a card quotes that very card; one to a notice about the helper quotes its card now.
-    return {"address": address, "child": child,
-            "card_message_id": target if card else _child_card_message(api, bot, chat_id, child)}
+        resolved = {"address": "", "unlinked": bool(bot and _reply_reference(api, "", chat_id, target))}
+    else:
+        anchor = target if card else _child_card_message(api, bot, chat_id, child)
+        if not (child or card) and (task := str(record.get("task_id") or "")):
+            if anchor := _helper_card(api, bot, chat_id, task):
+                child = task  # a saved helper notice may predate explicit helper attribution
+        resolved = {"address": address, "child": child, "card_message_id": anchor}
+    return {"saved_target": resolved} if record.get("progress") is True else resolved
+
+
+def _pending_target(api, bot: str, chat_id: int, observed: dict, *, global_command: bool) -> dict:
+    record = observed["pending_source"]
+    try:
+        root = _data_dir(api)
+        address, room = pending_reply_address(root, record, api.log)
+        if not address:
+            address, room = pending_work_reference(root, bot, chat_id, record)
+        elif room and (not bot or (record.get("also_rooms") and room not in record["also_rooms"])):
+            address, room = "", None
+    except InjectNotAccepted:
+        if global_command:
+            return {"address": ""}  # an optional quote does not hold a global control
+        raise
+    if not address:
+        return {"address": "", **({"unavailable": True} if room is None and not global_command else {})}
+    child, anchor = observed["child"], observed["card_message_id"]
+    if anchor and not child:  # a legacy retained card needs proof that its task was a helper
+        from ouroboros.store import acquisition_budget
+
+        with acquisition_budget(0):
+            child = str(record["task_id"]) if _is_helper(api, str(record["task_id"])) else ""
+    return {"address": address, "child": child, "card_message_id": anchor if child else 0,
+            **({"project_chat_id": room} if room else {})}
 
 
 def _reply_ingress_transport(target: dict, bot: str, message_id: int) -> dict:
@@ -171,6 +223,8 @@ def _reply_ingress_transport(target: dict, bot: str, message_id: int) -> dict:
     also his message and the card the answer quotes (``_reply_target``). The host reads those only for its own
     exact Reply's turn (``chat_references.exact_reply_transport``); an ordinary turn keeps its usual quote."""
     facts = {"bot_id": bot} if bot else {}
+    if target.get("project_chat_id"):
+        facts["reply_project_chat_id"] = target["project_chat_id"]  # refusal guard, never a target supplied by the skill
     if target.get("address") and "child" in target and message_id:
         facts["owner_message_id"] = int(message_id)
         if target.get("card_message_id"):
@@ -220,6 +274,20 @@ def _native_reply_id(api, bot: str, chat_id: int, event: dict) -> int:
     address = str(reply.get("address") or "")
     if not address:
         return 0
+    # A decided Project Reply's ACK already binds the accepted row and its bot/chat.
+    # Use that submission's number without reopening the dialogue or binding older rows.
+    transport = event.get("transport")
+    if (event.get("annotation_type") == event.get("routing_notice_carrier") == "routing_ack"
+            and isinstance(transport, dict) and transport.get("kind") == "telegram"
+            and transport.get("host_address") == "reply" and _carried_here(bot, transport, chat_id)
+            and reply.get("chat_id") == chat_id and event.get("source_row_address") == address):
+        client_id = str(event.get("client_message_id") or "")
+        try:
+            mid = int(client_id.rsplit(":", 1)[-1])
+        except ValueError:
+            mid = 0
+        if mid > 0 and client_id == owner_client_id(bot, chat_id, mid):
+            return mid
     with _MESSAGE_REFS_LOCK:
         owners = [(int(key.split(":", 1)[1]), record) for key, record in _message_refs(api, bot).items()
                   if key.startswith(f"{chat_id}:") and record.get("direction") == "in"]
@@ -318,6 +386,22 @@ def _mirror_options(api, bot: str, event: dict, chat_id: int) -> dict:
               "task_id": task_id, "kind": kind,
               "reply_to": str(reply.get("address") or "") if isinstance(reply, dict) else "",
               "native_reply_id": native_reply_id, **({"child_task_id": child} if child else {})}
+    pending = event.get("pending_row")
+    if not record["row_address"] and kind not in ("work_card", "question") and isinstance(pending, str) and pending:
+        record["pending_row"] = pending
+        if kind == "command_reply":
+            # A System command reply carries its accepted connector's source, not necessarily a delivery transport.
+            source = event.get("source")
+            if event.get("role") == "system" and isinstance(source, str) and source.startswith("skill:"):
+                record["connector_conversation"] = True
+        elif isinstance(transport, dict) and not mark:
+            carrier, conversation = transport.get("kind"), transport.get("conversation_id")
+            if isinstance(carrier, str) and carrier.strip() and type(conversation) in (str, int) and str(conversation).strip():
+                record["connector_conversation"] = True  # live transport does not decide the Project reservation
+        if isinstance(event.get("also_rooms"), list):
+            shown = [room for room in event["also_rooms"] if type(room) is int and room > 1]
+            if shown:
+                record["also_rooms"] = shown  # other appearances only constrain an independently proved room
     if _quiet_progress(event) and kind not in ("work_card", "question"):
         record["progress"] = True  # the type fact Silent mode's replacement requires
     options = {"on_message": lambda chat, mid: _remember_message(api, bot, chat, mid, record),
@@ -336,10 +420,16 @@ def _message_ref(api, bot: str, chat_id: int, message_id: int) -> dict:
 
 
 def _reply_reference(api, bot: str, chat_id: int, message_id: int) -> str:
-    record = _message_ref(api, bot, chat_id, message_id)
+    return _mapped_reply_address(_message_ref(api, bot, chat_id, message_id))
+
+
+def _mapped_reply_address(record: dict) -> str:
+    """Only an already addressed row or a card/legacy reference, with no dialogue-store access."""
     task_id = str(record.get("task_id") or "")
     if record.get("kind") == "work_card" and task_id:
         return f"task:{task_id}"
+    if record.get("pending_row"):
+        return str(record.get("row_address") or "")
     return str(record.get("row_address") or (f"task:{task_id}" if task_id else ""))
 
 
@@ -543,8 +633,12 @@ def _child_card_message(api, bot: str, chat_id: int, child_id: str) -> int:
     included); 0 when neither does."""
     if not child_id:
         return 0
-    if mid := _get_subagent_msg(api, bot, chat_id, child_id):
-        return mid
+    return _get_subagent_msg(api, bot, chat_id, child_id) or _retained_child_card(api, bot, chat_id, child_id)
+
+
+def _retained_child_card(api, bot: str, chat_id: int, child_id: str) -> int:
+    if not child_id:
+        return 0
     with _MESSAGE_REFS_LOCK:
         records = list(_message_refs(api, bot).items())
     prefix = f"{chat_id}:"
@@ -560,15 +654,18 @@ def _helper_card(api, bot: str, chat_id: int, task_id: str) -> int:
     root's completion notice is a card of its own, never a helper's); 0 otherwise or when that record is unreadable."""
     if mid := _get_subagent_msg(api, bot, chat_id, task_id):
         return mid
-    if not (mid := _child_card_message(api, bot, chat_id, task_id)):
-        return 0
+    mid = _retained_child_card(api, bot, chat_id, task_id)
+    return mid if mid and _is_helper(api, task_id) else 0
+
+
+def _is_helper(api, task_id: str) -> bool:
     try:
         from ouroboros.task_status import load_effective_task_result
 
         task = load_effective_task_result(_data_dir(api), task_id, materialize_artifacts=False) or {}
     except Exception:
-        return 0
-    return mid if task.get("delegation_role") == "subagent" and task.get("parent_task_id") else 0
+        return False
+    return task.get("delegation_role") == "subagent" and bool(task.get("parent_task_id"))
 
 
 def _subagent_for_message(api, bot: str, chat_id: int, message_id: int) -> str:
