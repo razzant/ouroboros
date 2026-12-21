@@ -575,7 +575,7 @@ def _provider_unavailable_result(
         if wall:
             _finalize_forced_services(ctx, llm_trace)
             _drain_forced_owner_directives(ctx, llm_trace)
-        if record or ctx.accumulated_usage.get("execution_status") is not None:
+        if record or trial or ctx.accumulated_usage.get("_return_claim") or ctx.accumulated_usage.get("execution_status") is not None:
             ctx.accumulated_usage.update(execution_status=RESULT_INFRA_FAILED, reason_code=terminal_reason)
         text, usage, llm_trace = _forced_fallback_result(
             ctx, llm_trace, fallback, reason_code=terminal_reason,

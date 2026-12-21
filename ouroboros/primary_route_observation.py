@@ -953,7 +953,7 @@ def overload_account(call, role, waiter):
                 record_primary_return_request(owner, call.active_model, call.active_use_local, role)
             return trial["primary"][2]
     call.accumulated_usage["_last_llm_error_kind"] = ROUTE_MOVED_WAKE
-    record_round_route_result(call, role, accepted=False)
+    record_round_route_result(call, role, accepted=False, withheld=True)
     return None
 
 
@@ -988,7 +988,7 @@ def _request_binding(receipt: dict) -> list | None:
     return [name, local, account] if account is not None else None
 
 
-def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict | None = None) -> None:
+def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict | None = None, withheld=False) -> None:
     from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.utils import utc_now_iso
@@ -1013,7 +1013,9 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
         # fallback or wait reroute produced in that round answered on another route.
         status = ("no_accepted_response" if not accepted else "accepted_response"
                   if tuple(binding) == tuple(request["requested_binding"]) else "answered_by_other_route")
-        outcome = {**request, "actual_binding": binding, "model_route": observed, "at": utc_now_iso(), "status": status}
+        outcome = {**request, "at": utc_now_iso(), "status": status}
+        if not withheld:
+            outcome.update(actual_binding=binding, model_route=observed)
         ctx.accumulated_usage.setdefault("primary_return_results", []).append(outcome)
         if isinstance(getattr(owner, "_execution_trace", None), dict):
             owner._execution_trace.setdefault("primary_return_results", []).append(outcome)

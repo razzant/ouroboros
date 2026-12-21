@@ -191,6 +191,7 @@ def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monk
         A: [_overload(), _says("unexpected")], B: [_step(clock, 400), (row, state) if partial else _says("stayed")]})
     assert run.sent == [(A, "account-a"), (B, "account-b"), (B, "account-b")]
     assert run.usage["primary_return_results"][0]["status"] == "no_accepted_response"
+    assert "actual_binding" not in run.usage["primary_return_results"][0]
     if partial:
         from ouroboros.observability import latest_llm_response_text
 
@@ -724,7 +725,14 @@ def test_trial_claim_is_durable_before_the_engine_receives_it(main_call, monkeyp
     ctx, gateway, owner, events, *_ = main_call
     tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
     monkeypatch.setattr("ouroboros.loop._load_working_recovery", lambda *_: frozen[0])
-    _, restored, _, trace = _run_sibling_loop(ctx, tools, events)
+    from ouroboros.agent_task_pipeline import _durable_terminal_status
+    from ouroboros.outcomes import derive_loop_outcome
+
+    frozen[0]["messages"].insert(-1, {"role": "assistant", "content": "Saved progress: still working"})
+    text, restored, _, trace = _run_sibling_loop(ctx, tools, events)
+    status = derive_loop_outcome(text, restored, trace)["outcome_axes"]["execution"]["status"]
+    assert _durable_terminal_status(None, {}, status, existing={}, usage=restored) == "failed"
+    assert restored["terminal_provider_cause"] == "provider_outcome_unknown"
     assert len(gateway.uploads) == 4 and trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
     assert restored["_pending_transport_outcome"]["physical_attempt_id"] == frozen[0]["usage"]["_return_claim"]["attempt_id"]
     monkeypatch.setattr("ouroboros.transport_custody.reservation_released", lambda record, task: task == "task-one")
