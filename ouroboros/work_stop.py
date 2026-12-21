@@ -1040,6 +1040,7 @@ def resume_outcome(outcome: dict) -> dict:
     """Ordinary words beside typed refusals, shared by HTTP and both mind doors; an accepted Resume also names
     the Project hold it leaves and the damaged records its Pause did not wait for (``membership_gaps``), and a
     Resume refused as not paused names the Project hold that keeps it queued instead."""
+    from ouroboros.launch_custody import PROCESS_EXIT_UNCONFIRMED
     from ouroboros.project_admission import hold_after_resume
 
     hold = outcome.get("project_admission_hold")
@@ -1090,6 +1091,8 @@ def resume_outcome(outcome: dict) -> dict:
             continue
         words.append({"running_member": f"task {tid} is still running",
                       "dispatchable_member": f"task {tid} is queued to run",
+                      "process_exit_unconfirmed": PROCESS_EXIT_UNCONFIRMED,
+                      "process_custody_unreadable": "its custody record could not be read",
                       "owned_process": f"a process of task {tid} is still alive",
                       "workspace_executor": f"a workspace process of task {tid} is not settled"}.get(
                           kind, str(kind or "unknown").replace("_", " ")))

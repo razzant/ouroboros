@@ -37,6 +37,8 @@ def test_custody_becoming_unreadable_after_paused_state_refuses_resume(tmp_path,
     refused = queue.resume_budget_paused_task("root")
     assert refused["error"] == "owner_pause_effects_unsettled"
     assert any(row["kind"] == "process_custody_unreadable" for row in refused["blockers"])
+    assert "its custody record could not be read" in refused["message"]
+    assert "acceptable_unknown" not in refused
     assert "root" in queue.BUDGET_ROOT_FENCES
 
 
