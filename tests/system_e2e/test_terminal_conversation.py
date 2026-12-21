@@ -22,7 +22,7 @@ from uuid import uuid4
 
 import pytest
 
-from devtools.benchmarks.common.server_runner import _api
+from devtools.benchmarks.common.server_runner import _api, _api_status
 from ouroboros.server_process import read_verified_service_binding
 from ouroboros.test_environment import isolated_environment, owned_process_temp
 from tests._shared import suite_python
@@ -273,6 +273,25 @@ def _quoted_answer(label, text, answer):
                       + re.escape(text.encode("utf-8")) + rb"\r?\n" + re.escape(answer.encode("utf-8")))
 
 
+class _TerminalServer(KeylessIsolatedServer):
+    """A Project must be inside the user-files root but outside the server's data.
+
+    Keep the strict settings check and give this case a separate, private root
+    instead of the benchmark default under data/user_files.
+    """
+
+    def __init__(self, *args, user_files, **kwargs):
+        self.user_files = user_files
+        super().__init__(*args, **kwargs)
+
+    def _env(self) -> dict:
+        env = super()._env()
+        deliverables = self.user_files / "Deliverables"
+        deliverables.mkdir(parents=True, exist_ok=True)
+        env.update(OUROBOROS_USER_FILES_ROOT=str(self.user_files), OUROBOROS_DELIVERABLES_ROOT=str(deliverables))
+        return env
+
+
 def _start_server(server, process_temp):
     try:
         server.start(ready_timeout=300)
@@ -299,7 +318,8 @@ def _start_server(server, process_temp):
 
 def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path, tmp_path_factory):
     require_lane(LANE_MOCK)
-    room = tmp_path / "terminal project"
+    files = tmp_path / "files"
+    room = files / "terminal project"
     nested = room / "notes"
     nested.mkdir(parents=True)
     root = tmp_path / "server"
@@ -328,16 +348,18 @@ def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path, tmp_path
                                   OUROBOROS_SUBAGENT_WORKTREE_ROOT=str(root / "worktrees"))
         assert_settings_keyless(config)
         write_settings_file(settings, config)
-        server = KeylessIsolatedServer(e2e_clone, data, settings, settings_authoritative_env=True,
-                                       stdio_path=root / "boot.log")
+        server = _TerminalServer(e2e_clone, data, settings, settings_authoritative_env=True,
+                                 stdio_path=root / "boot.log", user_files=files)
         _start_server(server, process_temp)
         try:
             oracle = ArtifactOracle(data)
             binding = read_verified_service_binding(data, "main")
             assert (binding["pid"], binding["host"], binding["port"]) == (
                 server.proc.pid, "127.0.0.1", server.port), binding
-            project = _api(server.base_url, "POST", "/api/projects", {"name": name, "path": str(room)},
-                           timeout=60)["project"]
+            created = _api_status(server.base_url, "POST", "/api/projects", {"name": name, "path": str(room)},
+                                  timeout=60)
+            assert created["status"] == 200, created
+            project = created["body"]["project"]
             chat_id = project["chat_id"]
             assert project.get("id") and chat_id != 1 and project["working_dir"] == str(room), project
             heading = f"Project {name} · {room}"
