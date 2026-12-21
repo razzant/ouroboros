@@ -122,6 +122,13 @@ def toast(page, text):
 @pytest.mark.parametrize("width,scheme", [(360, "light"), (360, "dark"), (1280, "light"), (1280, "dark")])
 def test_a_saved_reply_offers_the_skill_action_and_a_failing_page_module_costs_only_itself(subscription_ui, width, scheme):
     page, loaded, _posted = open_app(subscription_ui, width=width, scheme=scheme)
+    # Check the boot notice while it is visible. It can cover the first reply on a phone.
+    broken = toast(page, "Broken stopped working: the panel broke.")
+    broken.wait_for()
+    broken.locator(".toast-dismiss").click()
+    broken.wait_for(state="detached")
+    facts = page.evaluate("async () => (await import('/static/modules/host_modules.js')).getHostModules().pageModuleFacts()")
+    assert [(fault["key"], fault["reason"]) for fault in facts["faults"]] == [("broken:panel", "the panel broke")], facts
     answer = page.locator(".chat-bubble.assistant").first
     action = answer.locator(".chat-message-actions > [data-message-action='contribution:lists:save']")
     action.wait_for()
@@ -157,7 +164,6 @@ def test_a_saved_reply_offers_the_skill_action_and_a_failing_page_module_costs_o
     page.wait_for_function("Array.isArray(window.voiceContext)")
     assert page.evaluate("window.voiceContext") == [
         "api", "draft", "key", "notice", "origin", "providers", "signal", "skill", "theme"]
-    toast(page, "Broken stopped working: the panel broke.").wait_for()
     providers = page.evaluate("""async () => (await import('/static/modules/host_modules.js'))
         .getHostModules().clientProviders('tts').map((entry) => entry.key)""")
     assert providers == ["voice:tts"]
