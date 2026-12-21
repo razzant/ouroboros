@@ -567,12 +567,14 @@ test('a resolved malformed 200 is unconfirmed: no success toast, the same nonce 
 test('a held Continue toasts the blockers its census observed, not a generic wait (#1721)', async () => {
     const toasts = [];
     const blockers = [{ kind: 'delegated_run', task_id: 'pred-1', run_id: '', invocation_id: 'inv-1',
-        state: 'stop_unknown', stop_outcome: 'pending_invocation_unbound', source: '' }];
+        state: 'stop_unknown', stop_outcome: 'pending_invocation_unbound', source: '' },
+    { kind: 'process_exit_unconfirmed' }, { kind: 'process_custody_unreadable' }];
     const request = async () => ({ ok: true, held: true, successor_task_id: 'pred-1-s1', blockers });
     assert.equal(await continueTaskAction('held-facts', { request, storage: memoryStorage(), toast: (t, k) => toasts.push([t, k]) }),
         'pred-1-s1');
     assert.deepEqual(toasts, [["Continue accepted; it starts by itself when the earlier attempt's work finishes: "
-        + 'a delegated start has an unknown outcome (no run was recorded).', 'ok']]);
+        + 'a delegated start has an unknown outcome (no run was recorded); process exit has not been confirmed; '
+        + 'its custody record could not be read.', 'ok']]);
 });
 
 test('an accepted Continue names the records its census did not wait for in its own warning, never as another task\'s', async () => {

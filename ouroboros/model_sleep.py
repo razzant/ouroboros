@@ -763,8 +763,10 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     except Exception as exc:
         links_known = False
         blockers.append({"kind": "attempt_custody_unreadable", "detail": str(exc)[:200]})
+    member_rows = {}
     try:  # each source answers alone: a failed body census leaves the custody members observed below
         census = tree_member_results(root, tree_id, linked=linked)
+        member_rows = census.members
         for task_id, fact in census.unresolved.items():
             if not lane and task_id != str(ctx.task_id):
                 continue
@@ -797,11 +799,10 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
                 blockers.append({"kind": "member_custody", "detail": member})
         from ouroboros.tool_custody import task_process_blockers
         blockers.extend(task_process_blockers(root, members))
-        from ouroboros.launch_custody import unsettled_rows
-        for record, state in unsettled_rows(root, members):
-            pid = record.get("pid")
-            blockers.append({"kind": "owned_process", "detail": str(pid)} if state == "live" else
-                            {"kind": "tree_custody_unreadable", "detail": f"launch of process {pid} unobserved"})
+        from ouroboros.launch_custody import unconfirmed_process_blocker, unsettled_rows
+        for record, state in unsettled_rows(root, members, member_rows=member_rows):
+            blockers.append({"kind": "owned_process", "detail": str(record.get("pid"))} if state == "live" else
+                            unconfirmed_process_blocker(record, state))
     except Exception as exc:
         blockers.append({"kind": "tree_custody_unreadable", "detail": str(exc)[:200]})
     return blockers
@@ -811,7 +812,8 @@ class ColdSleepBlocked(ValueError):
     def __init__(self, blockers):
         self.blockers = blockers
         super().__init__("a cold sleep would leave this task's own work unwatched: "
-                         + "; ".join(f"{b['kind']} {b.get('run_id') or b.get('name') or b.get('detail') or ''}"
+                         + "; ".join(f"{b['kind']} "
+                                     f"{b.get('run_id') or b.get('name') or b.get('pid') or b.get('detail') or ''}"
                                      for b in blockers)
                          + " — sleep warm, wait for them, or stop them first")
 

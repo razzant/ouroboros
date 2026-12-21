@@ -86,3 +86,34 @@ def process_zombie(pid: int) -> bool | None:
         record = platform_darwin_abi.kernel_birth(pid)
         return record[2] if record else None
     return None
+
+
+def observe_process(pid: int) -> tuple[str | None, bool | None]:
+    """An addressed, validated birth token and whether that process can still run.
+
+    No process-table scan or ps fallback. A hidden procfs record alone cannot establish absence.
+    Read the thread count with its state: a zombie leader can have live threads.
+    """
+    from ouroboros import platform_layer as pl
+
+    if type(pid) is not int or not 0 < pid < (2**32 if pl.IS_WINDOWS else 2**31):
+        return None, None
+    if pl.IS_WINDOWS:
+        return pl.windows_process_observation(pid)
+    if pl.pid_provably_gone(pid):
+        return None, False
+    if platform_darwin_abi.IS_DARWIN:
+        if record := platform_darwin_abi.kernel_birth(pid):
+            return f"darwin-start:{record[0]}.{record[1]:06d}", not record[2]
+    elif pl.IS_LINUX:
+        from ouroboros.process_containment import _stat_fields_live
+
+        try:
+            ticks, fields = pl.linux_process_stat(pid)
+            if ticks > 0 and len(fields[0]) == 1 and int(fields[17]) > 0:
+                token = f"{ticks}.{pl._proc_boot_id()}"
+                if birth_identity(token):
+                    return token, _stat_fields_live(fields)
+        except (OSError, ValueError, IndexError):
+            return None, None
+    return None, None
