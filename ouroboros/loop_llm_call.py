@@ -611,8 +611,9 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
                 and isinstance(exc, ClaudexorModelError) and (exc.problem.get("context") or {}).get("stage") in {"event", "terminal"}
                 and getattr(physical_attempt_capture_from_exception(exc), "state", None) == "settled"))):
         return LlmErrorClassification("provider_transient", True, status_code, vendor_code, retry_after_sec=retry_after)
-    # Its current path's own words, else its printed form: an earlier upstream attempt never re-types the final answer.
-    low = "\n".join([text for _speaker, text, history in answer.said if not history] or [safe]).lower()
+    # The printout can repeat the rejected input even when the validator stated no sentence of its own.
+    printed = "" if answer.validator_echo else safe
+    low = ("\n".join(text for _, text, history in answer.said if not history) or printed).lower()
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return LlmErrorClassification("context_overflow", False, status_code, provider_code, basis="typed",
                                       said=(size_refusal(answer, status_code, [provider_code]) or (*[""] * 2, *answer.innermost()))[2:])
@@ -633,7 +634,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if (provider_code.lower() in _RETRYABLE_PROVIDER_CODES or status_code == 429
             or (not status_code and _is_rate_limit_text(low))):
         return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
-    if size := size_refusal(answer, status_code, printed=safe):  # size evidence outranks output words on the same answer
+    if size := size_refusal(answer, status_code, printed=printed):  # size evidence outranks output words on the same answer
         return LlmErrorClassification("context_overflow", False, status_code, size[1] or provider_code, basis=size[0], said=size[2:])
     # A refusal the provider's own code and wording explain is no untyped client refusal, so the secondary
     # cited-number step (``context_anchor.cited_limit_refusal``, untyped only) and raw exception repr take nothing
@@ -641,7 +642,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     # SDK printouts can repeat a rejected parameter or a validator's echoed request, neither is a size limit.
     typed_param = cited_size_refusal(answer) or (status_code in (400, 422) and bool(request_parameter_refusal(exc)[1]))
     untyped = status_code in SIZE_REFUSAL_STATUSES and not typed_param
-    output_texts = (*(row[1] for row in answer.said), *(() if typed_param or answer.validator_echo else (safe,)))
+    output_texts = (*(row[1] for row in answer.said), *(() if typed_param else (printed,)))
     if size_family and any(_output_or_body_size_message(text) for text in output_texts):
         return LlmErrorClassification("request_too_large", False, status_code, provider_code, untyped=untyped)
     # Keep the size/output-limit rules above. Claudexor's accepted-response terminal can name an ordinary

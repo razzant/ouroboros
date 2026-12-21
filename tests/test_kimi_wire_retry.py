@@ -829,8 +829,54 @@ def test_wrapped_validator_keeps_distinct_reasons_with_same_field_name():
     assert {"string_type", "invalid_api_key"} <= set(answer.own_codes())
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("body_case", ["provider-size", "quoted-size", "billed"])
+def test_returned_validator_uses_whole_reply_for_size(peer, monkeypatch, asynchronous, body_case):
+    from ouroboros.loop_llm_call import _classify_empty_response
+
+    server, evidence = peer
+    row, model = FIXED[int(asynchronous)]
+    route = _route(row, model, monkeypatch, server)
+    detail = "This model's maximum context length is 128000 tokens."
+    text = f"  {detail}\r\n"
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
+
+    def refuse():
+        _, error = _sealed_refusal(server.requests[-1][1], "serialized")
+        reply = {**server.body, "choices": [], "error": error}
+        reply.pop("usage")
+        if body_case == "provider-size":
+            reply["detail"] = detail
+        elif body_case == "billed":
+            reply["usage"] = {"cost": 0.02}
+        return httpx.Response(200, json=reply)
+
+    _install_response(monkeypatch, refuse, match=lambda body: isinstance(body["messages"][3]["content"], list))
+    msg, usage = _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    posts = [(request, body) for request, body in server.requests if request.method == "POST"]
+    assert len(posts) == (2 if body_case == "quoted-size" else 1)
+    for request, body in posts:
+        _assert_binding(request, body, row, model)
+    first = posts[0][1]
+    assert first["messages"][3]["content"] == [{"type": "text", "text": text, "cache_control": HOUR}]
+    assert not evidence.exists()
+    if body_case == "quoted-size":
+        first["messages"][3]["content"] = text
+        assert posts[1][1] == first and msg["content"] == "OK" and "provider_error" not in usage
+    else:
+        error = usage["provider_error"]
+        assert error["code"] == 400 and error["type"] == "BadRequestError" and error["kind"] == "provider_error"
+        event = _classify_empty_response(usage, msg)
+        if body_case == "provider-size":
+            assert error["message"] == detail and error["answer"]["basis"] == "frozen"
+            assert event == ("remote_context_overflow", False, True)
+        else:
+            assert event[0] == "provider_body_error" and event[2]
+
+
+@pytest.mark.parametrize("has_message", [True, False], ids=["validator-sentence", "validator-no-sentence"])
 @pytest.mark.parametrize("provider_output_limit", [False, True], ids=["quoted-output-limit", "actual-output-limit"])
-def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monkeypatch, provider_output_limit):
+def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monkeypatch, provider_output_limit, has_message):
     from ouroboros.loop_llm_call import classify_llm_exception
 
     server, _ = peer
@@ -840,6 +886,8 @@ def test_wrapped_validator_terminal_output_limit_comes_from_provider(peer, monke
 
     def refuse():
         status, body = _sealed_refusal(server.requests[-1][1], "serialized")
+        if not has_message:
+            body["message"] = body["message"].replace("'msg': 'Input should be a valid string', ", "")
         if provider_output_limit:
             body["detail"] = "max_tokens must not exceed 64."
         return httpx.Response(status, json=_wrap_validator_message(body, as_object=False))

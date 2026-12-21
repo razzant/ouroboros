@@ -91,7 +91,7 @@ def _before_dispatch(target, candidate, request):
 
 def _retryable_body_error(client: Any, body: Any, response: Any) -> Optional[Dict[str, Any]]:
     error = client._provider_body_error(body)
-    if error and (returned_retry_conflicts(body, response, last_physical_attempt_capture())
+    if error and (is_size_refusal(body) or returned_retry_conflicts(body, response, last_physical_attempt_capture())
                   or (error.get("code") == 402 or "_stream_receipt" in body) and returned_refusal_conflicts(
                       last_physical_attempt_capture(), body, error.get("code"))):
         return None
@@ -131,7 +131,8 @@ def _rediscovers_on_failure(driver: Any) -> Any:
 
 def _plan_returned_wire_repair(client, response, candidate, sent, target):
     body = _plain(response)
-    if not (error := client._provider_body_error(body)):
+    # Size is stated by the whole reply; the rejected field still belongs to the error node.
+    if not (error := client._provider_body_error(body)) or is_size_refusal(body):
         return None
     strict = cache(lambda: _retryable_body_error(client, body, response) is None)
     return (client._retry_without_prompt_cache_parameter(sent, target, error, prework_conflict=strict)
@@ -499,9 +500,7 @@ class _RecoveryLadderMixin:
         except Exception:
             return None
         err = _retryable_body_error(self, resp_dict, resp)
-        if not err or is_size_refusal(err):  # read on the whole object, before the transient heuristic below
-            return None
-        if not self._is_transient_body_error(err):
+        if not err or not self._is_transient_body_error(err):
             return None
         reroute = self._reroute_same_model_kwargs(
             target, kwargs, allow_portable_reasoning=True
@@ -530,7 +529,7 @@ class _RecoveryLadderMixin:
         except Exception:
             return None
         body_err = _retryable_body_error(self, resp_dict, resp)
-        if not isinstance(body_err, dict) or is_size_refusal(body_err):
+        if not body_err:
             return None
         try:
             code = int(body_err.get("code") or 0)
