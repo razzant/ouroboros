@@ -1309,6 +1309,11 @@ def _content_or_usage_shows_work(body: dict, raw: dict) -> bool:
                 message = choice.get("message") or choice.get("delta")
                 if isinstance(message, dict) and any(value for key, value in message.items() if key != "role"):
                     return True
+    for node in (body, raw):
+        details = node.get("cost_details")
+        amount = details.get("upstream_inference_completions_cost") if isinstance(details, dict) else None
+        if amount is not None and provider_cost_value(amount) != 0:
+            return True  # A completion charge or unreadable amount vetoes retry without pricing the attempt.
     return provider_tool_work(raw) or not _reported_usage_empty(raw, _reported_token_usage(raw))
 
 

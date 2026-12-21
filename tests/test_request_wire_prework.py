@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros import net_transport
 from ouroboros.llm import LLMClient
+from ouroboros.llm_route_options import with_work_route_options
 from ouroboros.llm_stream import AssembledResponse
 from tests._openrouter_wire import (_keepalive_wire, completion, http_error, isolated as isolated, payload, rows,
                                     run_driver, target)
@@ -102,9 +103,10 @@ def _wire(monkeypatch, status, refusal):
     return posts
 
 
-def _send(model, *, asynchronous, **options):
+def _send(model, *, asynchronous, messages=None, **options):
     client = LLMClient()
-    call = dict(messages=[{"role": "user", "content": "Reply."}], model=model, max_tokens=16, **options)
+    call = dict(messages=messages if messages is not None else [{"role": "user", "content": "Reply."}],
+                model=model, max_tokens=16, **options)
     if not asynchronous:
         try:
             return client.chat(**call)
@@ -145,19 +147,56 @@ def test_aimlapi_route_bill_on_a_raised_refusal_stops_the_repair(isolated, monke
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("charge", [0.002, 0], ids=["charged", "uncharged"])
-def test_openrouter_completion_charge_keeps_a_returned_refusal_final(isolated, monkeypatch, charge, asynchronous):
-    """A refused HTTP-200 body whose only amount is the upstream's completion charge (synthetic)."""
+@pytest.mark.parametrize("charge", [0.002, "unreadable", 0], ids=["charged", "malformed", "zero"])
+@pytest.mark.parametrize("status, on_frame", [
+    pytest.param(200, False, id="returned-active-routing"),
+    pytest.param(400, False, id="raised-replay-usage"),
+    pytest.param(400, True, id="raised-replay-frame"),
+])
+def test_openrouter_completion_charge_keeps_refusal_final(isolated, monkeypatch, charge, status, on_frame, asynchronous):
+    """A synthetic partial bill must stop the next rung too: layer shed for a body error, replay strip for HTTP 400."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-key")
-    posts = _wire(monkeypatch, 200, {
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(isolated))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(isolated / "settings.json"))
+    monkeypatch.setattr("ouroboros.serving_preferences._WORK_REFUSALS", {})
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *args, **kwargs: None)
+    error = ({"code": 400, "param": "session_id", "message": "Unsupported parameter: session_id"} if status == 200
+             else {"code": 400, "message": "Corrupted thought signature"})
+    cost = {"cost_details": {"upstream_inference_completions_cost": charge}}
+    refusal = {
         "id": "gen-refused", "object": "chat.completion", "created": 0, "model": "vendor/model", "choices": [],
-        "error": {"code": 400, "param": "session_id", "message": "Unsupported parameter: session_id"},
-        "usage": {"cost_details": {"upstream_inference_completions_cost": charge}}})
-    message, usage = _send("openrouter::vendor/model", asynchronous=asynchronous, cache_affinity="fixture-affinity")
+        "error": error, **(cost if on_frame else {"usage": cost})}
+    posts = _wire(monkeypatch, status, refusal)
+    model = "openrouter::vendor/model"
+    replay = [{"type": "reasoning.encrypted", "data": "fixture"}]
+    options = {"cache_affinity": "fixture-affinity"} if status == 200 else {"messages": [
+        {"role": "user", "content": "Begin."},
+        {"role": "assistant", "content": "I started.", "reasoning_details": replay},
+        {"role": "user", "content": "Continue."},
+    ]}
+    with with_work_route_options({"ignore": ["Anthropic"]}, route=model):
+        if status == 400 and charge != 0:
+            with pytest.raises(openai.BadRequestError) as failed:
+                _send(model, asynchronous=asynchronous, **options)
+            assert failed.value.response.json() == refusal
+        else:
+            message, usage = _send(model, asynchronous=asynchronous, **options)
     assert {url for url, _ in posts} == {"https://openrouter.ai/api/v1/chat/completions"}
-    assert posts[0][1]["session_id"].startswith("ouroboros-session-")
-    if charge:
-        assert len(posts) == 1 and usage["provider_error"]
+    first = posts[0][1]
+    assert first["provider"]["ignore"] == ["Anthropic"]
+    if status == 200:
+        assert first["session_id"].startswith("ouroboros-session-")
     else:
-        [(_, first), (_, second)] = posts
-        assert message["content"] == "ok" and first.pop("session_id") and first == second
+        assert first["messages"][1]["reasoning_details"] == replay
+    assert len(posts) == len(rows(isolated)) == (2 if charge == 0 else 1)
+    if charge != 0:
+        if status == 200:
+            assert usage["provider_error"]["code"] == 400
+        return
+    second = posts[1][1]
+    assert message["content"] == "ok" and second["model"] == first["model"]
+    if status == 200:
+        assert second == {key: value for key, value in first.items() if key != "session_id"}
+    else:
+        assert second["provider"]["ignore"] == ["Anthropic"]
+        assert second["messages"][1] == {"role": "assistant", "content": "I started."}

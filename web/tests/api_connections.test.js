@@ -21,7 +21,7 @@ import { isQwenCloudRow } from '../modules/qwencloud_preset.js';
 // Setup retains the shared provider cards, each with its keys and forms.
 const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('');
 import {
-    cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage,
+    cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage, keyHeads,
 } from '../modules/settings_connections.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { buttonsIn } from './helpers/button_html.js';
@@ -295,6 +295,16 @@ test('a row says what is true of its key now: status, use, and who provides it',
     assert.match(cacheHintsNote({ cache_hints: { refused: true, learned_at: '2026-10-20T10:00:00Z' } }),
         /^Cache hints: refused by this server since /);
     assert.equal(cacheHintsNote({ cache_hints: { refused: false } }), '');
+});
+
+test('Accounts names a saved Second check using its API key, and skips the local spelling', (t) => {
+    t.after(() => adoptConnectionLabels([]));
+    const id = 'openai-compatible@local-vllm';
+    const meta = (model) => keyHeads({ ...SETTINGS, OUROBOROS_MODEL_SAFETY_RECHECK: model })
+        .keys.find((key) => key.id === id).meta;
+    assert.equal(meta(`${id}::checker`), 'Second check');
+    assert.equal(meta(`${id}::checker (local)`), 'No role uses it');
+    assert.equal(meta(''), 'No role uses it');
 });
 
 test('a new key takes a stored name from its label once; the setting reads safely', () => {

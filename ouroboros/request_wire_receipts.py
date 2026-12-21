@@ -459,11 +459,12 @@ def drop_cache_hint(payload: Dict[str, Any], field: str, *, at: str = "", flatte
                 extended = True
             elif extended and id(holder) in changed:
                 holder.pop("cache_control")
-    if field != "cache_control" or not (flatten or restore):
+    flatten = flatten and field == "cache_control"
+    dropped = {id(holder) for holder in holders if "cache_control" not in holder} if restore else set()
+    if not (flatten or dropped):
         return
     # A user/tool row that became a one-part text list to carry its marker reads as the
     # plain string again, the shape this lane sent before it carried markers.
-    dropped = {id(holder) for holder in holders}
     for message in payload.get("messages") or ():
         content = message.get("content") if isinstance(message, dict) else None
         if (isinstance(content, list) and len(content) == 1 and message.get("role") in {"user", "tool"}

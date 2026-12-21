@@ -464,6 +464,31 @@ def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monke
 HOUR = {"type": "ephemeral", "ttl": "1h"}
 
 
+def test_carrierless_ttl_retry_restores_only_the_tool_result_whose_marker_is_dropped():
+    from ouroboros.request_wire_recovery import plan_nonlearning_optional_retry
+
+    text = "  first\r\nsecond\n"
+    body = {"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "Read the fixture."}]},
+        {"role": "tool", "tool_call_id": "first", "content": [{"type": "text", "text": text,
+                                                              "cache_control": dict(HOUR)}]},
+        {"role": "tool", "tool_call_id": "second", "content": [{"type": "text", "text": "other",
+                                                               "cache_control": dict(HOUR)}]},
+        {"role": "tool", "tool_call_id": "third", "content": [{"type": "text", "text": "unmarked"}]},
+    ]}
+    unchanged = copy.deepcopy(body)
+    for index in (1, 2):
+        refusal = {**TTL, "param": f"messages.{index}.content.0.cache_control.ttl", "code": 400}
+        expected = copy.deepcopy(unchanged)
+        row = expected["messages"][index]
+        if index == 1:  # A default marker cannot precede the second tool result's 1h marker.
+            row["content"] = text
+        else:
+            row["content"][0]["cache_control"].pop("ttl")
+        assert plan_nonlearning_optional_retry(body, error=refusal, body_error=True) == expected
+        assert body == unchanged
+
+
 def _sealed_transcript(route, server, *, asynchronous, text="four", user_mark=False):
     """Main's transcript after one tool exchange, sealed at the tool result's row or at a following user turn."""
     server.exchange = True

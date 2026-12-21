@@ -12,7 +12,7 @@ import { taskDoneIsTerminal } from './log_events.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import { CONNECTIONS_KEY, connectionRows, keyPath } from './settings_connections.js';
 import { enginePath } from './settings_engine_connections.js';
-import { KIMI_CODE } from './kimi_code_preset.js';
+import { KIMI_CODE, kimiPlan } from './kimi_code_preset.js';
 import { fmt, tx, withPassiveLookups } from './i18n.js';
 
 /** Settings deep-link path for an API ``connection_id`` (``openrouter`` or ``openrouter@name``); empty for non-API rows. */
@@ -502,14 +502,15 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         // A wait whose refusal proved both causes carries its quota window too; the row's own evidence.
         const quotaClock = quota || mixed;
         const timed = (row.reason === 'quota' || mixedWait || poolWait) && observesAccess;
-        const membership = row.connection_profile === KIMI_CODE.profile;
+        const plan = kimiPlan(row.connection_profile), membership = plan === KIMI_CODE;
         // The host's typed fact: the membership's usage window is spent. Its direct route watches no reset.
         const windowSpent = membership && row.refusal_code === 'subscription_window_exhausted';
         sayAt('[data-wait-role]', modelWaitRoleLabel(row.role, true));
         sayAt('[data-wait-reason]', tx(windowSpent ? 'Membership usage limit reached' : apiRefusal || modelWaitReasonLabel(reason, observesAccess)));
         const route = parseModelSource(row.model);
         const key = routeConnectionId(row.model);
-        const access = keyOff || apiRefusal ? (key ? connectionLabel(key) : apiProviderLabel(route.source))
+        const access = keyOff || apiRefusal ? [key ? connectionLabel(key) : apiProviderLabel(route.source),
+            plan && tx(plan.pay, membership ? 'model.pay.membership' : 'model.pay.payg')].filter(Boolean).join(' · ')
             : windowSpent ? tx('Kimi Code membership key') : !observesAccess ? tx('Configured API access')
                 : row.credential_profile_id ? fmt('Account: {id}', { id: row.credential_profile_id }) : tx('Auto rotation');
         sayAt('[data-wait-model]', fmt('{model} · {access}', { model: route.model || row.model || tx('Model'), access }));
@@ -778,12 +779,11 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         if (view.editor || view.loading) return;
         view.loading = true;
         try {
-            settingsPromise ||= apiClient.settings(readAbort.signal, read).catch((error) => {
-                settingsPromise = null; throw error;
-            });
+            // Share only the pending read. Each new editor loads the Settings seen at its opening.
+            settingsPromise ||= apiClient.settings(readAbort.signal, read).finally(() => { settingsPromise = null; });
             const settings = await settingsPromise;
-            adoptConnectionLabels(settings?._meta?.connections);
             if (destroyed || !view.node.isConnected || view.row.state !== 'waiting') return;
+            adoptConnectionLabels(settings?._meta?.connections);
             const id = view.editorId;
             onDomWrite(() => {
                 view.error = '';

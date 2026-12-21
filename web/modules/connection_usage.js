@@ -32,6 +32,7 @@ export function connectionUsage(settings = {}, slots = []) {
             .forEach((entry, index) => note(entry, `Fallback ${index + 1}`, useLocal));
     }
     note(settings?.OUROBOROS_MAIN_CHAT_MODEL, 'Main chat');
+    note(settings?.OUROBOROS_MODEL_SAFETY_RECHECK, 'Second check');
     let roster = settings?.OUROBOROS_SUBAGENTS;
     if (typeof roster === 'string') {
         try { roster = JSON.parse(roster); } catch { roster = null; }

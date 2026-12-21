@@ -53,14 +53,6 @@ def string_refusal_path(message: str, typed: str = "") -> str:
     return (typed or stated).removeprefix("body.") if len(paths) == 1 else ""
 
 
-def _output_billed(raw: dict) -> bool:
-    """An upstream's completion charge (OpenRouter ``cost_details``) bills generated output with no total
-    reported; a zero one, as on a prompt-only refusal, does not. Unknown amounts count as charged."""
-    details = raw.get("cost_details")
-    amount = details.get("upstream_inference_completions_cost") if isinstance(details, dict) else None
-    return amount is not None and usage.provider_cost_value(amount) != 0
-
-
 def _received_work(body: Any, provider: str = "") -> bool:
     """Read actual bills, tokens and content, including in a gateway's quoted reply. The physical attempt's
     provider reads a route-owned bill as billing does (AI/ML API ``meta.usage.usd_spent``)."""
@@ -90,8 +82,7 @@ def _received_work(body: Any, provider: str = "") -> bool:
             if bill.invalid or (bill.chosen and bill.chosen[0] > 0):
                 return True
             for frame, _, tokens in reports:
-                if any(_output_billed(raw) or usage._content_or_usage_shows_work(frame, raw)
-                       for raw in (tokens, frame)):
+                if any(usage._content_or_usage_shows_work(frame, raw) for raw in (tokens, frame)):
                     return True
                 for meta in usage._metadata_carriers(frame):
                     pending.extend(meta[key] for key in ("raw", "attempt", "attempts") if meta.get(key))
