@@ -252,7 +252,8 @@ def test_other_conversation_repeat_reads_its_earlier_occurrence(tmp_path, indexe
         assert 'read_gap' in earlier and 'read' not in earlier, earlier
 
 
-def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path):
+@pytest.mark.parametrize('quiet', [False, True], ids=['plain', 'quiet'])
+def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path, quiet):
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.memory_form_facts import memory_composition
     from tests._dialogue import import_all
@@ -260,7 +261,8 @@ def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path):
     first = shared.msg('2026-11-29T00:01:00Z', 'Start in Main.')
     finish = shared.msg('2026-11-29T00:02:00Z', 'Finished.', direction='system', type='task_summary',
                         task_id='speaker01', status='completed', summary_kind='terminal_root_projection',
-                        wake_summary_own=True, wake_summary='A finished exchange.')
+                        wake_summary_own=True, wake_summary='A finished exchange.',
+                        quiet_effective=quiet, wake_silent=quiet)
     shared.append(tmp_path / 'archive' / shared.ARCHIVE_ONE, first, finish)
     shared.append(tmp_path / 'archive' / shared.ARCHIVE_TWO, finish)
     import_all(tmp_path)
@@ -279,7 +281,53 @@ def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path):
     address = chat_chain.format_address(chat_chain.row_address(finish))
     copy = f"copy:{later}#{chat_chain.source_row_id(finish)}"
     assert _read_positions(tmp_path, address, address) == [earlier]
-    assert copy in line and _positions(tmp_path, source['read']) == [later], (line, source)
+    assert _positions(tmp_path, source['read']) == [later], source
+    assert copy in line, line
+    [description] = [s for _, s in forms.holding_room(snap, level)['largest'] if s.startswith('work gists,')]
+    _, args = _read_unit(tmp_path, description)
+    assert args == {'room_id': '1', 'from': copy, 'to': copy}, description
+    assert _read_positions(tmp_path, args['from'], args['to']) == [later]
+
+    if not quiet:
+        local = replace(_main_snapshot(tmp_path), story=[], conversations=[])
+        [task] = [t for t in local.room['lane2'] if t.get('task') == 'speaker01']
+        assert task['gist']['pos'] == later
+        [description] = [s for _, s in forms.holding_room(local, mv.FULL_VIEW)['largest'] if s.startswith('task gists,')]
+        _, args = _read_unit(tmp_path, description)
+        assert args == {'room_id': '1', 'from': copy, 'to': copy}, description
+        assert _read_positions(tmp_path, args['from'], args['to']) == [later]
+
+
+def test_f7_names_the_native_copy_after_the_legacy_frontier(tmp_path):
+    from ouroboros.chronicle_store import ChronicleStore
+    from tests._dialogue import import_all
+
+    owner = shared.msg('2026-11-29T00:01:00Z', 'The shared opening.', client_message_id='shared-opening')
+    first = shared.msg('2026-11-29T00:02:00Z', 'Only in the first archive.')
+    second = shared.msg('2026-11-29T00:03:00Z', 'Only in the second archive.')
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_ONE, owner, first)
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_TWO, owner, second)
+    import_all(tmp_path)
+    store = ChronicleStore(tmp_path)
+    assert store.ensure_activated()['kind'] == 'activation'
+    assert store.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 2}}).ok
+    address = chat_chain.format_address(chat_chain.row_address(owner))
+    assert _read_positions(tmp_path, address, address) == [0]
+
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
+    group, room = next((g, r) for g in snap.conversations for r in g['rooms'] if r['room_id'] == '1')
+    [word] = [w for w in room['words'] if w['pos'] == 2]
+    assert word['owner_side'] and word['address'] == address
+    assert all('this copy reads as' not in w['line'] for w in room['words'] if w['pos'] == 3)
+    snap = replace(snap, story=[], room=None, conversations=[{**group, 'rooms': [room]}])
+    level = mv.FloorLevel((('F7', (word['id'],)),))
+    pointer = next(line for line in mv.render_room(snap, level).splitlines() if address in line and '(words,' in line)
+    match = re.search(r'; this copy reads as (copy:\d+#[0-9a-f]{64})', pointer)
+    assert match, pointer
+    named = match.group(1)
+    assert named in word['line'] and word['text'] not in pointer
+    assert _read_positions(tmp_path, named, named) == [2]
 
 
 def _main_snapshot(tmp_path):

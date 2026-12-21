@@ -939,8 +939,9 @@ def test_retained_project_input_keeps_the_provable_first_stream_copy(tmp_path, m
     reader = _context(tmp_path, task='reader03', room=room)
     listing = _memory_read(reader, node_id=node, members=True)
     opened, read = _follow_all(reader, listing, room)
-    # These old pages have no ordered telling anchors or saved pin for the disputed interior occurrence.
-    missing = (legacy and ingress == 'stamped-telegram-reply' and selector == 'conversation') or selector == 'page-range'
+    # The old conversation-page writer projected both copies of the fixed Telegram Reply and took the
+    # least ordinal. A pre-index range page could have read either; its unordered endpoints prove neither.
+    missing = selector == 'page-range'
     expected = (start, middle, end) if missing else (start, middle, owner, end)
     expected_positions = {0, 1, 2, 4}
     if missing:

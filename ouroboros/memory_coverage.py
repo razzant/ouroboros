@@ -408,12 +408,25 @@ def copy_admission_may_vary(room: str, entry: RowEntry, projects: ProjectChats) 
     return (bool(row.get("source_keys")) if "text_chars" in row and "text" not in row else source_words(row) is not None)
 
 
-def retained_copy_positions(root, room, matched, named, whole, *, refs, span, end, limits, fences, gaps):
+def _stamped_project_reply(room, entry):
+    """An inbound Telegram Reply whose durable destination already placed every copy in the old open projection."""
+    from ouroboros.chat_references import telegram_chat_row
+
+    address, row, _ = entry
+    ref = row.get("reply_to")
+    target = ref.get("telegram_room_chat_id") if isinstance(ref, Mapping) and not ref.get("unresolved") else None
+    return (type(target) is int and target > WEB_UI_CHAT_ID and str(target) == room and row.get("direction") == "in"
+            and telegram_chat_row(row.get("source"), int(address["chat_id"]), row.get("client_message_id")))
+
+
+def retained_copy_positions(root, room, matched, named, whole, *, refs, span, end, limits, fences, gaps,
+                            conversation_page=False):
     """Prove a position for unpinned digests whose copies may have been admitted differently at publication.
 
     A telling orders its room's refs by ordinal. A page does not promise that order. Use only pinned or
-    singleton-slot anchors and proven physical envelopes, never today's membership to rule out an older copy.
-    A key with a value of None was disputed but lacked proof. Batch contested slots once per answer.
+    singleton-slot anchors and proven envelopes. Old conversation pages picked the least ordinal in their
+    open projection; a stamped Telegram Reply joined that Project before any per-copy reader indexing.
+    New pages pin rivals at write time. A key with None lacked proof. Batch contested slots once per answer.
     """
     from ouroboros import chat_chain, dialogue_positions, dialogue_store
 
@@ -450,6 +463,11 @@ def retained_copy_positions(root, room, matched, named, whole, *, refs, span, en
     base_low, base_high = (span[0] - 1, span[1] + 1) if span else (float("-inf"), float("inf"))
     if type(end) is int:
         base_high = min(base_high, end + 1)
+    # No other selector inherits the old conversation page's projection-before-dedup rule. Require a
+    # certain cutoff as well as the saved ordinal envelope, and keep the selected position even if no
+    # current reader holds it. A later index rebuild is not evidence that the old writer took another copy.
+    stamped = ({entry[0]["row_sha256"] for entry in matched if _stamped_project_reply(room, entry)}
+               if conversation_page and span and len(limits) == 1 and limits[0][:2] == limits[0][2:] else set())
     result = {}
     for sha, slot in disputed.items():
         rank = bisect_left(anchors, (ranks[sha], base_low)) if sha in ranks else 0
@@ -457,7 +475,8 @@ def retained_copy_positions(root, room, matched, named, whole, *, refs, span, en
         high = min(base_high, anchors[rank][1]) if sha in ranks and rank < len(anchors) else base_high
         possible = [pos for pos in alternatives[slot, sha] if pos is None or low < pos < high]
         unknown = gaps or any(pos is None or low < pos < high for pos in opaque[slot])
-        result[sha] = possible[0] if not unknown and len(possible) == 1 else None
+        result[sha] = (min(possible) if not unknown and possible and None not in possible
+                       and (len(possible) == 1 or sha in stamped) else None)
     return result
 
 

@@ -674,8 +674,7 @@ def _holding_room(snapshot, level):
     for task in room.get("lane2", ()):
         if task.get("gist") and (task["first"] not in gone.get("F1", ()) or task["first"] in only_gists) and task.get("task") not in folded:
             gist, alone = task["gist"], task["first"] in only_gists
-            hold("task gists", "", f"memory_read(room_id='{gist['room_id']}', rows=true, "
-                 f"from='{gist['address']}', to='{gist['address']}')", label="work " + task["task"],
+            hold("task gists", "", _rows_reader(gist["room_id"], [gist]), label="work " + task["task"],
                  tokens=held(("task gist", id(task), alone), lambda: task_gist_line(task, room["room_id"]) if alone
                              else task_line(task)))
     grouped_rows = {r["address"] for r in aggregate}
@@ -873,10 +872,12 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                 for (work, gist), line in zip(gists, lines):
                     # Each room showing its replies here reads its part; else the telling's own row reads in the room
                     # the capture found it in (the chat in its address only where a view recorded no room).
-                    own = gist.get("room_id") or gist["address"].partition("@")[0].removeprefix("row:")
-                    spans = (form and data["reply_rooms"].get(work)) or [(own, gist["address"], gist["address"])]
-                    pieces.append((mv.json_chars(line), [(_rows_reader(room, bounds=(first, last)), 1)
-                                                        for room, first, last in spans]))
+                    if spans := form and data["reply_rooms"].get(work):
+                        readers = [(_rows_reader(room, bounds=(first, last)), 1) for room, first, last in spans]
+                    else:
+                        own = gist.get("room_id") or gist["address"].partition("@")[0].removeprefix("row:")
+                        readers = [(_rows_reader(own, [gist]), 1)]
+                    pieces.append((mv.json_chars(line), readers))
                 _holding_pieces(entries, "work gists", pieces, group["label"], tokens_of)
             if not form:
                 for remote in group["rooms"]:

@@ -62,7 +62,7 @@ class Readers:
     the frontier at the start an identity's first copy a room holds, in reading order, is its first stored copy, read
     from the rows alone, and so is a sealed one in a room whose whole sealed history is in hand (``full``, the
     ``ordered_seals``); a sealed copy of any other room reads by its ``copy:``. Behind a later frontier one batched read
-    over all these rows says (``first_copies``, one memo a capture), and a row shown from another chat whose first copy
+    over all these rows says (``first_copies``, one memo a capture), and a row whose first copy
     is not among the room's rows in hand is ``unheld``. At the start it asks only about the rows a room shows from
     another chat while that room's own read reports their appearances still being derived (``gaps``): an earlier copy
     may then be missing from its rows, so those not first stored read by ``copy:`` (``unheld``, their lines too).
@@ -88,8 +88,7 @@ class Readers:
             in_hand = {(str(room), address["row_sha256"]) for room, entries in named
                        for address, _meta, pos in entries if pos in self.first}
             self.unheld.update(pos for room, entries in named for address, _meta, pos in entries
-                               if str(address.get("chat_id")) != str(room)
-                               and (str(room), address["row_sha256"]) not in in_hand)
+                               if (str(room), address["row_sha256"]) not in in_hand)
         else:
             self.first = set()
             for entries in (*by_room.values(), *(entries for room, entries in arrivals.items() if room in full)):
@@ -360,7 +359,11 @@ def gists(by_room, format_address, *other_sources, readers=None):
                 if (meta.get("wake_summary_own") is True and type(attempt) is int and meta.get("type") == "task_summary"
                         and meta.get("summary_kind") in TERMINAL_SUMMARY_KINDS):
                     proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
-                if pos >= found.get(task, {}).get("pos", -1):
+                prior = found.get(task, {})
+                # Quiet and sealed projections can repeat the same occurrence without its room reader.
+                if name is None and pos == prior.get("pos") and room == prior["room_id"] and "reader" in prior:
+                    continue
+                if pos >= prior.get("pos", -1):
                     found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
                                    "room_id": room, "address": format_address(address), "pos": pos,
                                    **(reader_field(entry, name) if name is not None else {})}

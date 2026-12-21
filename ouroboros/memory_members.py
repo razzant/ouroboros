@@ -829,7 +829,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
         named_here.update(retained_copy_positions(root, room, matched, named_here, whole, span=span, end=end,
                           refs=rooms.get(room) if span and record.get("kind") == "telling" else None,
-                          limits=proven, fences=() if any(picked) else proof, gaps=gaps))
+                          limits=proven, fences=() if any(picked) else proof, gaps=gaps, conversation_page=covers.get("mode") == "conversation"))
         return (*_taken(matched, firsts, named_here, settled, choice), firsts)
 
     stored, index = [], None
