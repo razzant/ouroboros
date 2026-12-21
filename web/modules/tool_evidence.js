@@ -83,6 +83,7 @@ export function noteToolHostMetrics(record, host) {
     if (adopted) {
         fold.coverage = host.evidence.coverage;
         fold.coverageOrder = host.readOrder;
+        fold.coverageSettled = settlementCount(host.evidence.observations);
     }
     if (legacy) fold.legacy = held
         ? { calls: most('calls'), errors: most('errors'), wait_ended: most('wait_ended') > 0, unknown: most('unknown') > 0 }
@@ -114,7 +115,7 @@ export function noteToolHostMetrics(record, host) {
         // fully agree. Keep the bound in Details. A retry, legacy calls or a shorter task window grant no such proof.
         const matched = total && since && sound && adopted && host.owned === true && host.calls === seen && seen > 0
             && !fold.legacy?.calls && coverageAgrees(fold.coverage, seen)
-            && matchingSettlements(host.evidence.observations, executions.length);
+            && fold.coverageSettled === executions.length;
         if (adopted && !boundedRead(fold.coverage) && !toolReadFailed(fold.coverage) || held || live && !recovering
             || matched || total && since && sound && host.stated === true)
             fold.gap = record.toolsGap = fold.held = undefined;
@@ -128,16 +129,18 @@ export function noteToolHostMetrics(record, host) {
     const running = Number.isInteger(host?.calls) && host.readOrder != null && host.stated !== true;
     if (running) for (const call of fold.calls.values()) if (!call.heard && call.readAt === host.readOrder) call.counted = true;
     const aggRead = running && order >= (known.aggRead ?? -Infinity) ? order : known.aggRead;
-    // Associate the scope with the aggregate's read, in either carrier order; a later journal alone cannot fix its deficit.
-    const aggCoverage = aggRead == null ? undefined : aggRead === fold.coverageOrder ? fold.coverage
-        : aggRead === known.aggRead ? known.aggCoverage : undefined;
+    // Scope and identified settlements belong to the same read as the aggregate, in either carrier order.
+    // A later journal alone cannot fix its deficit. In particular `matched` includes starts and nonexecutions.
+    const aggScope = aggRead == null ? undefined : aggRead === fold.coverageOrder
+        ? { coverage: fold.coverage, settled: fold.coverageSettled }
+        : aggRead === known.aggRead ? known.aggScope : undefined;
     const listed = list => Object.values(list || {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
     const next = host?.counts, size = typeof next === 'object' && listed(next);
     const counts = size && size >= listed(known.counts) ? next : known.counts ?? null;
     fold.host = {
         attempt: record.cardAttempt,
         calls: rise('calls'), errors: host?.errors ?? known.errors ?? null, routing: rise('routing'), completion: rise('completion'), counts,
-        final: Boolean(known.final || Number.isInteger(host?.calls) && !running), aggRead, aggCoverage,
+        final: Boolean(known.final || Number.isInteger(host?.calls) && !running), aggRead, aggScope,
         // A new count names its waits (possibly none); an old one has no such list.
         waits: host?.waits ? new Set(host.waits.map(id => `tool:${record.groupId}:${id}`))
             : host?.errors == null ? known.waits : undefined,
@@ -258,8 +261,8 @@ const toolReadFailed = coverage => Boolean(coverage && (coverage.gaps?.length
 
 const coverageAgrees = (scope, seen) => scope.matched === seen && scope.shown === seen
     && Number.isFinite(scope.live_size) && scope.live_size === scope.live_window;
-const matchingSettlements = (observations, seen) => new Set((observations || [])
-    .filter(call => call.fact === 'settled' && !call.notStarted).map(call => call.key)).size === seen;
+const settlementCount = observations => new Set((observations || [])
+    .filter(call => call.fact === 'settled' && !call.notStarted).map(call => call.key)).size;
 
 // A read that stopped at a bound: a counted call without a record is unread behind it, otherwise missing.
 const boundedRead = coverage => Boolean(coverage && (coverage.archives_bounded || coverage.archives_available > coverage.archives
@@ -330,9 +333,9 @@ export function toolEvidenceView(fold = null) {
     const fresh = call => Number.isInteger(host?.calls) && !host.final && !fold.retried && !call.counted;
     const after = executions.filter(fresh).length;
     // A running aggregate can count an unidentified call. Later evidence reaching its number does not prove overlap.
-    const torn = toolReadFailed(coverage) || toolReadFailed(host?.aggCoverage);
+    const torn = toolReadFailed(coverage) || toolReadFailed(host?.aggScope?.coverage);
     const running = Number.isInteger(host?.calls) && !host.final;
-    const short = running && (torn || host.calls > (host.aggCoverage?.matched ?? 0));
+    const short = running && (torn || host.calls > (host.aggScope?.settled ?? 0));
     const ambiguous = after > 0 && (bounded || short || host.calls > executions.length + legacyCalls)
         && host.calls > executions.length - after + legacyCalls;
     // The gateway samples the running aggregate and the journal separately: more matched entries can mean more
@@ -368,7 +371,8 @@ export function toolEvidenceView(fold = null) {
             + (calls && (live.some(call => ['unknown', 'wait_ended'].includes(call.status)) || fold?.legacy?.unknown)
                 ? ` · ${tr('task.tools.outcome_unknown', 'outcome unknown')}` : ''),
         body: '',
-        fullBody: (partial || bounded || unsure ? (partial || gap ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
+        fullBody: (partial || bounded || unsure ? (partial || gap || ambiguous && short && !bounded
+            ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
             : bounded ? tr('task.tools.bounded_window', 'Only recent tool history was read.')
             : tr('task.tools.earlier_attempts', 'Earlier attempts count only the calls seen here.'))
             + (coverage?.source ? ` ${fmt('Source: {source}.', { source: coverage.source })}` : '') + ' ' : '')

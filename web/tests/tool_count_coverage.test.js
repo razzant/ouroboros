@@ -384,6 +384,24 @@ test('R5: a running scalar over a short or torn journal stays a minimum after a 
     assert.deepEqual([view.headline, view.phase], ['4 tool calls', 'calling'], 'c1, c2, c3, then c4');
 });
 
+test('R5: repeating a running scalar with a start in its journal does not identify a missing settlement', () => {
+    const record = card(), start = { key: `tool:${TASK}:c4`, tool: 'read_file', fact: 'started', status: 'unknown' };
+    const read = (observations, size, total) => progress(record, observations, { ...wholeRead, shown: size, matched: size },
+        nextRevisionOrder(), total === undefined ? {} : { tool_calls: total });
+    read(settled(2), 2, 3);
+    live(record, 'start', 'c4');
+    assert.deepEqual(said(record), ['≥3 tool calls', 3]);
+    read([...settled(2), start], 3, 3);
+    assert.deepEqual(said(record), ['≥3 tool calls', 3], 'the third journal entry is a start, not the missing settlement');
+    assert.equal(toolEvidenceView(record.toolFold).phase, 'calling');
+
+    read([...settled(3), start], 4, 3);
+    assert.deepEqual(said(record), ['4 tool calls', null], 'the covering read identifies c1–c3; c4 is still running');
+    assert.equal(toolEvidenceView(record.toolFold).phase, 'calling');
+    read([...settled(3), start], 4);
+    assert.deepEqual(said(record), ['4 tool calls', null], 'a journal-only read keeps the aggregate’s existing proof');
+});
+
 test('R5: a settled earlier carrier proves the total, while a general terminal stamp cannot', () => {
     const completed = { task_terminal_status: 'completed', outcome_final: true,
         tool_errors: 0, routing_tool_calls: 0, completion_tool_calls: 0 };
