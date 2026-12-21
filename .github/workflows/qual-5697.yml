@@ -1,0 +1,174 @@
+name: Qualify chronicle member readers (#5697)
+
+on:
+  push:
+    branches: ['qa/chronicle-members-5697-*']
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BASE_SHA: '1a6af8de3d3697bb442394c67ee5aa6d2a987502'
+      HEAD_SHA: '9606647939c3a442ad629c626336e52f20a59cf6'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set fresh job paths
+        shell: bash
+        run: |
+          echo "EVIDENCE=$RUNNER_TEMP/chronicle-5697-evidence" >> "$GITHUB_ENV"
+          echo "TREES=$RUNNER_TEMP/chronicle-5697-trees" >> "$GITHUB_ENV"
+      - name: Bind the tested trees, workflow overlay and fixtures
+        shell: bash
+        run: |
+          mkdir -p "$EVIDENCE" "$TREES"
+          {
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != "$HEAD_SHA" ]]
+            [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+            git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+            git merge-base --is-ancestor "$HEAD_SHA" "$GITHUB_SHA"
+            prefix=.review-evidence/5697
+            diff -u <(printf '%s\n' .github/workflows/qual-5697.yml "$prefix/bench/test_member_cost.py" "$prefix/probe_members_3179.py" "$prefix/qa/check.py" | sort) \
+              <(git diff --no-renames --name-only "$HEAD_SHA" "$GITHUB_SHA" | sort)
+            printf '%s\n' \
+              "42c640107d6ff73cdda4088f361b6e38e4ca61de5d6447ec9d1f93ddeb2b2467  $prefix/bench/test_member_cost.py" \
+              "0a9e58be38925eed9d480a6cb2233901d15f5b82b7454875700dea2c6ebf6b54  $prefix/probe_members_3179.py" | sha256sum -c -
+            sha256sum "$prefix/bench/test_member_cost.py" "$prefix/probe_members_3179.py" \
+              "$prefix/qa/check.py" .github/workflows/qual-5697.yml > "$EVIDENCE/inputs.sha256"
+            git diff --exit-code "$BASE_SHA" "$HEAD_SHA" -- pyproject.toml uv.lock requirements-runtime.lock \
+              scripts/download_python_standalone.sh .github/actions/setup-python-env/action.yml
+          } > "$EVIDENCE/binding.log" 2>&1
+          cat "$EVIDENCE/binding.log"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Prepare detached checkouts and record committed sizes
+        shell: bash
+        run: |
+          {
+            printf 'workflow_commit=%s\nrun_id=%s\nrun_attempt=%s\nrunner=%s\nimage=%s\n' \
+              "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS/$RUNNER_ARCH" "${ImageVersion:-unknown}"
+            .venv/bin/python -I -c 'import platform,sqlite3; from importlib.metadata import version; print("Python", platform.python_version(), "SQLite", sqlite3.sqlite_version, "pytest", version("pytest"))'
+            uv --version
+            sha256sum pyproject.toml uv.lock requirements-runtime.lock scripts/download_python_standalone.sh
+            for leg in base head; do
+              rev=$BASE_SHA
+              if [[ $leg == head ]]; then rev=$HEAD_SHA; fi
+              git worktree add --detach "$TREES/$leg" "$rev"
+              [[ $(git -C "$TREES/$leg" rev-parse HEAD) == "$rev" ]]
+              [[ $(git -C "$TREES/$leg" rev-parse 'HEAD^{tree}') == "$(git rev-parse "$rev^{tree}")" ]]
+              [[ -z $(git -C "$TREES/$leg" status --porcelain --untracked-files=all) ]]
+              printf '%s_commit=%s\n%s_tree=%s\n' "$leg" "$rev" "$leg" "$(git rev-parse "$rev^{tree}")"
+            done
+          } > "$EVIDENCE/identity.txt" 2>&1
+          cat "$EVIDENCE/identity.txt"
+          {
+            git diff --no-renames --numstat "$BASE_SHA" "$HEAD_SHA"
+            printf '\nbase_bytes\thead_bytes\tpath\n'
+            git diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" | while IFS= read -r -d '' path; do
+              base_bytes=$(git cat-file -s "$BASE_SHA:$path" 2>/dev/null || printf '-')
+              head_bytes=$(git cat-file -s "$HEAD_SHA:$path" 2>/dev/null || printf '-')
+              printf '%s\t%s\t%q\n' "$base_bytes" "$head_bytes" "$path"
+            done
+          } > "$EVIDENCE/sizes.txt"
+      - name: Compare costs and check the candidate
+        shell: bash
+        run: |
+          PY="$GITHUB_WORKSPACE/.venv/bin/python"
+          fixtures=.review-evidence/5697
+          bench="$fixtures/bench/test_member_cost.py"
+          probe="$fixtures/probe_members_3179.py"
+          control=tests/test_memory_members.py::test_a_page_counts_its_recorded_found_and_missing_rows
+          rc=0
+          run_case() {
+            local label=$1 code=0
+            shift
+            printf 'cwd=%q; ' "$PWD" >> "$EVIDENCE/commands.txt"
+            printf '%q ' "$@" >> "$EVIDENCE/commands.txt"
+            printf '\n' >> "$EVIDENCE/commands.txt"
+            "$@" > "$EVIDENCE/$label.log" 2>&1 || code=$?
+            printf '%s\t%s\n' "$label" "$code" >> "$EVIDENCE/exits.tsv"
+            if (( code != 0 )); then
+              tail -n 40 "$EVIDENCE/$label.log"
+              rc=1
+            fi
+          }
+          for leg in base head; do
+            cd "$TREES/$leg"
+            [[ ! -e "$fixtures" ]]
+            mkdir -p "$fixtures/bench"
+            cp -- "$GITHUB_WORKSPACE/$bench" "$bench"
+            cmp -- "$GITHUB_WORKSPACE/$bench" "$bench"
+            run_case "$leg-cost" "$PY" scripts/run_tests.py --evidence-dir "$EVIDENCE/$leg-cost" \
+              -s -n 0 -q --tb=short "$control" "$bench"
+            cmp -- "$GITHUB_WORKSPACE/$bench" "$bench"
+            rm -- "$bench"
+            git diff --exit-code HEAD --
+          done
+          target="$probe::test_members_readers_follow_recorded_members_after_resumed_import"
+          cp -- "$GITHUB_WORKSPACE/$probe" "$probe"
+          cmp -- "$GITHUB_WORKSPACE/$probe" "$probe"
+          run_case head-probe "$PY" scripts/run_tests.py --evidence-dir "$EVIDENCE/head-probe" \
+            -n 0 -q --tb=short "$control" "$target"
+          cmp -- "$GITHUB_WORKSPACE/$probe" "$probe"
+          rm -- "$probe"
+          run_case head-targeted "$PY" scripts/run_tests.py --evidence-dir "$EVIDENCE/head-targeted" \
+            -n 0 -q --tb=short \
+            tests/test_chronicle_member_bounds.py tests/test_memory_members.py tests/test_memory_view_telling.py \
+            tests/test_chat_chain.py tests/test_dialogue_addressed_readers.py tests/test_chronicle_read_path.py \
+            tests/test_chronicle_tools.py tests/test_chronicle_telling.py tests/test_memory_sealing.py \
+            tests/test_memory_page_coverage.py tests/test_memory_reading_follows_delivery.py \
+            tests/test_memory_view_readers.py tests/test_memory_view_room.py tests/test_memory_reader_bounds.py \
+            tests/test_project_closure.py tests/test_chronicle_capabilities.py tests/test_secret_save_outcomes.py \
+            tests/test_room_appearances.py tests/test_gateway_recall.py tests/test_room_membership_parity.py \
+            tests/test_chronicle_lead_rule.py tests/test_memory_mark_batch.py tests/test_dialogue_facts.py \
+            tests/test_memory_reading_two_builds.py tests/test_memory_capture_reads.py tests/test_memory_fallback.py \
+            tests/test_child_chronicle_drafts.py tests/test_memory_tool_hints.py tests/test_memory_inventory.py \
+            tests/test_tool_description_schemas.py tests/test_tool_description_leads.py tests/test_two_part_brief.py \
+            tests/test_memory_view_holding_readers.py tests/test_memory_view_iso_period.py tests/test_host_task_facts_readers.py \
+            tests/test_page_stamp.py tests/test_memory_view_told.py tests/test_memory_aggregate_readers.py \
+            tests/test_memory_fallback_reachability.py tests/test_memory_fallback_max.py tests/test_memory_fallback_post_call.py \
+            tests/test_memory_fallback_sources.py tests/test_memory_view_floor.py tests/test_memory_view_forms.py \
+            tests/test_memory_view_content_contract.py tests/test_memory_view_parse_once.py tests/test_memory_view_memo.py \
+            tests/test_memory_floor_measurements.py tests/test_memory_forms_capacity.py tests/test_memory_distance_forms.py \
+            tests/test_memory_capture_heads.py tests/test_memory_grouped_history.py tests/test_memory_tail_heads.py \
+            tests/test_memory_tail_facts.py tests/test_dialogue_threads_once.py tests/test_presence_delivery_memory.py
+          run_case head-structure "$PY" scripts/run_tests.py --evidence-dir "$EVIDENCE/head-structure" \
+            -n 0 -q --tb=short tests/test_domain_manifest.py tests/test_domain_report.py \
+            tests/test_architecture_facts.py tests/test_generated_inventories.py tests/test_docs_sync.py
+          # A real QA push is not an ouroboros push, so book tests would skip on that event.
+          # Feed the exact pair to the size lane inside the isolated process as a local pairwise check.
+          run_case head-size "$PY" -I -S scripts/safe_test.py -- env -u GITHUB_EVENT_NAME -u GITHUB_REF \
+            "OURO_SIZE_RATCHET_BASE_REF=$BASE_SHA" OURO_BOOK_GROWTH_MODE=block \
+            "$PY" -m pytest tests/ -o addopts= -m size_ratchet -n 0 -q --tb=short \
+            --ci-evidence-dir="$EVIDENCE/head-size/focused"
+          for leg in base head; do
+            rev=$BASE_SHA
+            if [[ $leg == head ]]; then rev=$HEAD_SHA; fi
+            [[ $(git -C "$TREES/$leg" rev-parse HEAD) == "$rev" ]]
+            git -C "$TREES/$leg" diff --exit-code HEAD --
+            [[ -z $(git -C "$TREES/$leg" status --porcelain --untracked-files=all) ]]
+          done
+          exit "$rc"
+      - name: Verify all result rows and pytest phases
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python -I -S .review-evidence/5697/qa/check.py "$EVIDENCE"
+      - name: Upload diagnostic evidence (including red runs)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chronicle-5697-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/chronicle-5697-evidence/
+          if-no-files-found: error
+          retention-days: 7
