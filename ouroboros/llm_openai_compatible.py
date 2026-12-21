@@ -451,6 +451,7 @@ class _OpenAICompatibleLaneMixin:
             if response_format:
                 kwargs["response_format"] = dict(response_format)
             if prepared_tools:
+                # Only Code has evidence for the narrower schema dialect. Keep Open Platform's full Chat schemas.
                 kwargs["tools"] = tool_schemas(prepared_tools) if kimi_code.is_kimi_code(target) else prepared_tools
                 kwargs["tool_choice"] = tool_choice
             if headers := go_chat_headers(target):

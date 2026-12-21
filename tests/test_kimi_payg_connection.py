@@ -251,3 +251,62 @@ def test_payg_keeps_key_billing_and_never_takes_membership_defaults(both):
         chat(route=PAYG_ROUTE)
     assert classify_llm_exception(error.value).kind != 'subscription_window_exhausted'
     assert len(server.requests) == 1
+
+
+STUDIO_ROUTE = 'openai-compatible@studio::k3.1-pro'
+
+
+def _publish_studio_wait(monkeypatch, root, saved_key, *, billing=False, local=False, task_id='studio-work'):
+    """Capture the actual wait event and its saved resolution without sending anything."""
+    from queue import Queue
+    from threading import Event
+
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
+    from ouroboros.route_health import API_KEY_BILLING
+    from ouroboros.task_results import write_task_result
+
+    rows = [] if saved_key is None else [{**saved_key, 'name': 'studio', 'label': 'Studio key'}]
+    doc = settings(rows=rows, model=STUDIO_ROUTE)
+    monkeypatch.setenv('OUROBOROS_CONNECTIONS', json.dumps(rows))
+    if billing:
+        error = RuntimeError('fixture: API key needs billing')
+        error.task_resource_wait_reason = API_KEY_BILLING
+    elif local:
+        error = RuntimeError('fixture: local access is unavailable')
+        error.task_resource_wait_reason = 'auth'
+    else:
+        with pytest.raises(ConnectionUnavailable) as unavailable:
+            resolve_target(STUDIO_ROUTE, doc)
+        error = unavailable.value
+    write_task_result(root, task_id, 'running', chat_id=1, root_task_id=task_id)
+    publications, cancel = Queue(), Event()
+    cancel.set()  # One waiting event, then normal resolution; no poll, sleep, thread or dispatch.
+    with task_model_wait_scope(task={'id': task_id, 'chat_id': 1}, drive_root=root,
+                               event_queue=publications, worker_slot_held=False) as wait:
+        with pytest.raises(ModelWaitInterrupted) as stopped:
+            wait.wait(None, error, {'model': STUDIO_ROUTE, 'model_role': 'main', 'use_local': local}, cancel)
+        assert stopped.value.control_reason == 'caller_cancelled'
+        waiting, resolved = [event for event in publications.queue if event['type'] == 'task_model_wait']
+        saved = wait.read_rows()[waiting['wait_id']]
+    assert (waiting['state'], resolved['state'], saved['state']) == ('waiting', 'resolved', 'resolved')
+    assert saved['revision'] == resolved['revision'] > waiting['revision']
+    return waiting, resolved, saved
+
+
+@pytest.mark.parametrize('key,billing,local,plan,reason,code', [
+    pytest.param({**ROW, 'enabled': False}, False, False, ROW['profile'], 'connection_unavailable', None,
+                 id='membership-key-off'),
+    pytest.param(PAYG, True, False, PROFILE, 'unavailable', 'api_key_billing', id='platform-billing'),
+    pytest.param({**PAYG, 'enabled': False}, False, False, PROFILE, 'connection_unavailable', None,
+                 id='platform-key-off'),
+    pytest.param(GENERIC, True, False, None, 'unavailable', 'api_key_billing', id='ordinary-key-same-model'),
+    pytest.param(None, False, False, None, 'connection_unavailable', None, id='key-removed'),
+    pytest.param(PAYG, False, True, None, 'auth', None, id='local-overrides-model-text'),
+])
+def test_key_wait_publishes_only_the_configured_kimi_plan(monkeypatch, tmp_path, key, billing, local, plan, reason, code):
+    for row in _publish_studio_wait(monkeypatch, tmp_path, key, billing=billing, local=local):
+        assert row['model'] == STUDIO_ROUTE and row['reason'] == reason
+        assert row.get('connection') == (None if local else 'openai-compatible@studio')
+        assert row.get('connection_profile') == plan and ('connection_profile' in row) is (plan is not None)
+        assert row.get('refusal_code') == code

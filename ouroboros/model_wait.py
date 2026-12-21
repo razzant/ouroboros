@@ -1022,9 +1022,8 @@ class TaskModelWait:
     def wait(self, llm: Any, error: Exception, kwargs: dict,
              caller_cancel: threading.Event | None = None, *, after_fallback_walk: bool = False) -> dict:
         """Hold this call's live stack; metadata checks never generate an answer."""
-        from ouroboros import config, failure_classification, route_health
+        from ouroboros import config, failure_classification, kimi_code, kimi_payg, route_health
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
-        from ouroboros.kimi_code import PROFILE
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, apply_wait_rebind, model_role_option, saved_model_role_binding
         from ouroboros.owner_model import waiting_wake
         from ouroboros.provider_connections import api_connection_for_model, model_connection_profile
@@ -1039,7 +1038,7 @@ class TaskModelWait:
         watch_state = wait_watch_entry(self, role, kwargs["model"], bool(kwargs.get("use_local")), round_wake=owner_model_wake,
                                        after_fallback_walk=after_fallback_walk, refused=error)
         conn_id = api_connection_for_model(kwargs["model"], bool(kwargs.get("use_local")))
-        member = model_connection_profile(kwargs["model"], use_local=bool(kwargs.get("use_local"))) == PROFILE
+        profile = model_connection_profile(kwargs["model"], use_local=bool(kwargs.get("use_local")))
         try:  # a call on the local runtime has no subscription access to observe, whatever its model text names
             source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
@@ -1063,9 +1062,11 @@ class TaskModelWait:
         row = {"wait_id": wait_id, "task_attempt": self.attempt, "role": role,
                "_slot_id": slot_id,
                "model": kwargs["model"], "source": source,
-               **({"connection": conn_id} if conn_id else {}), **({"connection_profile": PROFILE} if member else {}),
-               **({"refusal_code": api_reason} if api_reason else {"refusal_code": "subscription_window_exhausted"} if member and failure_classification.confirmed_subscription_refusal(
-                   error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
+               **({"connection": conn_id} if conn_id else {}),
+               **({"connection_profile": profile} if profile in {kimi_code.PROFILE, kimi_payg.PROFILE} else {}),
+               **({"refusal_code": api_reason} if api_reason else {"refusal_code": "subscription_window_exhausted"}
+                   if profile == kimi_code.PROFILE and failure_classification.confirmed_subscription_refusal(
+                       error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
                "processing_preference": str(kwargs.get("processing_preference") or ""),
                "credential_profile_id": "" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
