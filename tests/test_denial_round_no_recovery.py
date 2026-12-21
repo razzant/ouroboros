@@ -82,15 +82,21 @@ def test_an_unknown_before_the_denial_is_never_followed_by_another_send(main_cal
     assert len(unknown) == 2 and run.usage["_pending_transport_outcome"].get("physical_attempt_id") == unknown[-1]["physical_attempt_id"]
 
 
-def test_a_spare_that_lost_its_reply_after_a_later_denial_is_never_sent_again(main_call, monkeypatch):
-    """The primary loses two replies and declines on another account, the one spare loses its reply: the spare is sent
-    exactly once. The pending custody record and the round's own rows both name the spare's lost attempt."""
-    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_LOST, _LOST, _DENIED], B: [_LOST, _says("resent")]})
-    assert run.models == [A, A, B, A] and run.text != "resent" and run.cards == 0, (run.sent, run.notes)
+@pytest.mark.parametrize("remaining_binding", [False, True], ids=["no-new-lap", "denial-in-current-walk"])
+def test_a_spare_that_lost_its_reply_is_never_sent_again(main_call, monkeypatch, remaining_binding):
+    """A lost spare is followed by a denial on another account only if that binding is already in the walk.
+    Otherwise the lost-answer bound prevents a fourth send. Both ends preserve the spare's custody."""
+    routes = [SIBLING, MODEL] if remaining_binding else [SIBLING]
+    run = _scripted_round(main_call, monkeypatch, routes, {A: [_LOST, _LOST, _DENIED], B: [_LOST, _says("resent")]})
+    assert run.models == ([A, A, B, A] if remaining_binding else [A, A, B]) and run.text != "resent" and run.cards == 0
     pending = run.usage["_pending_transport_outcome"]
     assert run.source == UNKNOWN and pending.get("model") == SIBLING and pending.get("operation_id") == "op-2", (run.source, pending)
     lost = [row for row in run.usage["llm_call_refs"] if row.get("failure_code") == "provider_outcome_unknown"]
-    assert loop_routes.unknown_after_denial(run.usage, 1).get("physical_attempt_id") == lost[-1]["physical_attempt_id"]
+    assert pending["physical_attempt_id"] == lost[-1]["physical_attempt_id"]
+    if remaining_binding:
+        assert loop_routes.unknown_after_denial(run.usage, 1).get("physical_attempt_id") == lost[-1]["physical_attempt_id"]
+    else:
+        assert _network_waits(main_call)[-1] == ("ended", "unknown_recovery_exhausted")
     assert loop_routes.round_unknown_attempt(run.usage, 2) == {}  # another round holds none of it
 
 

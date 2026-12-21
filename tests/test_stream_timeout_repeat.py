@@ -470,14 +470,14 @@ def child_drive(root):
     return drive
 
 
-def child_loop(root, llm, *, route_kind="api_model", exact=True, prior=None):
+def child_loop(root, llm, *, route_kind="api_model", exact=True, prior=None, prefix=()):
     drive = child_drive(root)
     registry = ToolRegistry(repo_dir=root, drive_root=drive)
     registry._ctx.exact_model_route = exact
     registry._ctx._configured_subagent_route_kind = route_kind  # set by subagent_bootstrap for a configured row
     registry._ctx.task_model_override = MODEL
     notes = []
-    messages = [{"role": "user", "content": "Research the question and report."}, *(prior or [])]
+    messages = [*prefix, {"role": "user", "content": "Research the question and report."}, *(prior or [])]
     result = run_llm_loop(messages=messages, tools=registry, llm=llm, drive_logs=drive / "logs",
                           emit_progress=lambda text, **_kw: notes.append(text), incoming_messages=queue.Queue(),
                           task_type="task", task_id=CHILD, drive_root=drive)
@@ -627,6 +627,37 @@ def test_reachable_endpoint_cannot_keep_an_exact_child_generating_after_eof(wire
     assert events(child_drive(wire_env), "network_wait")[-1]["detail"] == "unknown_recovery_exhausted"
     deliver_to_parent(wire_env, monkeypatch, text, usage, trace)
     assert parent_views(wire_env)[2]["status"] == "failed"
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["exact-child", "mixed-fallback"])
+def test_released_repair_does_not_hide_the_original_sent_call(wire_env, monkeypatch, fallback):
+    from ouroboros import loop, loop_transport
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *a, **kw: {"kind": "upstream_http"})
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *a: False)
+
+    def rejected():
+        error = RuntimeError("unsupported session_id")
+        error.status_code = 400
+        return error
+
+    if fallback:
+        saved_settings(monkeypatch, wire_env, OUROBOROS_MODEL_FALLBACKS="vendor/spare")
+        monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
+        refusal = RuntimeError("primary refusal")
+        refusal.status_code = 400
+        first = [refusal]
+    else:
+        first = [rejected(), refused_connect()]
+    llm = WireLLM(Wire(*OUTPUT["content"]), *first, rejected(), refused_connect(), ok_wire())
+    _text, usage, trace, notes = child_loop(wire_env, llm, exact=not fallback,
+        prefix=[{"role": "system", "content": "Stable prefix"}])
+    assert [len(row["ledger_attempt_ids"]) for row in usage["llm_call_refs"]] == [1, 1 if fallback else 2, 2]
+    assert ["session_id" in post["extra_body"] for post in llm.sent[-2:]] == [True, False]
+    if fallback:
+        assert llm.sent[-1]["model"] == "vendor/spare"
+        assert not any("vendor/spare was not sent" in note for note in notes)
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
 
 
 def test_child_continues_after_eof_without_replaying_a_completed_tool(wire_env, monkeypatch):

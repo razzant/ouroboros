@@ -253,8 +253,7 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
     if (not observed or remaining == 0.0 or transport_repeat_stop_requested(ctx)
             or (waiter is not None and waiter.control_reason())):
         return False
-    # The latest outstanding unknown is the attempt this generation follows: since the episode opened on the
-    # primary's lost answer, a configured route may have lost its own.
+    # The latest loss may be a configured route's, not the one that opened this episode.
     append_unknown_recovery_input(messages, accumulated_usage, previous, connectivity=observed,
                                   lead="Upstream connectivity is available again.", continuation="new_physical_attempt")
     accumulated_usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
@@ -742,11 +741,10 @@ def transport_wait_step(
         )
     if remaining is not None and remaining <= 0:
         return _ended("interactive_wait_window_exhausted" if bound_binds else "deadline_exhausted")
-    if (episode.wait_cause not in PRIMARY_REFUSAL_KINDS and usage
-            and (usage.get("_pending_transport_outcome") or episode.outcome_custody)
-            and _unknown_recovery_spent(usage)):
-        # A released redial can have cleared the pending row, not the earlier liability.
-        usage.setdefault("_pending_transport_outcome", dict(episode.outcome_custody))
+    # A grant moves custody to transport_recovery; a later refusal can retire the entire episode.
+    previous = ((usage or {}).get("transport_recovery") or {}).get("previous_attempt")
+    if episode.wait_cause not in PRIMARY_REFUSAL_KINDS and previous and _unknown_recovery_spent(usage):
+        usage.setdefault("_pending_transport_outcome", dict(previous))
         end_episode_budget(episode, drive_logs, task_id, model, detail="unknown_recovery_exhausted")
         return False
     note_interval = max(1.0, min(float(NETWORK_WAIT_NOTE_INTERVAL_SEC), get_task_idle_timeout_sec() / 2.0))
@@ -1259,6 +1257,8 @@ def restorable_provider_failure(failure: dict) -> bool:
 
 
 def _unsent_call(row):
+    if row.get("recovery_call_has_unreleased_attempt"):
+        return False  # a released final repair cannot make the whole recovery call a skip
     return (row.get("attempt_custody_state") == "released" or row.get("size_refused_before_dispatch")
             or row.get("provider_not_dispatched"))
 

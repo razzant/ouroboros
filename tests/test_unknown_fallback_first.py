@@ -241,7 +241,13 @@ def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, 
         assert text == "answer from fb/two" and rest == [("fb/two", whole, False)] and not left_out
 
 
-@pytest.mark.parametrize("fallback_error", [_death, lambda: RuntimeError("HTTP 400 bad request")],
+def _http_refusal(status):
+    error = RuntimeError("provider refusal")
+    error.status_code = status
+    return error
+
+
+@pytest.mark.parametrize("fallback_error", [_death, lambda: _http_refusal(400)],
                          ids=["lost_candidate", "refused_candidate"])
 def test_missed_probes_cannot_reopen_the_fallback_walk_forever(data_root, tmp_path, monkeypatch, fallback_error):
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
@@ -262,9 +268,28 @@ def test_unsent_redials_with_sent_fallbacks_keep_the_original_unknown(data_root,
         return httpx.ConnectError("connection refused")
 
     llm = _RouteLLM(data_root, **{PRIMARY: [_death, unsent, unsent],
-                                  "fb/one": [lambda: RuntimeError("HTTP 400 bad request")] * 2})
+                                  "fb/one": [lambda: _http_refusal(400)] * 2})
     _text, usage, trace, _ = _run(tmp_path, llm)
     assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, "fb/one", PRIMARY, "fb/one"]
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == _ledger(data_root)[0]["attempt_id"]
+
+
+def test_new_transport_episode_does_not_forget_a_lost_answer(data_root, tmp_path, monkeypatch):
+    """The primary refusal closes the original episode. Only the fallback's last call was unsent."""
+    from ouroboros import loop_llm_call
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "2")
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *a, **kw: True)
+    _observe(monkeypatch, REACHED)
+
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, lambda: _http_refusal(400)],
+                                  "fb/one": [lambda: _http_refusal(503), lambda: httpx.ConnectError("connection refused")]})
+    _text, usage, trace, _ = _run(tmp_path, llm)
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, "fb/one", "fb/one"]
+    assert [row.get("failure_code") for row in usage["llm_call_refs"]] == [
+        "provider_outcome_unknown", "bad_request", "provider_transient", "transport_unavailable"]
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
     assert usage["_pending_transport_outcome"]["physical_attempt_id"] == _ledger(data_root)[0]["attempt_id"]
 

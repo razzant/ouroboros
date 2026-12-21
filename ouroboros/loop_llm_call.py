@@ -732,7 +732,8 @@ def _record_llm_call_error(
         classification.retry_same_request or timed_out or ctx.plain_request_follows)
     if classification.kind == "provider_outcome_unknown":
         ctx.accumulated_usage["_pending_transport_outcome"] = {
-            **public_custody, "model": ctx.model, "operation_id": str(getattr(error, "operation_id", "") or ""),
+            **public_custody, "round_id": ctx.round_id, "model": ctx.model,
+            "operation_id": str(getattr(error, "operation_id", "") or ""),
             "model_role": str(getattr(error, "model_role", "") or ""),
             "route": dict(getattr(error, "route", {}) or {}), "outcome": "unknown",
             "request_ref": ctx.request_ref.get("manifest_ref") if ctx.request_ref else None,
@@ -1157,7 +1158,13 @@ def _handle_main_llm_call_exception(
     ctx.accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, None)
     propagate_model_control(error)  # Task control never enters provider fallback/retry.
     repeat = TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
-    stopped = _record_llm_call_error(error, ctx) or _stop_after_llm_error(ctx, _capture_on_chain(error), continuation=continuation,
+    recorded_stop = _record_llm_call_error(error, ctx)
+    # Only lost-answer recovery needs this whole-call evidence. Outside it a released
+    # fallback repair must not turn a terminal primary refusal into a new outage wait.
+    previous = (ctx.accumulated_usage.get("transport_recovery") or {}).get("previous_attempt") or {}
+    if previous.get("round_id") == ctx.round_id and attempts.has_unreleased_attempt(error, quota.seen if quota else set()):
+        ctx.accumulated_usage["_last_llm_failure"]["recovery_call_has_unreleased_attempt"] = True
+    stopped = recorded_stop or _stop_after_llm_error(ctx, _capture_on_chain(error), continuation=continuation,
         not_delivered=bool(continuation and quota is not None and continuation.matches(error)
                            and attempts.all_not_delivered(error, quota.seen, ctx.prior_attempt_id)))
     if repeat:
