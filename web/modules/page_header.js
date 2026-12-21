@@ -3,7 +3,7 @@ import { revealPastFade, bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { pageLabel } from './pages.js';
 import { statusMarkHtml } from './status_mark.js';
-import { currentLayout, onLayoutChange } from './layout.js';
+import { currentLayout, onLayoutChange, onPageActivated } from './layout.js';
 import { fmt, translateString } from './i18n.js';
 
 function classAttr(parts) {
@@ -310,8 +310,9 @@ export const compactBar = (bar, layout = currentLayout()) => layout === 'stack'
  * Main's Restart and budget by the room the bar has (owner 25.10, 4A): a bar wide enough keeps them in its row; a
  * narrow one (compactBar) moves the same two nodes into the room status's list (`shade.extras`, room_work.js), Restart
  * first, under Room commands, so the bar keeps the status, the consciousness chip and Panic. Each control keeps its one
- * handler and its one id. The bar's width is measured (a ResizeObserver), never a viewport breakpoint. Returns the
- * disposer.
+ * handler and its one id. The bar's width is measured (a ResizeObserver), never a viewport breakpoint. A return to its
+ * page places them, then fits the status beside them (`shade.fit`, moved or not), before the first resize delivery to
+ * avoid changing the height it reports. Returns the disposer.
  */
 export function bindHeaderControlPlacement({ headerActions, budgetPill = null, shade = null, bar = headerActions?.closest?.('.app-page-header') } = {}) {
     const restart = headerActions?.querySelector?.('[data-chat-command="restart"]');
@@ -320,7 +321,7 @@ export function bindHeaderControlPlacement({ headerActions, budgetPill = null, s
     const toolbar = budgetPill?.parentElement || null;
     if (!restart || !extras) return () => {};
     let placed = '';
-    // Called with the layout name by the layout switch, with entries by the observer, with nothing at bind.
+    // Called with the layout name by the layout switch, with entries by the observer, with nothing at bind and return.
     const place = (arg) => {
         // A retained room out of sight has no width. Keep its controls where the return captured them.
         if (bar?.clientWidth === 0) return;
@@ -338,10 +339,12 @@ export function bindHeaderControlPlacement({ headerActions, budgetPill = null, s
     };
     place();
     const offLayout = onLayoutChange(place);
+    // One listener orders the return: the status measures the row as placed, not in observer creation order.
+    const offReturn = onPageActivated(bar?.closest?.('.page'), () => { place(); shade.fit?.(); });
     const Observer = bar?.ownerDocument?.defaultView?.ResizeObserver;
     const observer = Observer && bar ? new Observer(place) : null;
     observer?.observe(bar);
-    return () => { offLayout(); observer?.disconnect(); };
+    return () => { offLayout(); offReturn(); observer?.disconnect(); };
 }
 
 // SSOT for a segmented single-select control, the strip (the settings effort/mode

@@ -143,7 +143,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     // the room decides how the address reads (Main is chat 1) and lends a fanned column its reading owner and placement.
     // What of the feed a reader sees below: the composer is drawn over the feed's foot.
     const band = () => readBand(feed, null, composerArea);
-    const decks = createRelayDecks({ feed, chatId, onDomWrite, reading, clearance: headerClearance, band, place,
+    const decks = createRelayDecks({ feed, chatId, present, onDomWrite, reading, clearance: headerClearance, band, place,
         hasOlderHistory: () => Boolean(history()?.canOlder?.()) });
     // The room's search lands through the same reveal, leaving the keyboard in its field (chat_search.js). Open, it
     // covers the room as its work list does, which its bar says: the room's own news waits (room_notice.js).

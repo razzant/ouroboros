@@ -102,11 +102,13 @@ export const modelSheetOutline = (html) => modelSheetList(html).map((entry) => (
    after Context. `subagents` mounts the Subagents capsule on its anchor too (its writer answers `subagentAnswer`), and
    `model` the Model capsule on its own (its writers answer `modelAnswer` and `tierAnswer`; `model` holds its seams:
    `store`, `askTier`, `onNewWork`, `isStack`, `isCoarse`, `place`, `saveTier`). Each place the Model sheet is given is
-   in `places`. */
-export function mountPair({ hover = false, reply, win, withBox = false, projectId = '', chatId, subagents = false, model = null } = {}) {
+   in `places`. `boxClass` names the docking box as chat.js does: `page active` for Main, `chat-instance-panel` for a
+   Project. */
+export function mountPair({ hover = false, reply, win, withBox = false, boxClass = '', projectId = '', chatId, subagents = false, model = null } = {}) {
     const doc = stubDocument();
     doc.body = doc.createElement('body');  // where a capsule's floating list is put
     const box = doc.createElement('section');
+    if (boxClass) box.className = boxClass;
     const row = doc.createElement('div');
     box.appendChild(row);
     row.className = 'chat-toolbar-row';

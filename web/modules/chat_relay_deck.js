@@ -62,13 +62,15 @@ const thisWork = () => tr('chat.relay.this_work', 'this work');
 /**
  * One instance per room feed (chat_reply.js creates it beside the replies). `chatId` is the room (Main is 1): it decides
  * how the address reads and allows clean completed background root cards (`.chat-live-card[data-bg-foldable="1"]`) to
- * stack beside relay notes in the same chronological run. `onDomWrite` is the room's stable-viewport seam: every change
+ * stack beside relay notes in the same chronological run. `present()` says whether the room shows, even if it keeps
+ * its box while away. Direct gestures need presence; an admitted departure fold keeps its own write. `onDomWrite`
+ * is the room's stable-viewport seam: every change
  * that moves heights runs inside it. `reading()` is the room's reading-position owner, `clearance()` the height of what
  * covers the feed's top, `band()` the part of the feed a reader sees (its bottom is the composer's top where the composer
  * is drawn over the feed), `place(row, { follow })` the room's one explicit placement of a row under its header (or its
  * return to the newest message), and `hasOlderHistory()` whether older history remains above the loaded page (`+`).
  */
-export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => write(), formatTime = formatMsgTime,
+export function createRelayDecks({ feed, chatId = 0, present = () => true, onDomWrite = (write) => write(), formatTime = formatMsgTime,
     reading = null, clearance = () => 72, band = null, place = null, hasOlderHistory = () => false,
     lookupProject = async (room, signal) => {
         const data = await fetchJson(`/api/projects?chat_id=${encodeURIComponent(room)}`, { signal });
@@ -136,6 +138,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         }
         card.__bgDeckCard = { act, spanEl };
         card.addEventListener('click', (event) => {
+            if (!present()) return;
             const run = card.__relayRun || [card];
             const open = card.dataset.deck === 'open';
             if (event.target?.closest?.('.chat-relay-act')) {
@@ -436,6 +439,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     // Where the keyboard goes when what held it leaves the view: that control, else the card's own reading control (a
     // note's `more`), else the card itself, as a jump lands on it; never the page.
     function takeFocus(control, card) {
+        if (grouped && !present()) return;
         const shown = (el) => Boolean(el?.isConnected && !el.hidden && el.getClientRects?.().length);
         const to = [control, isNote(card) ? card.__relayNote.more : null, card].find(shown);
         if (to && to === card && !(card.tabIndex >= 0)) card.tabIndex = -1;
@@ -454,7 +458,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         head.append(node('span', 'chat-deck-head-count'), separator, node('span', 'chat-deck-head-span'), layer('ui-caret'));
         head.addEventListener('click', () => {
             const run = head.__deckRun;
-            if (run && head.isConnected) setOpen(run, false, { keep: keepFor(run, true) });
+            if (present() && run && head.isConnected) setOpen(run, false, { keep: keepFor(run, true) });
         });
         // A press on the head is the head's: it never starts the card's own row press or selection.
         head.addEventListener('pointerdown', (event) => event.stopPropagation());
@@ -500,6 +504,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
 
     /* ---- presses ---------------------------------------------------------------------------------------------------- */
     function onPress(bubble, event) {
+        if (!present()) return;
         const run = bubble.__relayRun || [bubble];
         const deck = run.length > 1;
         const open = bubble.dataset.deck === 'open';
@@ -718,11 +723,22 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     function glide(run, open, { auto = false, keep = null, also = [] } = {}) {
         const front = run[run.length - 1];
         const changes = [{ run, open }, ...also.map((other) => ({ run: other, open: false }))];
+        const paintAll = (stop) => {
+            if (stop) settle();
+            const top = firstVisible();
+            for (const change of changes) paint(change.run, change.open, top);
+            return true;
+        };
+        // A retained room can have a box while away. Its viewport owner already kept the reader's place.
+        if (!present()) {
+            onDomWrite(() => paintAll(true));
+            for (const change of changes) for (const el of change.run) delete el.__relayPlaced;
+            return;
+        }
         const fronts = new Map();  // each member to its group's front card
         for (const change of changes) for (const el of change.run) fronts.set(el, change.run[change.run.length - 1]);
         const following = Boolean(reading?.()?.stick);
         const view = feed.getBoundingClientRect();
-        // A hidden feed has no reading line to find; its stored place already belongs to the viewport owner.
         if (view.height && !keep && also.length) keep = steadyRow(open ? also : [run, ...also]);
         // Pictures still on their way (another group's fold, a reversal's) go on; a card coming back replaces its own.
         const back = new Set(open ? run : []);
@@ -745,12 +761,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         }), ...carried.map((item) => Object.assign(item, { at: pictureAt(item.clone, origin) }))];
         // The row held stays where it is drawn (a glide's transform included), not where it is laid out.
         const keepViewportTop = engine && keep ? was.get(keep)?.top : undefined;
-        onDomWrite(() => {
-            if (engine || !view.height) settle();
-            const top = firstVisible();
-            for (const change of changes) paint(change.run, change.open, top);
-            return true;
-        }, keep ? { keep, keepViewportTop } : undefined);
+        onDomWrite(() => paintAll(engine || !view.height), keep ? { keep, keepViewportTop } : undefined);
         const settling = new Set(motions);  // ledges still settling under their cards, each on its own clock
         for (const other of also) for (const el of other) delete el.__relayPlaced;
         if (auto) for (const el of run) delete el.__relayPlaced;
@@ -1027,7 +1038,9 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     const popupShown = () => [...(doc?.querySelectorAll?.(BLOCKING_SELECTOR) || [])].some(drawnNow);
     const capsuleShown = () => [...(doc?.querySelectorAll?.('.chat-capsule[data-open="true"]') || [])].some(drawnNow);
     const selected = () => String(doc?.getSelection?.() || '');
-    const roomShown = () => Boolean(feed.isConnected && feed.getClientRects?.().length && !feed.closest?.('[inert]'));
+    const roomPresent = () => present() && feed.isConnected && Boolean(feed.getClientRects?.().length);
+    const roomInert = () => Boolean(feed.closest?.('[inert]'));
+    const roomShown = () => roomPresent() && !roomInert();
     const openGroups = () => [...heads].filter((head) => head.isConnected && head.__deckRun?.[0]?.dataset.deck === 'open');
     const holds = (head, target) => Boolean(target && (head.contains(target) || head.__deckRun.some((el) => el.contains(target))));
     function protects(el) {
@@ -1103,8 +1116,10 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
                 // A room the press took off the screen (another page, a room over it) folds at once where it lies: the
                 // place it keeps for the reader's return and the focus of what is shown now stay as they are. A room a
                 // menu, a dialog or a layer covers keeps the group for what the press opened.
-                const left = !feed.getClientRects?.().length;
-                if (!runs.length || (!left && (!roomShown() || popupShown() || selected()))) return;
+                // A hidden window is not a navigation away from its room.
+                if (!runs.length || doc?.hidden) return;
+                const left = !roomPresent();
+                if (!left && (roomInert() || popupShown() || selected())) return;
                 // The view belongs to what the click placed: the row its navigation landed (the focus), else the rows in
                 // sight; a plain press holds the row pressed.
                 const navigated = !left && generation !== reading?.()?.generation;
@@ -1125,7 +1140,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     // view stays.
     function onKeyStart(event) {
         if (event.key === 'Escape' && heads.size
-            && (popupShown() || capsuleShown() || shellLayers()?.size() || selected())) ownedKeys.add(event);
+            && (!roomShown() || popupShown() || capsuleShown() || shellLayers()?.size() || selected())) ownedKeys.add(event);
     }
     function onKey(event) {
         if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || ownedKeys.has(event) || !heads.size || !roomShown()) return;

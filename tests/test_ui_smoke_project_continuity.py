@@ -25,6 +25,7 @@ import json
 import pytest
 
 from ouroboros import dialogue_store
+from tests._room_browser_shared import open_empty_project
 from tests._work_projection_shared import with_work_fields
 from tests.test_reconnect_feed_browser import HISTORY_LANDED
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
@@ -1014,9 +1015,7 @@ def test_ui_smoke_open_project_panel_heals_lost_task_done_from_state_fanout(
             try:
                 _install_task_detail_gate(page)
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-                with page.expect_response(lambda response: response.url.endswith("/api/ui/preferences") and response.request.method == "POST", timeout=30_000):
-                    page.click('.nav-project-row[data-project-id="cont-panel"]')
-                page.wait_for_selector("#project-panel:not([hidden])", timeout=30_000)
+                open_empty_project(page, project)
                 _panel_status_is(page, "Online", timeout=30_000)
                 # The panel's forced mount refresh may be coalesced behind an
                 # in-flight page read; let it land before minting the card below.
