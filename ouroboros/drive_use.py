@@ -1,7 +1,9 @@
 """Read why an ordinary execution drive is still in use (#3790, #4443).
 
 Preview and maintenance selection memoize compact facts, never the answers, per
-pass. The mover makes a fresh proof after publication; under Q and Continue's
+pass; a process hold named by the pass's one read of every owner's launches is
+asked of the family alone before it keeps a drive.
+The mover makes a fresh proof after publication; under Q and Continue's
 claim locks it compares addressed witnesses, not history or the process table.
 A witness of the family itself that moved holds the drive. The installation's
 process ledger, ownership set and pending copies are moved by every task's
@@ -521,14 +523,18 @@ class DriveUse:
     def _launch_sample(self, use):
         """The custody union this proof may use, and why no read of it stood (``""`` when one did).
 
-        Selection reads it once for the pass and takes it as it is. A move may rest on that read only while every
-        carrier it used keeps the identity stamped before it was read: under Q that identity is all a move can
-        compare. Otherwise the move reads again, for this family alone and away from the pass's caches: the next
-        drive still finds them, and no earlier verdict about a process crosses into the new read. A read some
-        carrier moved under is not current however alike its answer, because stamps taken after it would also
-        cover a launch registered behind the reader; it is taken again, ``LAUNCH_READS`` in all. The last one
-        comes back with ``PROCESS_PENDING`` when a carrier of the family kept moving and with ``SHARED_MOVED``
-        when only installation-wide ones did.
+        Selection reads it once for the pass and takes it as it is, unless it names a hold for this family. That
+        one read observed every owner's processes together, before the pass's first drive: by this drive's turn
+        the launch may be over, and a process of another task that could not be read leaves every launch of that
+        census unknown. A hold is therefore asked of the family alone: for selection by one more read, taken as
+        it is. A move may rest on the pass's read only while it names no such hold and every carrier it used
+        keeps the identity stamped before it was read: under Q that identity is all a move can compare.
+        Otherwise the move reads again, for this family alone and away from the pass's caches: the next drive
+        still finds them, and no earlier verdict about a process crosses into the new read. A read some carrier
+        moved under is not current however alike its answer, because stamps taken after it would also cover a
+        launch registered behind the reader; it is taken again, ``LAUNCH_READS`` in all. The last one comes back
+        with ``PROCESS_PENDING`` when a carrier of the family kept moving and with ``SHARED_MOVED`` when only
+        installation-wide ones did.
 
         The drive's files were published after the pass's read and before any read a move takes. A launch of
         the family that such a read names and the pass's read did not was registered in between: it may have
@@ -536,12 +542,14 @@ class DriveUse:
         ``PROCESS_PENDING``; the next pass names the launch from its start and publishes what the drive holds then.
         """
         launches = self._launches.get("read")
-        if not self.moving:
-            if launches is None:
-                launches = self._launches["read"] = self._read_launches()
-                self._drive_ledgers.clear()  # which rows the union covered may have changed
-            return launches, ""
+        if launches is None and not self.moving:
+            launches = self._launches["read"] = self._read_launches()
+            self._drive_ledgers.clear()  # which rows the union covered may have changed
         known, reads = launches, 0
+        if launches is not None and any(launches.holds.get(task) for task in use.stamps):
+            launches = None  # the pass's read may clear a family, never keep one
+        if not self.moving:
+            return (self._read_launches(use.stamps) if launches is None else launches), ""
         while True:
             if launches is None:
                 self._launches, self._drive_ledgers = {}, {}  # this probe's own from here on, never the pass's

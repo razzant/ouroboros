@@ -730,6 +730,73 @@ def test_a_family_launch_the_pass_did_not_name_keeps_the_drive_until_its_files_a
     assert saved == {"before", "after"}, "the last bytes are in canonical custody, not only in the trash"
 
 
+@pytest.mark.parametrize("ended", [True, False])
+@pytest.mark.parametrize("door", ["pass", "free"])
+def test_a_hold_the_passs_read_names_is_asked_of_the_family_alone_before_it_keeps_a_drive(tmp_path, monkeypatch, door, ended):
+    """One pass shares one read of the carriers, taken before its first drive. By a later drive's turn a launch
+    that read saw running may be over: the family is read alone before the hold keeps its drive, so the drive
+    leaves in the same pass. A launch that still runs keeps it, however it is read."""
+    data, drive = _finished_family(tmp_path, "task_drives")
+    later = _drive(data, "task_drives", "zeta")  # another finished work, next in the pass's order
+    write_task_result(data, "zeta", "completed", child_drive_root=str(later))
+    table = _process_table(monkeypatch)
+    pid, real_probe, proofs = 7_455_321, drive_use.DriveUse.for_move, []
+    row = {"pid": pid, "owner_task": "zeta", "purpose": "query_data", "scope": "task", "fingerprint": {"start_time": "born"}}
+    table[pid] = "born"
+    assert owned_shutdown.record_ledgered_process(data, row)  # it runs while the pass reads the carriers
+
+    def for_move(self):
+        proofs.append(len(proofs) + 1)
+        if proofs[-1] == 1 and ended:  # after the pass's read, before the first drive's proof
+            del table[pid]
+            assert owned_shutdown.forget_ledgered_rows(data, [row])
+        return real_probe(self)
+
+    monkeypatch.setattr(drive_use.DriveUse, "for_move", for_move)
+    options = ({"budget": headless.DRIVE_SETTLEMENTS_PER_PASS, "after": "", "rested": {}, "rest": {}} if door == "pass"
+               else {"budget": None, "only": [TASK, "zeta"], "progress": lambda _report: None})
+
+    report = headless.prune_task_drives(data, retention_days=0, live=not_live, guard=_queue_guard(), stop=lambda: False, **options)
+
+    if ended:
+        assert [row["task_id"] for row in report["pruned"]] == [TASK, "zeta"] and report["skipped"] == [], report
+        assert not later.exists()
+        return
+    assert [row["task_id"] for row in report["pruned"]] == [TASK]
+    assert report["skipped"] == [{"task_id": "zeta", "reason": drive_use.PROCESS_LIVE}] and later.is_dir()
+    del table[pid]
+    assert headless.prune_task_drives(data, retention_days=0, live=not_live)["pruned"][0]["task_id"] == "zeta"
+
+
+@pytest.mark.parametrize("unread", ["another_tasks", "its_own"])
+def test_only_its_own_unread_process_keeps_a_family(tmp_path, monkeypatch, unread):
+    """One census judges every owner's launches together, and a process it cannot read leaves all of them
+    unknown. Asked alone, a family whose own launch has ended is not kept by another task's unread process, in
+    selection or in the move; its own unread process keeps it until it can be read."""
+    from ouroboros import process_scope
+
+    data, drive = _finished_family(tmp_path, "task_drives")
+    _process_table(monkeypatch)
+    birth, leaders = "Fri Nov 22 15:00:00 2019", {"sibling": 7_004_123, "elsewhere": 7_004_555}
+    hidden = {leaders["elsewhere" if unread == "another_tasks" else "sibling"]}
+    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(IS_WINDOWS=False, current_process_group_id=lambda: 7_000_000))
+    monkeypatch.setattr(process_custody, "spared_daemon_roots", lambda _root: set())
+    monkeypatch.setattr(process_scope, "census", lambda *_a, **_kw: {})  # the table shows neither leader
+    monkeypatch.setattr(process_scope, "read_identities", lambda asked, **_kw: {
+        pid: process_census._Identity(process_census.IDENTITY_UNREADABLE if pid in hidden else process_census.IDENTITY_ABSENT)
+        for pid in asked})
+    for owner, pid in leaders.items():  # two measured launches, each ended as far as its own leader can be read
+        assert owned_shutdown.record_ledgered_process(data, {
+            "pid": pid, "owner_task": owner, "purpose": "service:keeper", "scope": "task", "scope_birth": birth,
+            "scope_marker": process_census.mint_marker(process_census.LAUNCH_SCOPE_PREFIX)})
+
+    if unread == "its_own":
+        assert _through("pass", data, "task_drives")[1] == {"task_id": TASK, "reason": drive_use.PROCESS_PENDING}
+        assert drive.is_dir()
+        hidden.clear()
+    assert "path" in _through("pass", data, "task_drives")[1] and not drive.exists()
+
+
 @pytest.mark.parametrize("kind", ["headless", "task_drives"])
 def test_missing_immutable_source_retains_each_drive_and_a_restore_converges(tmp_path, kind):
     data, drive, record = _cancelled_with_capture(tmp_path, kind)
