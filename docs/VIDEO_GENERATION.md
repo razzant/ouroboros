@@ -73,13 +73,17 @@ may have left the machine, use recovery rather than generating again:
    an unfinished order. Keep the original connection and key available. A changed
    key can leave the job out of reach. The same task can reopen a verified
    local file without contacting the provider. Other tasks cannot claim the
-   order by supplying its number.
+   order by supplying its number. For a project task interrupted by a model
+   quota limit, an outstanding take blocks manual Continue. A terminal
+   recovery for that exact attempt resolves the outstanding operation.
 
 Success returns an immutable MP4 task artifact with its path, size and
 SHA-256. Use `send_video` separately for delivery. Discovery requires
 network permission, as do both generation and recovery. Read-only helpers
 and Observe can discover; acting helpers recover their own orders. Presence
-requires an explicit tool grant for each operation.
+turns in connected places follow the selected autonomy level. Act and Full
+can order under ordinary Safety, network and budget checks. If a retained
+task has a capability ceiling, it must also allow the requested tool.
 
 ## Cost of a take
 

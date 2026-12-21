@@ -1,8 +1,8 @@
 """One video order's retained receipts and settlement: no provider call, media read or UI.
 
 An order keeps fixed records beside its ledger row: ``request``, ``submission``, ``refusal``, ``create_failure``,
-``byok``, ``byok_reply``, ``terminal``, ``bill`` and ``media``, each created once. The first terminal reply is the
-outcome; its first complete bill and its first usable media address can arrive separately. A closed bill's amount
+``byok``, ``byok_reply``, ``terminal``, ``byok_split``, ``bill`` and ``media``, each created once. The first terminal
+reply is the outcome; its first complete bill and first usable media address can arrive separately. A closed bill's amount
 and basis are kept with the reply that established them, independent of any later billing marker. A raised create's
 fixed failure record can recover a bill or proved refusal even if the ledger never learned the exception. ``reconcile``
 uses the same revision-checked writes as ``recover_video`` for an ended owner's row (docs/VIDEO_GENERATION.md).
@@ -18,7 +18,7 @@ from typing import Any
 from ouroboros import usage_store
 from ouroboros._usage_money import decimal_of
 from ouroboros._usage_response import (
-    BYOK_COST_BASIS, _billing_reports, _metadata_carriers, _reconcile_failure_price, consumed_cost_value,
+    BYOK_COST_BASIS, _billing_reports, _metadata_carriers, _reconcile_failure_price,
     physical_failure_evidence, provider_cost_value, refusal_failure_payload,
 )
 from ouroboros._usage_settlement import ProviderJob, failure_description, unresolved_fields
@@ -213,6 +213,12 @@ def video_billing_mode(body: Any) -> tuple[bool | None, bool]:
     return (marks[0] if marks else None), False
 
 
+def _wallet_bill(reports, wallet):
+    if wallet is True:  # A proved BYOK mode labels that reply's unmarked usage.
+        reports = [(node, total, {"is_byok": True, **raw}) for node, total, raw in reports]
+    return _reconcile_failure_price(reports, len(reports), strict_wallet=True)
+
+
 def video_job_price(body: Any, byok: bool | None) -> tuple[float | None, bool, str]:
     """``(cost, invalid, basis)`` of an unsuccessful OpenRouter video reply, a refused create or a failed job. ``byok`` is
     the order's kept mode or None; the reply's own mode joins it and never lowers a kept BYOK. Retail prices the agreeing
@@ -222,10 +228,7 @@ def video_job_price(body: Any, byok: bool | None) -> tuple[float | None, bool, s
     if conflict or (byok is True and own is False):
         return None, True, ""
     wallet = own if own is not None else byok
-    reports = _billing_reports(((body, None),))
-    if wallet is True:  # A BYOK mode labels unmarked amounts.
-        reports = [(node, total, {"is_byok": True, **raw}) for node, total, raw in reports]
-    bill = _reconcile_failure_price(reports, len(reports), strict_wallet=True)
+    bill = _wallet_bill(_billing_reports(((body, None),)), wallet)
     cost = bill.chosen[0] if bill.chosen else None
     if bill.invalid or (cost and (wallet is None or wallet and not bill.basis)):
         return None, True, ""
@@ -282,7 +285,7 @@ def carried(held):
 def mode(root, task, attempt, model, backend, notes=None, held=None, row=None):
     """The order's BYOK mode: True, False (retail), ``UNPROVEN`` or None (unreadable or contradictory; the bill stays
     unknown). Marks come from the ledger row's receipt binding (``mark_mode``; ``row`` or the store), then the
-    ``byok`` record, else the kept submission, ``byok_reply``, terminal and bill replies; the first non-False one
+    ``byok`` record, else the kept submission, ``byok_reply``, terminal, bill and media; the first non-False one
     decides. A priced reply must state retail itself: a BYOK indication can first appear after create, and that
     later observation may be lost. Without ``notes`` unreadable raises."""
     if backend != "openrouter":
@@ -296,7 +299,7 @@ def mode(root, task, attempt, model, backend, notes=None, held=None, row=None):
             marks = [*ledger, found[0].get("is_byok")]
         else:
             kept = {kind: read(root, task, attempt, kind, model)
-                    for kind in ("submission", "byok_reply", "terminal", "bill")}
+                    for kind in ("submission", "byok_reply", "terminal", "bill", "media")}
             marks = list(ledger)
             for payload in filter(None, kept.values()):
                 stated = reported_mode(projection(payload[0])[0])
@@ -317,8 +320,8 @@ def counters(backend: str, job, byok=False) -> tuple[dict, float | None, bool]:
     OpenRouter's ``usage.cost`` is the bill; with BYOK it is the gateway fee alone, the bill only with a numeric
     upstream share beside it (that sum carries the shared reader's ``cost_basis``). ``byok`` is the order's ``mode``: a
     reply that omits the marker keeps it, one that denies it or a malformed marker or share leaves the bill unknown,
-    and under ``UNPROVEN`` only the reply's own marker counts. An unsuccessful job is priced by the shared reader of
-    failure bills. Gemini reports tokens; a generic cost there is no price."""
+    and under ``UNPROVEN`` only the reply's own marker counts. Terminal prices must agree with the original reply's
+    totals and bounds. Gemini reports tokens; a generic cost there is no price."""
     seen = usage_of(job)
     if backend == "gemini":
         names = (("prompt_tokens", "total_input_tokens"), ("completion_tokens", "total_output_tokens"),
@@ -341,20 +344,32 @@ def counters(backend: str, job, byok=False) -> tuple[dict, float | None, bool]:
         cost, invalid, basis = video_job_price(raw if isinstance(raw, dict) else {}, stated)
         return {**counts, **({"cost_basis": basis} if basis else {}), **({"cost_invalid": True} if invalid else {})}, \
             cost, cost is not None
-    raw = raw["usage"] if isinstance(raw, dict) and isinstance(raw.get("usage"), dict) else {}
-    share = (raw.get("cost_details") if isinstance(raw.get("cost_details"), dict) else {}).get("upstream_inference_cost")
+    reports = _billing_reports(((raw, None),))
+    wire = reports[0][2] if reports else {}
+    details = wire.get("cost_details")
+    share = details.get("upstream_inference_cost") if isinstance(details, dict) else None
     numeric = type(share) in (int, float) and provider_cost_value(share) is not None  # as the gateway reads a cost
-    cost, amount = None, "cost" in seen or raw.get("cost") is not None
-    if type(stated) is bool and "cost" in seen:
-        details = {"upstream_inference_cost": share if numeric else None}
-        cost = provider_cost_value(consumed_cost_value({"cost": seen["cost"], "is_byok": stated, "cost_details": details}))
-        if stated and cost is not None:
-            counts["cost_basis"] = BYOK_COST_BASIS  # the gateway fee with its upstream share: the whole bill
-    if cost is None and ((stated is None and (amount or byok != UNPROVEN))
-                         or (raw.get("cost") is not None and "cost" not in seen)
-                         or (stated and share is not None and not numeric)):
-        counts["cost_invalid"] = True  # a reported amount or marker is unreadable here
-    return counts, cost, cost is not None
+    amount = "cost" in seen or wire.get("cost") is not None
+    if not (reports and type(stated) is bool and "cost" in seen and (not stated or numeric)):
+        if (stated is None and (amount or byok != UNPROVEN) or (amount and "cost" not in seen)
+                or (stated and share is not None and not numeric)):
+            counts["cost_invalid"] = True
+        return counts, None, False
+    if stated is False and share is not None and provider_cost_value(share) is None:
+        # A retail reply may use a nonnumeric placeholder for the unused BYOK share.
+        reports[0] = raw, None, {**wire, "cost_details": {**details, "upstream_inference_cost": None}}
+    bill = _wallet_bill(reports, stated)
+    if bill.invalid or bill.chosen is None:
+        return {**counts, "cost_invalid": True}, None, False
+    if bill.basis:
+        counts["cost_basis"] = bill.basis
+    return counts, bill.chosen[0], True
+
+
+def unmarked_split(backend, job, mode):
+    """A completed reply whose original split can become a bill when a later BYOK marker reaches this order."""
+    return (backend == "openrouter" and job["status"] == "completed" and mode == UNPROVEN
+            and reported_mode(job) == UNPROVEN and counters(backend, job, True)[2])
 
 
 def first_bill(root, task, attempt, model, backend, observed, byok, notes, *, marker=None, retained_only=False):
@@ -362,7 +377,7 @@ def first_bill(root, task, attempt, model, backend, observed, byok, notes, *, ma
     even when it reads unknown now; a priced kept outcome is its own bill (no copy is made); else ``observed``, when
     priced, is claimed as the bill. ``observed`` itself while nothing kept priced the take. A caller keeping a new
     reply that can complete a bill names it as owed first (``video_tools._owe``). A media receipt can preserve the
-    first bill if its own record could not be written."""
+    first bill if its own record could not be written. A later marker can qualify an earlier unmarked split."""
     job = observed[0]
     outcome = (*observed, backend) if observed[1] == "terminal" else pointed(root, task, attempt, model, "terminal", notes)
     if not (outcome and outcome[3] == backend and same(outcome[0], job) and outcome[2]):
@@ -374,7 +389,8 @@ def first_bill(root, task, attempt, model, backend, observed, byok, notes, *, ma
     media = pointed(root, task, attempt, model, "media", notes)
     if media and media[3] == backend and same(media[0], job) and getattr(media[0], "retained_price", None) is not None:
         return media[:3]
-    candidate = next((kept[:3] for kept in (outcome, media)
+    split = pointed(root, task, attempt, model, "byok_split", notes) if byok is True else None
+    candidate = next((kept[:3] for kept in (outcome, split, media)
                       if kept and kept[3] == backend and same(kept[0], job) and counters(backend, kept[0], byok)[2]),
                      observed)
     if retained_only or not counters(backend, candidate[0], byok)[2]:

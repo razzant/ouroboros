@@ -298,6 +298,64 @@ def test_corrected_pending_video_needs_its_own_collected_clip(registry, name, co
     assert [e["tool"] for e in leftovers] == ([] if recovered else [name])
 
 
+@pytest.mark.parametrize("observed_attempt,code,proved,credited,unresolved", [
+    pytest.param("fixture", "VIDEO_PROVIDER_REJECTED", True, ["generate_video", "recover_video"], [], id="same-take"),
+    pytest.param("older-take", "VIDEO_PROVIDER_REJECTED", True, ["recover_video"], ["generate_video"], id="other-take"),
+    pytest.param("fixture", "VIDEO_PROVIDER_REJECTED", False, [], ["generate_video", "recover_video"], id="no-proof"),
+    pytest.param("fixture", "VIDEO_OUTCOME_UNKNOWN", True, [], ["generate_video", "recover_video"], id="wrong-code"),
+])
+def test_replayed_create_refusal_supplies_proof_for_its_original_error(
+        registry, observed_attempt, code, proved, credited, unresolved):
+    trace = {"tool_calls": []}
+    registry.override_handler("generate_video", lambda ctx, **_: _video_return("VIDEO_PROVIDER_REJECTED"))
+    _trace_call(registry, trace, "generate_video", _GENERATE)
+    registry.override_handler("recover_video", lambda ctx, **_: _video_return(
+        code, observed_attempt, create_rejected=proved))
+    _trace_call(registry, trace, "recover_video", {"request_id": observed_attempt})
+    assert not _execution(trace)["recoveries"]  # proof of refusal is not a completed take
+
+    registry.override_handler("generate_video", lambda ctx, **_: _video_return("OK", "corrected-take", artifact=True))
+    _trace_call(registry, trace, "generate_video", {**_GENERATE, "model": "openrouter::fixture/corrected-video"})
+    axes = _execution(trace)
+    assert [(e["tool"], e["recovered_by_call_index"]) for e in axes["recoveries"]] == [(tool, 3) for tool in credited]
+    assert [e["tool"] for e in axes["unresolved_tool_errors"]] == unresolved
+
+
+@pytest.mark.parametrize("case,credits,unresolved_statuses", [
+    ("saved-watch", 2, []),
+    ("identity-only", 2, []),
+    ("other-origin", 0, ["error", "timeout"]),
+    ("earlier-create", 1, ["error"]),
+    ("handler-only", 0, ["error", "timeout"]),
+    ("recovery-wait", 1, ["error"]),
+    ("unknown-original", 1, ["error"]),
+    ("no-clip", 0, ["error", "timeout"]),
+])
+def test_corrected_video_with_ended_outer_wait_needs_its_own_collected_clip(case, credits, unresolved_statuses):
+    # The registry tests below exercise both real wait-end trace shapes. Here their order
+    # relative to the original error matters, so use a retained trace without running workers.
+    original = {"tool": "generate_video", "status": "error", "is_error": True,
+                "tool_result_code": "VIDEO_PROVIDER_REJECTED",
+                "tool_result_meta": {"video_attempt_id": "refused-take", "video_create_rejected": True}}
+    origin = "a" * 32
+    wait = {"tool": "generate_video", "status": "timeout", "is_error": True, "tool_result_code": "TOOL_TIMEOUT"}
+    if case == "identity-only":
+        wait["wait_ended_invocation_id"] = origin
+    elif case != "handler-only":
+        wait["late_watch"] = {"invocation_id": origin}
+    if case == "recovery-wait":
+        wait.update(tool="recover_video", args={"request_id": "corrected-take"})
+    if case == "unknown-original":
+        original.update(tool_result_code="VIDEO_OUTCOME_UNKNOWN", tool_result_meta={"video_attempt_id": "refused-take"})
+    collected = {"tool": "recover_video", "status": "ok", "args": {"request_id": "corrected-take"},
+                 "tool_result_meta": {"video_attempt_id": "corrected-take", "artifact_registered": case != "no-clip",
+                                      "video_origin_invocation_id": "b" * 32 if case == "other-origin" else origin}}
+    errors = [wait, original] if case == "earlier-create" else [original, wait]
+    axes = _execution({"tool_calls": [*errors, collected]})
+    assert [e["recovered_by_call_index"] for e in axes["recoveries"]] == [3] * credits
+    assert [e["status"] for e in axes["unresolved_tool_errors"]] == unresolved_statuses
+
+
 def test_video_recovery_requires_the_original_attempt_and_a_clip(registry):
     trace = {"tool_calls": []}
     for name in ("generate_video", "recover_video"):

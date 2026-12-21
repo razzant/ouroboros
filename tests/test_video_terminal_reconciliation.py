@@ -149,6 +149,69 @@ def test_terminal_duty_prices_a_kept_reply_after_a_billing_marker_crash(tmp_path
                                  ("GET", "/api/v1/videos/job_1/content?index=0"), ("GET", "/api/v1/videos/job_1")]
 
 
+@pytest.mark.parametrize("reader", ["same task", "terminal duty"])
+def test_late_marker_can_price_the_first_split_received_after_an_unpriced_clip(tmp_path, monkeypatch, reader):
+    registry, ctx = _context(tmp_path)
+    root, owner, model = ctx.drive_root, ctx.task_id, _ARGS["model"]
+    split = {"cost": 0.05, "cost_details": {"upstream_inference_cost": 0.40}}
+    first_split = _job(status="completed", usage=split, total_cost_usd=0.45)
+    next_split = _job(status="completed", usage={**split, "cost_details": {"upstream_inference_cost": 0.50}})
+    marker = _job(status="completed", usage={"is_byok": True, **(next_split["usage"] if reader == "same task" else {})})
+    provider = _openrouter(monkeypatch, _done(cost=None), first_split, next_split, marker)
+    attempt = _facts(registry.execute_result("generate_video", _ARGS))["request_id"]
+    recover = {"request_id": attempt, "wait_sec": 0}
+    clip = registry.execute_result("recover_video", recover)
+    assert clip.code == "OK" and not _facts(clip)["cost_final"], clip.text
+    publish = receipts.publish
+
+    def publish_after_debt(*args, **kwargs):
+        if args[4] in {"byok_split", "byok"}:
+            assert obligations.members(root, duty.VIDEO_PRICE_RECOVERY_SET) == {attempt: {"task_id": owner}}
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(receipts, "publish", publish_after_debt)
+    for _ in range(2):
+        provisional = registry.execute_result("recover_video", {**recover, "refresh_price": True})
+        assert provisional.code == "OK" and not _facts(provisional)["cost_final"], provisional.text
+        assert _facts(provisional)["video"] == _facts(clip)["video"]
+    kept = receipts.read(root, owner, attempt, "byok_split", model)
+    assert kept[0]["reply"] == first_split and "price" not in kept[0]
+    assert video_tools._pointed(ctx, attempt, model, "bill") is None
+
+    if reader == "terminal duty":
+        def stop_after_marker(*args, **kwargs):
+            ref = publish_after_debt(*args, **kwargs)
+            if args[4] == "byok":
+                assert ref
+                raise _ReaderStopped("after later marker was kept")
+            return ref
+
+        with monkeypatch.context() as patch:
+            patch.setattr(receipts, "publish", stop_after_marker)
+            with pytest.raises(_ReaderStopped, match="after later marker was kept"):
+                video_tools._recover_video(ctx, **recover, refresh_price=True)
+        assert _row(root, attempt)["cost_final"] is False
+        assert video_tools._pointed(ctx, attempt, model, "bill") is None
+        _end_owner(ctx, monkeypatch)
+        duty.reconcile_abandoned_usage(root)
+        assert not obligations.members(root, duty.VIDEO_PRICE_RECOVERY_SET)
+        assert _row(root, attempt)["provider_price_receipt"]["evidence_ref"] == kept[1]
+    else:
+        result = registry.execute_result("recover_video", {**recover, "refresh_price": True})
+        assert result.code == "OK" and _facts(result)["video"] == _facts(clip)["video"], result.text
+        assert _facts(result)["actual_cost_usd"] == 0.45
+        bill = receipts.read(root, owner, attempt, "bill", model)
+        assert bill[0]["reply"] == first_split
+        assert _row(root, attempt)["provider_price_receipt"]["evidence_ref"] == bill[1]
+        assert _facts(registry.execute_result("recover_video", {**recover, "refresh_price": True}))["actual_cost_usd"] == 0.45
+    settled = _row(root, attempt)
+    assert (settled["cost_usd"], settled["cost_final"]) == (0.45, True)
+    assert settled["provider_price_receipt"]["cost_basis"] == BYOK_COST_BASIS
+    status = ("GET", "/api/v1/videos/job_1")
+    assert provider.requests == [("POST", "/api/v1/videos"), status,
+                                 ("GET", "/api/v1/videos/job_1/content?index=0"), status, status, status]
+
+
 def test_terminal_duty_tracks_bill_when_an_open_reader_races_an_unpriced_settlement(tmp_path, monkeypatch):
     registry, ctx = _context(tmp_path)
     root, owner = ctx.drive_root, ctx.task_id

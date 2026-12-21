@@ -749,23 +749,47 @@ def test_a_priced_reply_read_before_its_reader_died_is_recorded_without_another_
         assert bill[0]["id"] == "job_1" and (row["cost_usd"], row["cost_final"]) == (0.5, True)
 
 
-def test_a_receipt_kept_once_storage_returns_lets_a_later_call_collect(world, monkeypatch):
+@pytest.mark.parametrize("first_read", ["pending", "http_error", "route_changed", "stopped", "no_storage"])
+def test_a_receipt_kept_once_storage_returns_lets_a_later_call_collect(world, monkeypatch, first_read):
     registry, ctx = world
     retain, failures = video_tools._retain, {"left": 2}
 
     def flaky(context, attempt, model, stage, payload):  # the create's receipt and its first retry fail to keep
-        if stage == "submission" and failures["left"]:
+        if stage == "submission" and (failures["left"] or first_read == "no_storage"):
             failures["left"] -= 1
             raise OSError("fixture: storage busy")
         return retain(context, attempt, model, stage, payload)
 
     monkeypatch.setattr(video_tools, "_retain", flaky)
-    monkeypatch.setattr(video_tools, "_PAUSES", (0.01, 5))
-    provider = _openrouter(monkeypatch, _job(polling_url=f"{_OR}/videos/job_1"))
-    pending = registry.execute_result("generate_video", {**_ARGS, "wait_sec": 1})
-    assert pending.code == "VIDEO_GENERATION_PENDING" and failures["left"] == 0, pending.text
+    pauses = iter([True, False])
+    monkeypatch.setattr(video_tools, "_rest", lambda *_: next(pauses))
+    poll = _job(polling_url=f"{_OR}/videos/job_1") if first_read == "pending" else httpx.Response(503, json={})
+    provider = _openrouter(monkeypatch, poll)
+    with monkeypatch.context() as patch:
+        if first_read in ("stopped", "route_changed"):
+            def interrupt(*_):
+                if first_read == "stopped":
+                    raise PhysicalDispatchInterrupted("owner_pause")
+                raise video_tools._Drift()
+            patch.setattr(video_tools, "_guard", interrupt)
+        args = {**_ARGS, "wait_sec": 1}
+        if first_read == "stopped":
+            with pytest.raises(PhysicalDispatchInterrupted):
+                video_tools._generate_video(ctx, **args)
+            (order,) = usage_accounting.read_usage_records(ctx.drive_root)
+            attempt = order["attempt_id"]
+        else:
+            pending = registry.execute_result("generate_video", args)
+            attempt = _facts(pending)["request_id"]
+            assert pending.code == {"pending": "VIDEO_GENERATION_PENDING", "route_changed": "VIDEO_RECIPIENT_UNPROVEN"
+                                    }.get(first_read, "VIDEO_OUTCOME_UNKNOWN"), pending.text
+            if first_read == "no_storage":
+                assert _facts(pending)["collectible"] is False and "receipt could not be kept" in pending.text
+                assert provider.requests == [("POST", "/api/v1/videos"), ("GET", "/api/v1/videos/job_1")]
+                return
+    assert failures["left"] == 0 and video_tools._observation(ctx, attempt, "submission", _ARGS["model"])
     provider.script[("GET", "/api/v1/videos/job_1")] = [_done(cost=0.41)]
-    collected = registry.execute_result("recover_video", {"request_id": _facts(pending)["request_id"], "wait_sec": 0})
+    collected = registry.execute_result("recover_video", {"request_id": attempt, "wait_sec": 0})
     assert collected.code == "OK" and _facts(collected)["actual_cost_usd"] == 0.41, collected.text
     assert provider.requests.count(("POST", "/api/v1/videos")) == 1
 
@@ -805,6 +829,32 @@ def test_only_the_ledgers_proven_refusal_is_marked_and_read_again(world, monkeyp
     later = registry.execute_result("recover_video", {"request_id": attempt})
     assert later.code == result.code and later.meta.get("video_create_rejected") is (True if proven else None)
     assert provider.requests == [("POST", "/api/v1/videos")]  # the record answers; nothing is asked or resent
+
+
+def test_first_addressed_create_failure_alone_restores_refusal_and_price(world, monkeypatch):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch, create=httpx.Response(400, json={"error": {"code": 400}}))
+    publish = receipts.publish
+    wrote = []
+
+    class Interrupted(BaseException):
+        pass
+
+    def stop_after_first(root, task, attempt, model, kind, payload, notes):
+        result = publish(root, task, attempt, model, kind, payload, notes)
+        wrote.append(kind)
+        raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(receipts, "publish", stop_after_first)
+        with pytest.raises(Interrupted):
+            video_tools._generate_video(ctx, **_ARGS)
+    (attempt,) = usage_accounting.read_usage_records(ctx.drive_root)
+    assert wrote == ["create_failure"] and not attempt.get("physical_failure")
+    later = registry.execute_result("recover_video", {"request_id": attempt["attempt_id"]})
+    assert later.code == "VIDEO_PROVIDER_REJECTED" and later.meta["video_create_rejected"], later.text
+    assert (_facts(later)["actual_cost_usd"], _facts(later)["cost_final"]) == (0, True)
+    assert provider.requests == [("POST", "/api/v1/videos")]
 
 
 @pytest.mark.parametrize("status,code", [(400, "VIDEO_PROVIDER_REJECTED"), (429, "VIDEO_RATE_LIMITED")])

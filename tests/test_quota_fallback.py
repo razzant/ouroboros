@@ -529,7 +529,93 @@ def test_saved_presence_quota_uses_the_real_non_waiting_path(tmp_path, monkeypat
         assert not workers.PENDING
 
 
-def check_promoted_project_quota_continue(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize("flow,settled", [
+    ("pending", False), ("status-rate-limit", False), ("other-take", False),
+    ("same-take", True), ("failed-take", True), ("download-failed", True), ("unrelated-unknown", False),
+    ("create-refused", True), ("create-unknown", False),
+])
+def test_promoted_project_quota_continue_respects_video_effects(tmp_path, monkeypatch, flow, settled):
+    check_promoted_project_quota_continue(tmp_path, monkeypatch, "video", video_flow=flow, video_settled=settled)
+
+
+def _video_calls_before_quota(tmp_path, monkeypatch, task, flow):
+    import httpx
+
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._video_fixture import ARGS, MP4, OR, Provider, done, facts, job
+
+    monkeypatch.setenv("DRIVE_ROOT", str(tmp_path))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-secret")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *args: pytest.fail("unexpected real HTTP"))
+    post = ("POST", "/api/v1/videos")
+    status = ("GET", "/api/v1/videos/job_1")
+    download = ("GET", "/api/v1/videos/job_1/content?index=0")
+    other_status = ("GET", "/api/v1/videos/job_2")
+    other_download = ("GET", "/api/v1/videos/job_2/content?index=0")
+
+    def error(code):
+        return httpx.Response(code, json={"error": {"code": code, "message": "fixture: refused"}})
+
+    create = {"create-refused": error(400), "create-unknown": error(408)}.get(
+        flow, job(polling_url=f"{OR}/videos/job_1"))
+    ended = job(status="failed", usage={"cost": 0.21, "is_byok": False}) if flow == "failed-take" else done()
+    provider = Provider(monkeypatch, {
+        post: [create, job("job_2", polling_url=f"{OR}/videos/job_2")],
+        status: [error(429), ended], download: [error(503) if flow == "download-failed" else MP4],
+        other_status: [done("job_2")], other_download: [MP4],
+    })
+    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx = tools._ctx
+    ctx.task_id, ctx.task_attempt, ctx.current_chat_id = task["id"], task["_attempt"], task["chat_id"]
+    trace = []
+
+    def invoke(name, args, code, outcome):
+        result = tools.execute_result(name, args)
+        assert result.code == code, result.text
+        assert result.meta["operation_outcome"] == outcome
+        trace.append({"tool": name, "args": args, "result": result.text,
+                      **_typed_result_metadata(name, result.text, result.status != "ok", result)})
+        return result
+
+    if flow == "unrelated-unknown":
+        trace.extend(_prior_tool_calls(tmp_path, task, Queue(), "browser-unknown"))
+    if flow in {"create-refused", "create-unknown"}:
+        refused = flow == "create-refused"
+        invoke("generate_video", ARGS, "VIDEO_PROVIDER_REJECTED" if refused else "VIDEO_OUTCOME_UNKNOWN",
+               "completed_no_effect" if refused else "unknown")
+        assert provider.requests == [post]
+        return trace
+
+    pending = invoke("generate_video", ARGS, "VIDEO_GENERATION_PENDING", "unknown")
+    attempt = pending.meta["video_attempt_id"]
+    assert pending.status == "ok" and facts(pending)["request_id"] == attempt
+    if flow == "pending":
+        assert provider.requests == [post]
+        return trace
+    request = {"request_id": attempt, "wait_sec": 0}
+    limited = invoke("recover_video", request, "VIDEO_RATE_LIMITED", "unknown")
+    assert limited.status == "unavailable" and limited.meta["video_attempt_id"] == attempt
+    if flow == "status-rate-limit":
+        listing = invoke("recover_video", {}, "OK", "completed_no_effect")
+        assert "video_attempt_id" not in listing.meta and provider.requests == [post, status]
+    elif flow == "other-take":
+        other = invoke("generate_video", ARGS, "VIDEO_GENERATION_PENDING", "unknown").meta["video_attempt_id"]
+        assert other != attempt
+        collected = invoke("recover_video", {**request, "request_id": other}, "OK", "completed")
+        assert collected.meta["video_attempt_id"] == other and collected.meta["artifact_registered"] is True
+        assert provider.requests == [post, status, post, other_status, other_download]
+    else:
+        code = {"failed-take": "VIDEO_GENERATION_ENDED", "download-failed": "VIDEO_DOWNLOAD_FAILED"}.get(flow, "OK")
+        completed = invoke("recover_video", request, code, "completed")
+        assert completed.meta["video_attempt_id"] == attempt and completed.meta["artifact_registered"] is (code == "OK")
+        assert provider.requests == [post, status, status] + ([] if flow == "failed-take" else [download])
+    return trace
+
+
+def check_promoted_project_quota_continue(tmp_path, monkeypatch, case, *, video_flow="", video_settled=False):
     from ouroboros.agent_task_pipeline import _store_task_result
     from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched, record_quota_refusal
     from ouroboros.loop_llm_call import _LlmErrorContext, _record_llm_call_error
@@ -553,7 +639,7 @@ def check_promoted_project_quota_continue(tmp_path, monkeypatch, case):
         task["source"] = "api"
     owner = execution_owner_record(tmp_path, task, "direct" if case == "inline" else "pooled")
     write_task_result(tmp_path, tid, "running", source=task["source"], task_attempt=2, execution_owner=owner)
-    compose_terminal = case in {"accepted-not-started", "received", "retained-candidate"}
+    compose_terminal = case in {"accepted-not-started", "received", "retained-candidate", "video"}
     error_type = ClaudexorModelError if case == "received" else ClaudexorModelNotDispatched
     refusal = error_type({
         "code": "auth_required" if case == "caller-classified" else "subscription_window_exhausted",
@@ -588,8 +674,10 @@ def check_promoted_project_quota_continue(tmp_path, monkeypatch, case):
     events = Queue()
     round_idx = 1 if case == "confirmed" else 2
     if round_idx > 1:
-        if case in {"late", "progress", "merged", "queued", "interrupted-tool", "timeout-tool", "unknown-image",
-                    "finish-tool", "malformed-finish", "browser-unknown", "browser-legacy-error"}:
+        if case == "video":
+            trace["tool_calls"] = _video_calls_before_quota(tmp_path, monkeypatch, task, video_flow)
+        elif case in {"late", "progress", "merged", "queued", "interrupted-tool", "timeout-tool", "unknown-image",
+                       "finish-tool", "malformed-finish", "browser-unknown", "browser-legacy-error"}:
             trace["tool_calls"] = _prior_tool_calls(tmp_path, task, events, case)
         else:
             report = tmp_path / "trail.txt"
@@ -738,9 +826,9 @@ def check_promoted_project_quota_continue(tmp_path, monkeypatch, case):
     observed = row["model_execution"]["resource_refusal"]
     assert observed["reason"] == "quota"
     assert observed["transport_reason"] == ({"caller-classified": "auth", "generic-429": ""}.get(case, "quota"))
-    proven = case in {"confirmed", "late", "progress", "merged", "accepted-not-started", "spent-group", "inline", "unrelated", "hard-stop",
-                      "commentary", "tool-prose", "stored-commentary",
-                      "live-delegate", "recovered-final", "malformed-finish"}
+    proven = video_settled or case in {"confirmed", "late", "progress", "merged", "accepted-not-started", "spent-group",
+                                      "inline", "unrelated", "hard-stop", "commentary", "tool-prose", "stored-commentary",
+                                      "live-delegate", "recovered-final", "malformed-finish"}
     assert observed.get("unstarted_request") == ({"attempt": 2, "round": round_idx} if proven else None)
     if round_idx > 1:
         assert row["model_execution"]["llm_call_id"] == "read-request"
@@ -756,8 +844,8 @@ def check_promoted_project_quota_continue(tmp_path, monkeypatch, case):
             "ok": False, "error": "hard_limit_reached", "cause": "budget_exhausted"}
         assert not workers.PENDING and "continued_by" not in load_task_result(tmp_path, tid)
         return
-    if case in {"confirmed", "late", "progress", "merged", "accepted-not-started", "malformed-finish",
-                "commentary", "tool-prose", "stored-commentary"}:
+    if video_settled or case in {"confirmed", "late", "progress", "merged", "accepted-not-started", "malformed-finish",
+                                 "commentary", "tool-prose", "stored-commentary"}:
         assert offer == {"eligible": True, "cause": "subscription_window_exhausted", "refusal": ""}
         first = admit_continuation(tid, action_nonce=NONCE)
         assert first["ok"] and not first["replay"]

@@ -202,7 +202,9 @@ then sequence order for the same money reduction. The open-set indexes
   complete, even while the row is open: another reader may settle without a
   price. `video_order_receipts` uses the same attempt and payer evidence as
   `recover_video`, including a retained raised-create failure with no job ID.
-  It preserves the first complete bill and its basis. Conflicting evidence or
+  The first qualifying split can arrive before the BYOK marker; both stay
+  addressable even if the terminal receipt came first. The first complete
+  bill and its basis stand. Conflicting evidence within a receipt or
   an incomplete bill leaves the price unknown. The pass does no provider
   request, media read, or settled-history scan.
 - A partial root index seeks possible handoffs (dispatched or unresolved),
