@@ -47,6 +47,7 @@ def is_kimi_profile(target: dict | None) -> bool:
 
 
 def uses_kimi_reasoning_echo(target: dict) -> bool:
+    """Whether the wire requires the field; provenance applies to both profiles regardless."""
     return is_kimi_code(target) or payg_k3(target) or (
         is_kimi_payg_target(target) and target.get("resolved_model") in K27_MODELS)
 
@@ -137,7 +138,7 @@ def _same_echo_owner(source: object, owner: list[str]) -> bool:
 def stamp_reasoning_echo(message: dict, target: dict) -> dict:
     """Stamp only the physical reply, never a replayed or provider-supplied identity."""
     message.pop(ECHO_OWNER_KEY, None)
-    if uses_kimi_reasoning_echo(target) and message.get("reasoning_content"):
+    if is_kimi_profile(target) and isinstance(message.get("reasoning_content"), str):
         # Even an unproven reply needs a private marker so another provider cannot treat its reasoning as ordinary.
         message[ECHO_OWNER_KEY] = _echo_owner(target) or []
     return message
@@ -145,17 +146,21 @@ def stamp_reasoning_echo(message: dict, target: dict) -> dict:
 
 def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
     """One send-copy check, independent of which path rebuilt the history."""
+    profiled = is_kimi_profile(target)
     needs_echo = uses_kimi_reasoning_echo(target)
-    owner = _echo_owner(target) if needs_echo else None
+    owner = _echo_owner(target) if profiled else None
     result = []
     for row in messages:
-        if ECHO_OWNER_KEY in row or (needs_echo and row.get("role") == "assistant"):
+        assistant = row.get("role") == "assistant"
+        if ECHO_OWNER_KEY in row or (profiled and ("reasoning_content" in row or (needs_echo and assistant))):
             row = dict(row)
             source = row.pop(ECHO_OWNER_KEY, None)
-            if not needs_echo or row.get("role") != "assistant":
-                row.pop("reasoning_content", None)
-            elif owner is None or not _same_echo_owner(source, owner) or not isinstance(row.get("reasoning_content"), str):
-                row["reasoning_content"] = ""
+            if not (assistant and owner and _same_echo_owner(source, owner)
+                    and isinstance(row.get("reasoning_content"), str)):
+                if needs_echo and assistant:
+                    row["reasoning_content"] = ""
+                else:
+                    row.pop("reasoning_content", None)
         result.append(row)
     return result
 

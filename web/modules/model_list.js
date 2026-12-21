@@ -34,9 +34,10 @@ const NAMED_SOURCES = 2;
 // Words composed into lines the translation overlay leaves alone (they name models and sources): each is asked for
 // by its own code, the composed ones by their template. Words standing alone in the page are the overlay's.
 const payWords = (said) => tr(`model.pay.${said.payKind || said.lane}`, said.pay);
+const planWords = (said) => said.payKind !== said.lane ? payWords(said) : '';
 // A rate can replace the generic “paid by key”, but never a specific plan. Translate payment apart from the name.
 const sourceFacts = (said, typed = false) => [said.bareLabel,
-    said.payKind !== said.lane || (!typed && !said.price) ? payWords(said) : '', typed ? '' : said.price];
+    planWords(said) || (!typed && !said.price ? payWords(said) : ''), typed ? '' : said.price];
 
 /** A route's facts in the owner's words: its source, how that source is paid, its window when one is known. */
 export function routeFacts(said) {
@@ -132,8 +133,9 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 // Main's row: the way to follow Main, for a work or a room.
                 const said = describe(mainRoute, { main: true });
                 picks.set('main', { main: true, route: mainRoute });
+                const scope = mainFacts?.() || fmt('Follows Main · {model}', { model: said.short });
                 parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following, kind: 'main',
-                    facts: mainFacts?.() || fmt('Follows Main · {model}', { model: said.short }) }));
+                    facts: [scope, planWords(said)].filter(Boolean).join(' · ') }));
             }
             // A composer's one line above its rows: composed (it may name an account), so the overlay leaves it.
             const leading = lead?.();

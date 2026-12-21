@@ -10,7 +10,7 @@ import { adoptConnectionLabels, connectionLabel, routeConnectionId } from './con
 import { desiredLiveCardPhase, setLiveCardPhase } from './task_phase_chip.js';
 import { taskDoneIsTerminal } from './log_events.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
-import { keyPath } from './settings_connections.js';
+import { CONNECTIONS_KEY, connectionRows, keyPath } from './settings_connections.js';
 import { enginePath } from './settings_engine_connections.js';
 import { KIMI_CODE } from './kimi_code_preset.js';
 import { fmt, tx, withPassiveLookups } from './i18n.js';
@@ -33,18 +33,15 @@ function quotaSettings(row) {
         row: row.pinned_credential_profile_id ? resourceSettingsRow(row.pinned_credential_profile_id) : '' };
 }
 
-/** Only the provider credential fields and the connection list; no other setting reaches the picker draft. */
-function providerCredentials(settings = {}) {
-    return { ...Object.fromEntries(API_PROVIDER_CREDENTIAL_KEYS
-        .filter((key) => key in settings).map((key) => [key, settings[key]])),
-    _meta: { connections: settings?._meta?.connections } };
-}
-
-/** What the picker's role editor loads: the provider credentials, the waiting route's model and account, and the
- *  processing tier its call pays (captured before the wait; a row from before that field takes the default). The tier
- *  only tells the editor whether a catalog price is the one paid: with showContext:false it never saves a tier. */
+/** Named rows supply plan labels without credentials or addresses. The already-masked flat fields support older
+ *  reads without connection metadata. The call's captured tier is for prices only, never saved. */
 export function pickerDocument(settings = {}, row = {}) {
-    return { ...providerCredentials(settings), model: row.model, [MODEL_ACCOUNTS_KEY]: { main: row.credential_profile_id || '' },
+    const rows = settings[CONNECTIONS_KEY];
+    return { ...Object.fromEntries(API_PROVIDER_CREDENTIAL_KEYS.filter(key => key in settings).map(key => [key, settings[key]])),
+        _meta: { connections: settings._meta?.connections },
+        [CONNECTIONS_KEY]: rows === undefined ? undefined : connectionRows(rows)
+            .map(({ kind, name, label, enabled, profile }) => ({ kind, name, label, enabled, profile })),
+        model: row.model, [MODEL_ACCOUNTS_KEY]: { main: row.credential_profile_id || '' },
         [MODEL_PROCESSING_PREFERENCES_KEY]: { main: String(row.processing_preference || '') } };
 }
 
@@ -794,8 +791,6 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
                 view.editor = createModelRolesEditor({ hostId: id, store, doc: getDoc, catalogFetch: read, readApiCatalog: read, showContext: false,
                     supportsScopes: () => settings._meta?.setup_contract?.scopedModelCatalogs === true,
                     onChange: () => onDomWrite(() => paint(taskId)) });
-                // The picker offers the same configured API providers as Models,
-                // so the wait panel needs this document's credential fields too.
                 view.editor.load(pickerDocument(settings, view.row),
                 { providerProfiles:settings?._meta?.setup_contract?.providerProfiles || {}, modelSlots: [
                     { slot: 'main', settingKey: 'model', inputId: `${id}-model`, settingsToggleId: `${id}-local`, label: modelWaitRoleLabel(view.row.role) },

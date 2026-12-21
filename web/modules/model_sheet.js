@@ -83,39 +83,40 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     let closed = false;
     let position = null;
     let disposeFocus = null;
-    // Even for the same route, a pin kept from a previous opening may have changed in Settings elsewhere. Ask once
-    // each time a route comes under this sheet, before painting its support: when it opens and when Main moves, a
-    // return to a route it left included (the pin may have gone with the model). A repaint, a failed or a mismatched
-    // read is not a poll.
-    let askedPin = '';  // the route now under the sheet, once its pin was asked for
-    let askedSettings = false;  // a fresh settings read was asked since this sheet opened
-    function readMainPin() {
-        const route = tier.mainRoute?.();
+    let askedPin = '';
+    let askedSettings = false;
+    let activePlans = [], visiblePlans = new Set();
+    function readBindings() {
         const { store } = list;
-        const key = routeKey(route);
-        if (key !== askedPin) askedPin = '';
-        if (!route || askedPin || !pinDecides(store.index(), route)) return;
-        askedPin = key;
+        const index = store.index();
+        const pinRoute = tier.mainRoute?.(), pinKey = routeKey(pinRoute);
+        if (pinKey !== askedPin) askedPin = '';
+        const needsPin = pinRoute && !askedPin && pinDecides(index, pinRoute);
+        // Settings alone names a compatible key's plan. Main and the current choice can move independently of the
+        // list: read when either comes onto a new source, even on returning to one still shown in Pins or Recent.
+        // The current choice need not ask again for the source Main already holds.
+        const active = [list.main(), list.current()].map(routeSource);
+        const [main, chosen] = active;
+        const sources = new Set([...active, ...index.sources.map(({ id }) => id),
+            ...store.pins().map(routeSource), ...list.recents().map(routeSource)].filter(settingsPlanSource));
+        const needsPlan = (settingsPlanSource(main) && main !== activePlans[0])
+            || (chosen !== main && settingsPlanSource(chosen) && chosen !== activePlans[1])
+            || [...sources].some((id) => !visiblePlans.has(id)
+                && (!askedSettings || !index.connections?.some((key) => key.id === id)));
+        // Record the observation before reading: the store withdraws old facts synchronously and can repaint here.
+        // A failed answer, catalogue repaint or reorder alone does not make the same source new again.
+        activePlans = active;
+        visiblePlans = sources;
+        if (!needsPin && !needsPlan) return;
         askedSettings = true;
-        void store.readConnections?.({ fresh: true });
-    }
-    // Settings alone names the plan of a named compatible key, even when that key is only in Main, Pins or Recent.
-    // Ask once for this sheet; the store keeps the plan unknown until it adopts the next document.
-    function readKeyPlans() {
-        const { store } = list;
-        if (askedSettings || !(store.index()?.sources?.some((entry) => settingsPlanSource(entry.id))
-            || [list.main(), list.current(), ...store.pins(), ...list.recents()]
-                .some((route) => route && settingsPlanSource(routeSource(route))))) return;
-        askedSettings = true;
-        askedPin = routeKey(tier.mainRoute?.());
+        askedPin = pinKey;
         void store.readConnections?.({ fresh: true });
     }
     const rows = createModelList({ ...list, el: grid, input, id,
         onLeave: ({ focus }) => close({ focus }), onPaint: () => position?.reposition() });
     const paint = () => {
         if (closed) return;
-        readMainPin();
-        readKeyPlans();
+        readBindings();
         rows.paint();
         strip.paint(tier.view());
         position?.reposition();

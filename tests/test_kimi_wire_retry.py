@@ -459,3 +459,126 @@ def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monke
         with pytest.raises(IncompleteProviderStream if stream else openai.APIStatusError):
             _chat(route, _messages(), **options)
     assert len(server.requests) == 1 and not evidence.exists()
+
+
+HOUR = {"type": "ephemeral", "ttl": "1h"}
+
+
+def _sealed_transcript(route, server, *, asynchronous, text="four", user_mark=False):
+    """Main's transcript after one tool exchange, sealed at the tool result's row or at a following user turn."""
+    server.exchange = True
+    messages = _messages()
+    first, _ = _chat(route, messages, asynchronous=asynchronous, tools=TOOLS)
+    server.requests.clear()
+    tool = {"role": "tool", "content": text, "tool_call_id": first["tool_calls"][0]["id"]}
+    if not user_mark:
+        return [*messages, first, {**tool, "cache_control": {"type": "ephemeral"}}]
+    return [*messages, first, tool, {"role": "user", "content": "Go on.", "cache_control": {"type": "ephemeral"}}]
+
+
+def _sealed_refusal(body, case):
+    """A validator's refusal of the send whose sealed tool result (row 3) is still the list its mark made."""
+    if case == "exact":
+        return 400, {"error": {"message": "Unknown field cache_control", "param": "messages.3.content.0.cache_control"}}
+    if case == "prose":
+        return 400, {"error": {"message": "Invalid request: cache_control is not supported",
+                               "type": "invalid_request_error"}}
+    row = 1 if case in {"user-row", "mismatched-param"} else 3
+    entry = {"type": "string_type", "loc": ["body", "messages", row, "content", "str"],
+             "msg": "Input should be a valid string", "input": body["messages"][row]["content"]}
+    if case in {"serialized", "mismatched-param"}:  # vLLM's top-level error: its Pydantic list as Python text
+        loc = ", ".join(repr(part) for part in entry["loc"])
+        return 400, {"object": "error", "type": "BadRequestError", "code": 400,
+                     "param": "messages.3.content" if case == "mismatched-param" else None,
+                     "message": f"[{{'type': 'string_type', 'loc': ({loc}), 'msg': 'Input should be a valid string', "
+                                f"'input': {entry['input']!r}}}]"}
+    if case == "echoed":  # another refusal of row 3 that echoes a result quoting these words
+        entry = {**entry, "type": "value_error", "loc": entry["loc"][:-1], "msg": "Value error, tool output rejected"}
+    refusal = {"detail": [entry]}
+    if case == "two-locations":
+        refusal["detail"].append({**entry, "loc": ["body", "messages", 1, "content", "str"],
+                                  "input": body["messages"][1]["content"]})
+    if case == "paid":
+        refusal["usage"] = {"cost": 0.02}
+    return 422, refusal
+
+
+def _refuse_listed_tool_result(monkeypatch, case):
+    """A string-only server: it refuses each send whose tool result is a list (the prose one: any mark at all)."""
+    ordinary = Stub.__call__
+
+    def strict(self, request):
+        result = ordinary(self, request)
+        body = self.requests[-1][1]
+        if request.method == "POST" and (isinstance(body["messages"][3]["content"], list)
+                                         or case == "prose" and "cache_control" in json.dumps(body)):
+            status, refusal = _sealed_refusal(body, case)
+            return httpx.Response(status, json=refusal)
+        return result
+
+    monkeypatch.setattr(Stub, "__call__", strict)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("row,model", FIXED, ids=["membership-highspeed", "platform-k27"])
+@pytest.mark.parametrize("case", ["exact", "prose", "detail", "serialized"])
+def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, row, model, asynchronous):
+    server, evidence = peer
+    route = _route(row, model, monkeypatch, server)
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous)
+    unchanged = copy.deepcopy(transcript)
+    _refuse_listed_tool_result(monkeypatch, case)
+
+    reply, usage = _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    assert reply["content"] == "OK" and transcript == unchanged
+    posts = [(request, body) for request, body in server.requests if request.method == "POST"]
+    [(_, first), (_, second)] = posts
+    for request, body in posts:
+        _assert_binding(request, body, row, model)
+        assert "reasoning_effort" not in body and body["messages"][2]["reasoning_content"] == "Read it first."
+        assert body["messages"][1]["content"] == [{"type": "text", "text": "Read the fixture."}]  # a sealed user turn
+    assert first["messages"][3]["content"] == [{"type": "text", "text": "four", "cache_control": HOUR}]
+    assert second["messages"][3]["content"] == "four"
+    first["messages"][3]["content"] = "four"
+    if case == "prose":  # the sentence names no holder: every mark goes
+        system, tool = first["messages"][0]["content"][0], first["tools"][-1]
+        assert system.pop("cache_control") == tool.pop("cache_control") == HOUR
+    assert first == second and not evidence.exists() and "request_wire" not in usage
+    assert usage.get("prompt_cache_ttl") == (None if case == "prose" else "1h")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("case", ["two-locations", "user-row", "mismatched-param", "echoed", "paid"])
+def test_a_string_refusal_repairs_only_one_attributed_marked_tool_result(peer, monkeypatch, case, asynchronous):
+    server, evidence = peer
+    row, model = FIXED[case in {"user-row", "echoed"}]
+    route = _route(row, model, monkeypatch, server)
+    text = "string_type: Input should be a valid string" if case == "echoed" else "four"
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
+    _refuse_listed_tool_result(monkeypatch, case)
+    with pytest.raises(openai.APIStatusError):
+        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    [(request, body)] = [(request, body) for request, body in server.requests if request.method == "POST"]
+    _assert_binding(request, body, row, model)
+    assert body["messages"][3]["content"] == [{"type": "text", "text": text, "cache_control": HOUR}]
+    assert not evidence.exists()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_refused_user_turn_mark_keeps_every_sealed_user_list(peer, monkeypatch, asynchronous):
+    """A sealed transcript sends every user turn as a list, marked or not (``llm_messages``): the refused mark goes
+    and the turn stays that list, unlike a tool result, which only its own mark made one."""
+    server, evidence = peer
+    row, model = FIXED[int(asynchronous)]
+    route = _route(row, model, monkeypatch, server)
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, user_mark=True)
+    refusal = {"message": "Unknown field cache_control", "param": "messages.4.content.0.cache_control"}
+    _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": refusal}),
+                      match=lambda body: "cache_control" in body["messages"][4]["content"][0])
+    reply, usage = _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    assert reply["content"] == "OK" and usage["prompt_cache_ttl"] == "1h"
+    [(_, first), (_, second)] = [(request, body) for request, body in server.requests if request.method == "POST"]
+    assert first["messages"][4]["content"][0].pop("cache_control") == HOUR
+    assert first == second and second["messages"][3]["content"] == "four" and not evidence.exists()
+    assert second["messages"][1]["content"] == [{"type": "text", "text": "Read the fixture."}]
+    assert second["messages"][4]["content"] == [{"type": "text", "text": "Go on."}]

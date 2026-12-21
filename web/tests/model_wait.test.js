@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activeModelWaits, createModelWaitController, isModelWaitReference, MAIN_KEEPS_TIER, MODEL_WAIT_REASONS, mergeModelWaits, modelWaitAction, modelWaitReasonLabel, modelWaitRoleLabel, pendingRequest, unsavedPersistenceNotice } from '../modules/model_wait.js';
+import { activeModelWaits, createModelWaitController, isModelWaitReference, MAIN_KEEPS_TIER, MODEL_WAIT_REASONS, mergeModelWaits, modelWaitAction, modelWaitReasonLabel, modelWaitRoleLabel, pendingRequest, pickerDocument, unsavedPersistenceNotice } from '../modules/model_wait.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
@@ -444,16 +444,15 @@ test('the card words a wait and offers sign-in from the access its refusal prove
     auth.controller.destroy();
 });
 
-test('the picker tells its role editor the tier the waiting call pays, and no other setting', async () => {
-    const { pickerDocument } = await import('../modules/model_wait.js');
-    const settings = { OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' };
+test('the picker tells its role editor the tier the waiting call pays, and no unrelated setting', () => {
+    const settings = { OPENROUTER_API_KEY: '***set***', OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' };
     const tier = (patch) => pickerDocument(settings, row(patch)).OUROBOROS_MODEL_PROCESSING_PREFERENCES.main;
     assert.equal(tier({ processing_preference: 'economy' }), 'economy', 'a Fast or Economy call: the editor names no catalog price');
     assert.equal(tier({ processing_preference: 'standard' }), 'standard', 'the call pays Standard');
     assert.equal(tier({ processing_preference: '' }), '', 'the route default, as captured');
     assert.equal(tier({}), '', 'a row without a captured tier takes route default');
     const loaded = pickerDocument(settings, row({ processing_preference: 'standard' }));
-    assert.equal(loaded.OPENROUTER_API_KEY, 'k');
+    assert.equal(loaded.OPENROUTER_API_KEY, '***set***');
     assert.equal(loaded.model, row().model);
     assert.deepEqual(loaded.OUROBOROS_MODEL_ACCOUNTS, { main: 'personal' });
     assert.equal('OUROBOROS_MODEL' in loaded, false, 'no other setting reaches the draft');
@@ -633,6 +632,36 @@ test('the wait picker retries a Settings document flagged unreadable rather than
     assert.ok(model(), 'a fresh readable document mounts the model editor');
     assert.equal(model().getAttribute('value'), 'wait-model');
     assert.equal(document.activeElement, model(), 'the mounted editor takes focus');
+});
+
+test('Change model or account shows the payment plan and custom name of each saved Kimi key', async (t) => {
+    const { document } = setupSettingsDom(t);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    document.body.append(root);
+    const rows = [
+        { kind: 'openai-compatible', name: 'member-studio', label: 'Studio subscription', profile: 'kimi-code', api_key: 'synthetic-member' },
+        { kind: 'openai-compatible', name: 'metered-studio', label: 'Studio tokens', profile: 'kimi-payg', api_key: 'synthetic-metered' },
+    ];
+    const settings = { OUROBOROS_CONNECTIONS: rows, _meta: { connections: rows.map(({ kind, name, label }) => ({
+        id: `${kind}@${name}`, kind, name, display: `OpenAI-compatible endpoint · ${label}`, configured: true, enabled: true,
+    })) } };
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        store: { snapshot: {}, accountsKnown: true, subscribe: () => () => {} },
+        read: async url => url === '/api/settings' ? settings : { items: [], errors: [], model_sources: [] } });
+    t.after(() => controller.destroy());
+    const waiting = row({ model: 'openai-compatible@member-studio::k3.1-pro', connection_profile: 'kimi-code',
+        refusal_code: 'subscription_window_exhausted', availability_observation: 'unavailable', credential_profile_id: '' });
+    controller.observe('task', { model_waits: { [waiting.wait_id]: waiting } });
+    await root.querySelector('[data-wait-change]').fire('click');
+    await new Promise(setImmediate);
+    const choices = root.querySelector('[data-model-role-source]').querySelectorAll('option')
+        .filter(option => option.getAttribute('value').startsWith('api:openai-compatible@'));
+    assert.deepEqual(choices.map(option => [option.getAttribute('value'), option.textContent, option.disabled]), [
+        ['api:openai-compatible@member-studio', 'Kimi Membership · Studio subscription', false],
+        ['api:openai-compatible@metered-studio', 'Kimi Pay as you go · Studio tokens', false],
+    ]);
+    assert.doesNotMatch(JSON.stringify(pickerDocument(settings, waiting)), /api_key|synthetic-/);
 });
 
 test('live wait -> terminal refusal -> retry live wait transitions cleanly and deep-links key path', (t) => {

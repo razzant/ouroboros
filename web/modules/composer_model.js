@@ -248,11 +248,11 @@ export function createModelControl({
                 : 'Model for new work here and in new rooms: {model}, {source}.', facts)
                 : fmt(follows() ? 'Model for new work here: {model}, {source}. Set in Settings › Models.'
                     : 'Model for new work here: {model}, {source}.', facts));
-        // The settings document, read only when it changes a word: why a saved API source this catalog did not list
-        // cannot send.
-        if (said && store.status().read && !store.status().failed && sourceUnlisted(store.index(), shown())) void store.readConnections();
         syncDetail();
         sheet?.paint();
+        // The open sheet may already have asked for a fresh document. Otherwise read it only when it changes a word:
+        // why an unlisted saved API source cannot send.
+        if (said && store.status().read && !store.status().failed && sourceUnlisted(store.index(), shown())) void store.readConnections();
     }
 
     /* --- the sheet's words: what a pick leaves behind, what the tier strip applies to --- */
@@ -510,12 +510,14 @@ export function createModelControl({
         snapClosed() { closeSheet(); },
         destroy() {},
     };
-    let observedSettings = store.settingsSeen?.();
+    let observedSettings = store.settingsSeen?.(), observedPlans = store.index()?.connectionPlansKnown;
     const unsubscribe = store.subscribe(() => {
         if (state.destroyed) return;
         const seen = store.settingsSeen?.();
-        if (seen !== observedSettings) {
+        const plans = store.index()?.connectionPlansKnown;
+        if (seen !== observedSettings || plans !== observedPlans) {
             observedSettings = seen;
+            observedPlans = plans;
             onEffortSourceChange();  // repaint only; the capsule open/route-change path owns its reads
         }
         render();
@@ -538,9 +540,11 @@ export function createModelControl({
         },
         effortHint(tier) {
             const route = shown(), source = routeSource(route);
-            if (!settingsPlanSource(source) || effortAsk?.key !== routeKey(route) || !((store.settingsSeen?.() ?? 0) > effortAsk.seen)) return '';
+            const index = store.index();
+            if (!settingsPlanSource(source) || !index?.connectionPlansKnown || effortAsk?.key !== routeKey(route)
+                || !((store.settingsSeen?.() ?? 0) > effortAsk.seen)) return '';
             // What a Kimi key sends for this tier by the server's rules, the model as Main names it (never the local lane's).
-            const effort = kimiEffort(store.index()?.connections?.find((entry) => entry.id === source), describe(route)?.id);
+            const effort = kimiEffort(index.connections.find((entry) => entry.id === source), describe(route)?.id);
             const level = effort?.level(tier);
             return !effort ? '' : effort.fixed ? 'Kimi: fixed effort.' : level ? `Kimi: ${effortLabel(level)}.` : '';
         },

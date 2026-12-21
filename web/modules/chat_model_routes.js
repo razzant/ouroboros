@@ -498,8 +498,10 @@ export function describeRoute(index, raw, { tier } = {}) {
     // read from whatever the index holds; an API source keeps its connection's own label.
     const presented = lane === 'subscription' ? sourcePresentation(id.slice(SUBSCRIPTION.length), index?.modelSources)
         : lane === 'remote' && !own?.label ? sourcePresentation(remoteParts(id).sub, []) : null;  // an engine's own source word
+    // A named compatible key's previous document cannot say it is missing or off while its plan is being verified.
+    const keysKnown = Array.isArray(index?.connections) && (!settingsPlanSource(id) || index.connectionPlansKnown);
     // Settings' own decision (model_roles.js keyNote): a source no enabled key holding its credential serves.
-    const cannotSend = lane === 'api' && Array.isArray(index?.connections)
+    const cannotSend = lane === 'api' && keysKnown
         && !index.connections.some((entry) => entry.id === id && entry.enabled && entry.configured);
     const base = lane === 'local' ? 'Local' : presented ? presented.label
         : own?.label || apiBareLabel(id, {}, index?.connections || []);
@@ -515,7 +517,7 @@ export function describeRoute(index, raw, { tier } = {}) {
     const showCatalogRate = lane !== 'local' && !tierPriced;
     // On Standard a kind whose replies price its calls says so, listed or not, for a key known to send: the settings'
     // connections once read, else the current catalog's own source; a saved route's name alone promises nothing.
-    const sends = Array.isArray(index?.connections) ? !cannotSend : Boolean(own?.leads);
+    const sends = keysKnown ? !cannotSend : Boolean(own?.leads);
     const priceKind = lane === 'api' && showCatalogRate && sends ? connectionParts(id).kind : '';
     const listedPrice = showCatalogRate ? modelPriceWords(listed, { kind: priceKind }) : '';
     const omitted = tier === '' && connectionParts(id).kind === 'openrouter';

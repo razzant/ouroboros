@@ -21,8 +21,10 @@ _LEADING_FIELD = re.compile(
 _LITELLM_PATH = re.compile(
     rf"^litellm\.badrequesterror:\s*(?:openaiexception\s*-\s*)?"
     rf"(?:unknown|unsupported) parameter:\s*['\"`]({FIELD_PATH})['\"`]")
+# Match the whole diagnostic: generic "invalid request" text alone names no field.
+_UNSUPPORTED_HINT = re.compile(r"^invalid request:\s*['\"`]?(cache_control)['\"`]? is not supported\.?$")
 _PYDANTIC_LOC = re.compile(
-    r"^\[\{['\"]type['\"]:\s*['\"]extra_forbidden['\"],\s*['\"]loc['\"]:\s*\(([^()]{1,200})\)")
+    r"^\[\{['\"]type['\"]:\s*['\"](?:extra_forbidden|string_type)['\"],\s*['\"]loc['\"]:\s*\(([^()]{1,200})\)")
 
 
 def diagnostic_field_path(message: str) -> str:
@@ -33,13 +35,35 @@ def diagnostic_field_path(message: str) -> str:
                 re.findall(r"['\"]loc['\"]\s*:", message)) == 1:
             return ".".join(parts)
         return ""
-    if found := _LITELLM_PATH.match(message) or _LEADING_FIELD.match(message):
+    if found := _LITELLM_PATH.match(message) or _UNSUPPORTED_HINT.match(message) or _LEADING_FIELD.match(message):
         return found[1]
     return ""
 
 
-def _received_work(body: Any) -> bool:
-    """Read actual bills, tokens and content, including in a gateway's quoted reply."""
+def string_refusal_path(message: str, typed: str = "") -> str:
+    """The one path a typed Pydantic ``string_type`` refusal names: its ``param``, FastAPI ``detail`` location or
+    leading serialized ``loc``; never prose, a second location, echoed input or a ``param`` its ``loc`` contradicts."""
+    head = re.split(r"['\"]input['\"]|\binput:", message, maxsplit=1)[0]
+    if ("string_type" not in head and "input should be a valid string" not in head) or len(
+            re.findall(r"['\"]loc['\"]", message)) > 1:
+        return ""
+    stated = diagnostic_field_path(message) if _PYDANTIC_LOC.match(message) else ""
+    paths = {re.sub(r"\[(\d+)\]", r".\1", path).removeprefix("body.").removesuffix(".str")
+             for path in (typed, stated) if path}
+    return (typed or stated).removeprefix("body.") if len(paths) == 1 else ""
+
+
+def _output_billed(raw: dict) -> bool:
+    """An upstream's completion charge (OpenRouter ``cost_details``) bills generated output with no total
+    reported; a zero one, as on a prompt-only refusal, does not. Unknown amounts count as charged."""
+    details = raw.get("cost_details")
+    amount = details.get("upstream_inference_completions_cost") if isinstance(details, dict) else None
+    return amount is not None and usage.provider_cost_value(amount) != 0
+
+
+def _received_work(body: Any, provider: str = "") -> bool:
+    """Read actual bills, tokens and content, including in a gateway's quoted reply. The physical attempt's
+    provider reads a route-owned bill as billing does (AI/ML API ``meta.usage.usd_spent``)."""
     pending = [body]
     left = usage._ANSWER_WALK_LIMIT
     while pending:
@@ -62,11 +86,12 @@ def _received_work(body: Any) -> bool:
             pending.extend(node)
         elif isinstance(node, dict):
             reports = usage._billing_reports(((node, None),))
-            bill = usage._reconcile_failure_price(reports, len(reports))
+            bill = usage._reconcile_failure_price(reports, len(reports), provider=provider)
             if bill.invalid or (bill.chosen and bill.chosen[0] > 0):
                 return True
             for frame, _, tokens in reports:
-                if usage._content_or_usage_shows_work(frame, tokens) or usage._content_or_usage_shows_work(frame, frame):
+                if any(_output_billed(raw) or usage._content_or_usage_shows_work(frame, raw)
+                       for raw in (tokens, frame)):
                     return True
                 for meta in usage._metadata_carriers(frame):
                     pending.extend(meta[key] for key in ("raw", "attempt", "attempts") if meta.get(key))
@@ -75,13 +100,14 @@ def _received_work(body: Any) -> bool:
     return False
 
 
-def returned_retry_conflicts(body: Any, response: Any, capture: Any) -> bool:
-    """The response's own assembly and SDK bill can carry work outside its error node."""
+def returned_retry_conflicts(body: Any, response: Any, capture: Any, provider: str = "") -> bool:
+    """The response's own assembly and SDK bill can carry work outside its error node; its body is read
+    on the captured physical attempt's route."""
     receipt = usage.stream_attempt_receipt(response)
     cost = getattr(response, "total_cost_usd", None)
     return bool((cost is not None and usage.provider_cost_value(cost) != 0)
                 or (receipt and returned_refusal_conflicts(capture, {"_stream_receipt": receipt}, None))
-                or _received_work(body))
+                or _received_work(body, str(getattr(capture, "provider", "") or provider)))
 
 
 def _status_conflicts(status: int | None, response: Any, body: Any) -> bool:
@@ -100,12 +126,14 @@ def raised_retry_conflicts(error: BaseException, status: int | None) -> bool:
     """A read HTTP refusal may be plain text; lost custody or disagreeing bodies cannot authorize repair."""
     current: BaseException | None = error
     seen: set[int] = set()
+    provider = ""
     while current is not None:
         if id(current) in seen or len(seen) >= 8:
             return True
         seen.add(id(current))
         response = getattr(current, "response", None)
         capture = getattr(current, "physical_attempt_capture", None)
+        provider = str(getattr(capture, "provider", "") or provider)  # a cause is read on its wrapper's route
         if (any(getattr(current, flag, False) for flag in ("stream_incomplete", "processing_refusal_conflict",
                 "model_output_received", "receiver_abandoned", "explicit_timeout"))
                 or getattr(current, "code", "") == "model_outcome_unknown"
@@ -124,9 +152,10 @@ def raised_retry_conflicts(error: BaseException, status: int | None) -> bool:
                 return True
             body = received
         if (_status_conflicts(status, response, body) or usage.stream_attempt_receipt(current)
-                or returned_retry_conflicts(body, response, capture)
-                or any(_received_work(frame) for frame in (getattr(current, "stream_prior_usage", None) or ()))
-                or _received_work({"usage": getattr(current, "stream_usage", None)})):
+                or returned_retry_conflicts(body, response, capture, provider)
+                or any(_received_work(frame, provider)
+                       for frame in (getattr(current, "stream_prior_usage", None) or ()))
+                or _received_work({"usage": getattr(current, "stream_usage", None)}, provider)):
             return True
         current = current.__cause__
     return False

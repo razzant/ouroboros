@@ -3361,6 +3361,30 @@ const KIMI_ROW = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Co
     api_key: 'fixture-membership-key', profile: 'kimi-code' };
 const PLAIN_ROW = { kind: 'openai-compatible', name: 'plain', label: 'Plain', base_url: 'https://compatible.example/v1', api_key: 'fixture-plain-key' };
 
+test('key usage lists the Main chat choice apart from Settings roles and excludes local routes', async (t) => {
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [KIMI_ROW, PLAIN_ROW],
+        OUROBOROS_MODEL: 'openai-compatible@plain::local-main', USE_LOCAL_MAIN: true,
+        OUROBOROS_MAIN_CHAT_MODEL: 'openai-compatible@kimi-code::k3.1-pro',
+    } });
+    const read = world.state.document;
+    world.state.document = () => {
+        const doc = read();
+        doc._meta.setup_contract.modelSlots[0].settingsToggleId = 's-local-main';
+        return doc;
+    };
+    const meta = (name) => keyHeads(world.state.document()).keys.find(key => key.name === name).meta;
+    assert.match(meta(KIMI_ROW.name), / · Main chat$/);
+    assert.equal(meta(PLAIN_ROW.name), 'No role uses it');
+    const key = await world.mount('accounts/key/openai-compatible/kimi-code');
+    assert.equal(world.find('[data-key-lead]').textContent, 'Main chat.');
+    key.unmount();
+    world.state.values.OUROBOROS_MAIN_CHAT_MODEL += ' (local)';
+    assert.match(meta(KIMI_ROW.name), / · No role uses it$/);
+    // The explicit network lane wins even when the native model ID ends in the same text.
+    Object.assign(world.state.values, { USE_LOCAL_MAIN: false, OUROBOROS_MODEL: 'openai-compatible@plain::native (local)' });
+    assert.equal(meta(PLAIN_ROW.name), 'Main');
+});
+
 test('one Kimi page: each link preselects its plan, a new key switches plan in place, and each plan saves its own key that keeps it', async (t) => {
     const { KIMI_CODE } = await import('../modules/kimi_code_preset.js');
     const { KIMI_PAYG } = await import('../modules/kimi_payg_preset.js');

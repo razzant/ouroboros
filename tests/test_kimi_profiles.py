@@ -247,9 +247,11 @@ def test_reasoning_outlives_an_unrelated_save_not_a_moved_key_model_or_profile(k
     assert echoed == ["Read it first.", "", "", None]
 
 
-@pytest.mark.parametrize("row,route", [(ROW, ROUTE), (PAYG, PAYG_ROUTE)])
+@pytest.mark.parametrize("row,route,missing_echo", [
+    (ROW, ROUTE, ""), (PAYG, PAYG_ROUTE, ""), (PAYG, "openai-compatible@metered::kimi-k2.6", None),
+])
 def test_reasoning_survives_the_first_owner_save_but_does_not_cross_saved_revisions(kimi, monkeypatch, tmp_path,
-                                                                                   row, route):
+                                                                                   row, route, missing_echo):
     from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
     from ouroboros.llm_routing import resolve_target
     from ouroboros.provider_connections import connection_account_matches
@@ -288,28 +290,31 @@ def test_reasoning_survives_the_first_owner_save_but_does_not_cross_saved_revisi
 
     assert bound[kimi_code.ECHO_OWNER_KEY][3] == revision and original[1] == first
     _, after_save, _, after_rotation = posts(server)
-    echoed = [next(m for m in body["messages"] if m["role"] == "assistant")["reasoning_content"]
-              for body in (after_save, after_rotation)]
-    assert echoed == ["Read it first.", ""]
+    continued, rotated = (next(m for m in body["messages"] if m["role"] == "assistant")
+                          for body in (after_save, after_rotation))
+    assert continued["reasoning_content"] == "Read it first."
+    assert ("reasoning_content" in rotated, rotated.get("reasoning_content")) == (missing_echo is not None, missing_echo)
     assert all(kimi_code.ECHO_OWNER_KEY not in message for body in posts(server) for message in body["messages"])
 
 
-def test_old_unrecorded_and_unproven_kimi_stamps_never_echo(kimi, monkeypatch, tmp_path):
+@pytest.mark.parametrize("route,required", [(ROUTE, True), ("openai-compatible@metered::kimi-k2.6", False)])
+def test_old_unrecorded_and_unproven_kimi_stamps_never_echo(kimi, monkeypatch, tmp_path, route, required):
     from ouroboros.llm_routing import resolve_target
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
-    target = resolve_target(ROUTE)
+    target = resolve_target(route)
     reply = {"role": "assistant", "content": "Reply.", "reasoning_content": "Private notes."}
+    stripped = {"role": "assistant", "content": "Reply."}
+    missing = {**stripped, **({"reasoning_content": ""} if required else {})}
     mark = kimi_code.ECHO_OWNER_KEY
     valid = kimi_code.stamp_reasoning_echo(dict(reply), target)
     unproven = {**target, "connection_document": "unproven:fixture"}
     uncertain = kimi_code.stamp_reasoning_echo(dict(reply), unproven)
     assert kimi_code.project_reasoning_echo([valid], target) == [reply]
-    assert uncertain[mark] == [] and kimi_code.project_reasoning_echo([uncertain], {}) == [
-        {"role": "assistant", "content": "Reply."}]
-    assert kimi_code.project_reasoning_echo([valid], unproven)[0]["reasoning_content"] == ""
+    assert uncertain[mark] == [] and kimi_code.project_reasoning_echo([uncertain], {}) == [stripped]
+    assert kimi_code.project_reasoning_echo([valid], unproven) == [missing]
+    assert kimi_code.project_reasoning_echo([valid], {**target, "resolved_model": route + "-other"}) == [missing]
     for old in ("", "document:fixture", "unproven:fixture"):
         deprecated = {**reply, mark: [*valid[mark][:3], old, *valid[mark][4:]]}
-        assert kimi_code.project_reasoning_echo([deprecated, uncertain], target) == [
-            {**reply, "reasoning_content": ""}, {**reply, "reasoning_content": ""}]
+        assert kimi_code.project_reasoning_echo([deprecated, uncertain], target) == [missing, missing]

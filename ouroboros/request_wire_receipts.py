@@ -435,7 +435,10 @@ def cache_hint_holders(payload: Mapping[str, Any], field: str, *, at: str = "") 
     return [holder for holder in holders if holder is selected]
 
 
-def drop_cache_hint(payload: Dict[str, Any], field: str, *, at: str = "", flatten: bool = False) -> None:
+def drop_cache_hint(payload: Dict[str, Any], field: str, *, at: str = "", flatten: bool = False,
+                    restore: bool = False) -> None:
+    """``flatten`` (a learned drop) reads every one-part user/tool text row as its string again; ``restore`` only a
+    tool row whose one part lost its mark here (a sealed user row stays the list it is with or without a mark)."""
     holders = cache_hint_holders(payload, field, at=at)
     if not holders:
         raise ValueError("drop action source field is absent")
@@ -456,16 +459,32 @@ def drop_cache_hint(payload: Dict[str, Any], field: str, *, at: str = "", flatte
                 extended = True
             elif extended and id(holder) in changed:
                 holder.pop("cache_control")
-    if field != "cache_control" or not flatten:
+    if field != "cache_control" or not (flatten or restore):
         return
     # A user/tool row that became a one-part text list to carry its marker reads as the
     # plain string again, the shape this lane sent before it carried markers.
+    dropped = {id(holder) for holder in holders}
     for message in payload.get("messages") or ():
         content = message.get("content") if isinstance(message, dict) else None
         if (isinstance(content, list) and len(content) == 1 and message.get("role") in {"user", "tool"}
                 and isinstance(content[0], dict) and set(content[0]) == {"type", "text"}
-                and content[0]["type"] == "text" and isinstance(content[0]["text"], str)):
+                and content[0]["type"] == "text" and isinstance(content[0]["text"], str)
+                and (flatten or message["role"] == "tool" and id(content[0]) in dropped)):
             message["content"] = content[0]["text"]
+
+
+def sealed_text_part(payload: Mapping[str, Any], path: str) -> str:
+    """The address of the one marked text part of the tool row whose content (or its string branch) ``path`` names:
+    the string this lane wrapped only to carry the row's seal mark (``llm_messages._content_with_cache_boundary``)."""
+    found = re.fullmatch(r"messages\.(\d{1,9})\.content(?:\.str)?", re.sub(r"\[(\d+)\]", r".\1", path))
+    rows = payload.get("messages")
+    row = rows[int(found[1])] if found and isinstance(rows, list) and int(found[1]) < len(rows) else None
+    content = row.get("content") if isinstance(row, dict) and row.get("role") == "tool" else None
+    if (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and set(content[0]) == {"type", "text", "cache_control"} and content[0]["type"] == "text"
+            and isinstance(content[0]["text"], str) and not is_replayed_native_content(content)):
+        return f"messages.{found[1]}.content.0"
+    return ""
 
 
 def message_reasoning_content_holders(payload: Mapping[str, Any]) -> list:

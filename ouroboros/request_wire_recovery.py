@@ -40,7 +40,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.openai_chat_custom import CustomToolProjectionError
-from ouroboros.request_wire_prework import FIELD_PATH, diagnostic_field_path, raised_retry_conflicts
+from ouroboros.request_wire_prework import (FIELD_PATH, diagnostic_field_path, raised_retry_conflicts,
+                                            string_refusal_path)
 from ouroboros.request_wire_contract import (
     CACHE_HINT_FIELDS,
     HINT_WITHDRAWAL_REASON,
@@ -75,6 +76,7 @@ from ouroboros.request_wire_receipts import (
     message_reasoning_content_holders,
     observe_wire_semantics,
     rebind_clock_candidate,
+    sealed_text_part,
 )
 from ouroboros.request_wire_resolution import resolve_wire_actions
 from ouroboros.request_wire_google import refused_tool_marker
@@ -1358,9 +1360,11 @@ def _nonlearning_optional_retry(payload, evidence, target):
         return None
     low = evidence.message
     hint, at = _named_cache_hint(payload, evidence, low, exact=True)
+    if not hint and (at := sealed_text_part(payload, string_refusal_path(low, evidence.typed_param))):
+        hint = "cache_control"  # a string-only content refusing the list a seal mark wrapped a tool result in
     if evidence.status in {400, 422} and hint in CACHE_HINT_FIELDS:
         repaired = copy.deepcopy(dict(payload))
-        drop_cache_hint(repaired, hint, at=at)
+        drop_cache_hint(repaired, hint, at=at, restore=True)
         return repaired
     provider = str((target or {}).get("provider") or "").strip().lower()
     if not (target or {}).get("requires_reasoning_echo") and (

@@ -1,6 +1,7 @@
 // Which saved roles and Agents rows name each API key: a pure read over the settings document, which the key
 // editors in settings_connections.js draw (and re-export) as their rows' "used by" words.
-import { parseModelSource } from './route_editor_primitives.js';
+import { isSubscriptionSource, parseModelSource } from './route_editor_primitives.js';
+import { truthy } from './settings_controls.js';
 
 /**
  * Which saved roles and Agents rows name each API source (`kind` or `kind@name`), in the owner's words:
@@ -10,23 +11,27 @@ import { parseModelSource } from './route_editor_primitives.js';
 export function connectionUsage(settings = {}, slots = []) {
     const used = new Map();
     const subagents = new Map();
-    const sourceOf = (value) => {
+    const sourceOf = (value, useLocal) => {
         const raw = String(value || '').trim();
+        if (!raw || (useLocal ?? raw.endsWith(' (local)'))) return '';
         const { source } = parseModelSource(raw);
-        return raw && !/^(subscription|remote):/.test(source) ? source : '';  // a remote engine's route names no key
+        return isSubscriptionSource(source) ? '' : source;
     };
-    const note = (value, label) => {
-        const source = sourceOf(value);
+    const note = (value, label, useLocal) => {
+        const source = sourceOf(value, useLocal);
         if (!source) return;
         if (!used.has(source)) used.set(source, []);
         used.get(source).push(label);
     };
     for (const slot of slots || []) {
         const value = settings?.[slot.settingKey];
-        if (slot.slot !== 'fallback') { note(value, String(slot.label || slot.slot || '').replace(/ Model$/, '')); continue; }
+        // Settings model slots with a Local box carry their lane separately; boxless routes read the suffix.
+        const useLocal = slot.settingsToggleId ? truthy(settings?.[`USE_LOCAL_${slot.slot.toUpperCase()}`]) : undefined;
+        if (slot.slot !== 'fallback') { note(value, String(slot.label || slot.slot || '').replace(/ Model$/, ''), useLocal); continue; }
         String(value || '').split(',').map((entry) => entry.trim()).filter(Boolean)
-            .forEach((entry, index) => note(entry, `Fallback ${index + 1}`));
+            .forEach((entry, index) => note(entry, `Fallback ${index + 1}`, useLocal));
     }
+    note(settings?.OUROBOROS_MAIN_CHAT_MODEL, 'Main chat');
     let roster = settings?.OUROBOROS_SUBAGENTS;
     if (typeof roster === 'string') {
         try { roster = JSON.parse(roster); } catch { roster = null; }

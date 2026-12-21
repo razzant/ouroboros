@@ -8,6 +8,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 from ouroboros.gateway import models as provider_api
+from ouroboros.kimi_code import ECHO_OWNER_KEY
 from ouroboros.kimi_payg import BASE_URL, PROFILE
 from ouroboros.llm_routing import resolve_target
 from ouroboros.secret_masking import mask_settings_secret
@@ -174,6 +175,39 @@ def test_fixed_effort_still_preserves_k27_tool_reasoning_on_its_key(both, monkey
         request, body = server.requests[-1]
         assert request.headers['authorization'] == f'Bearer {token}'
         assert 'reasoning_effort' not in body and body['messages'][1]['reasoning_content'] == echo
+
+
+@pytest.mark.parametrize('model', ['kimi-k2.6', 'kimi-k4'])  # documented optional and unlisted Open Platform IDs
+def test_optional_reasoning_only_echoes_to_the_profile_and_model_that_produced_it(both, model):
+    server, _ = both
+    route = f"openai-compatible@{PAYG['name']}::{model}"
+    generic = f"openai-compatible@{GENERIC['name']}::{model}"
+    assert not resolve_target(route, settings([PAYG])).get('requires_reasoning_echo')
+    server.exchange = True
+    server.body = {**BODY, 'model': model}
+
+    first, _ = chat(route=route, tools=TOOLS, bypass_response_cache=True)
+    assert first[ECHO_OWNER_KEY] and first['reasoning_content'] == 'Read it first.'
+    user = {'role': 'user', 'content': 'Read the fixture.'}
+    result = {'role': 'tool', 'content': 'four', 'tool_call_id': 'call_fixture'}
+    history = json.loads(json.dumps([user, first, result]))
+    # An older row with no stamp cannot be assigned to the current key or model.
+    legacy = [user, {key: value for key, value in first.items() if key != ECHO_OWNER_KEY}, result]
+    for target, messages, expected in ((route, history, 'Read it first.'), (route, legacy, None),
+                                       (generic, history, None)):
+        chat(route=target, messages=messages, tools=TOOLS, bypass_response_cache=True)
+        _, body = server.requests[-1]
+        assistant = body['messages'][1]
+        assert assistant['tool_calls'][0]['id'] == result['tool_call_id']
+        assert ('reasoning_content' in assistant, assistant.get('reasoning_content')) == (expected is not None, expected)
+        assert ECHO_OWNER_KEY not in json.dumps(body)
+    assert history[1] == first
+
+    # The new restriction does not turn ordinary compatible reasoning into profiled Kimi reasoning.
+    independent, _ = chat(route=generic, tools=TOOLS, bypass_response_cache=True)
+    assert ECHO_OWNER_KEY not in independent
+    chat(route=generic, messages=[user, independent, result], tools=TOOLS, bypass_response_cache=True)
+    assert server.requests[-1][1]['messages'][1]['reasoning_content'] == 'Read it first.'
 
 
 def test_platform_reasoning_stays_on_its_own_model_and_key(both):
