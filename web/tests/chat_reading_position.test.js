@@ -58,8 +58,9 @@ test('explicit navigation clears approximate position and immediately republishe
 test('explicit navigation supersedes even an unread opening still waiting for its cursor', t => {
     let moves = 0;
     const { reading } = fixture(t, true, 80, () => moves++);
+    reading.claim(false, true);  // return or notification before the read cursor is known
     const arrival = reading.claim(true);
-    assert.equal(moves, 0, 'the automatic landing is not a move by the reader');
+    assert.equal(moves, 0, 'neither automatic landing is a move by the reader');
     reading.claim();  // both the work list and the question button claim their landing
     assert.equal(moves, 1);
     assert.equal(arrival(), false);

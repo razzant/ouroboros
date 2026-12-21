@@ -1070,8 +1070,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         },
         /** One navigation (↓), including its later history load: the reader's
          * own gesture supersedes it, even one a bounded box absorbs. */
-        claim(arrive = false) {
-            if (!arrive) onNavigate?.();  // The reader chose a place before the shared cursor arrived.
+        claim(arrive = false, automatic = arrive) {
+            // A return can precede the shared cursor: automatic, even with no known unread arrival.
+            if (!automatic) onNavigate?.();
             state.cancel();
             state.ownMove = false;
             const token = claimed = generation;

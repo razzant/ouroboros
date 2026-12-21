@@ -2452,7 +2452,7 @@ export function createChatInstance({
         openSettings, onLayout: () => updateMessagesPadding(),
         onSent: showSent, readingBack: () => !reading.stick && reading.ownMove });
 
-    // A send the composer made, shown in the feed: the bubble, its doubt until the host's saved echo, `Sending...`.
+    // Show a sent bubble as `Sending...` until the host's saved echo.
     function showSent({ text, frame, reply, result, views }) {
         const sentTs = new Date().toISOString();
         reading.cancel(); // an accepted Send supersedes any saved place
@@ -2500,9 +2500,9 @@ export function createChatInstance({
     function presentHeld() {
         return historyLoaded && !catchUp.owed && !historyWindow?.failed && !historyPager.getState().away && !historyWindow?.horizonGap;
     }
-    async function showLatest({ arrive = false, reason = 'navigate' } = {}) {
+    async function showLatest({ arrive = false, reason = 'navigate', automatic = arrive || reason === 'resume' } = {}) {
         if (reading.returning && reading.arriving === null && !arrive) { reading.followAfterLayout(); return; }
-        const at = visit, claim = reading.claim(arrive === true);
+        const at = visit, claim = reading.claim(arrive, automatic);
         const current = () => !destroyed && at === visit && claim();
         historyPager.toPresent();
         cardRowAnchors.toPresent();

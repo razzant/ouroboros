@@ -324,7 +324,7 @@ function enterMain(how = 'return', offerRead = true) {
     // unread return instead, as #2911 alone did; a window shown again keeps its place either way.
     const lands = how === 'land' || how === 'notification';
     if (!lands) void mainChat?.resume?.(unread);
-    else if (unread || how === 'notification') void mainChat?.showLatest?.({ arrive: unread });
+    else if (unread || how === 'notification') void mainChat?.showLatest?.({ arrive: unread, automatic: true });
     // Its read is offered only while Main is the room on screen. Back from away, its return read is still out: a paint
     // now would decide before what came is drawn, so the read waits for its reader at the newest message (chat.js).
     if (shown && offerRead) void acknowledgeMainAfterPaint();
