@@ -1019,7 +1019,7 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
             if not include_request_echoes and key == "input" and isinstance(node.get("loc"), list) and isinstance(node.get("msg"), str):
                 validator_echo = True
                 continue
-            if not include_request_echoes and key == "message" and isinstance(value, str) and (match := _PYDANTIC_LOC.match(value)):
+            if not include_request_echoes and key in ("", "message", "detail", "error") and isinstance(value, str) and (match := _PYDANTIC_LOC.match(value)):
                 validator_echo = True
                 value = match["msg"] or ""
             yield key, value
