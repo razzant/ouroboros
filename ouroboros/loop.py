@@ -1000,7 +1000,7 @@ def _send_ordinary_call(limit, call):
             if spare and result[0] is None and not round_provider_outcome_unknown(limit.accumulated_usage):
                 from ouroboros.owner_model import waiting_wake
 
-                usage, waiter = limit.accumulated_usage, getattr(ctx, "model_wait_context", None)
+                waiter = getattr(ctx, "model_wait_context", None)
                 _restore_spare(limit, call, spent=True)
                 output_recovery.save_return_walk(call)
                 result = None, result[1], call.active_context_mode
