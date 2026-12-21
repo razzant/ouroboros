@@ -769,6 +769,7 @@ class LLMClient(
         purpose: str = "vlm",
         caller_dispatch_deadline_ts: Optional[float] = None,
         media: Optional[List[Dict[str, Any]]] = None,
+        video_binding: Optional[tuple[str, str]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """Run a lightweight vision query; image dicts use url or base64+mime.
 
@@ -777,6 +778,7 @@ class LLMClient(
         it never captions here, so a caption cannot recurse into another.
         ``media`` are Chat content parts carrying a video, audio or PDF original
         (``tools/vision_media``), sent as given; a route our lane cannot carry them on refuses.
+        A sampled video call binds its JPEGs and optional single WAV to the chosen engine route and account policy.
         ``caller_dispatch_deadline_ts`` is ``chat``'s send window, reserve already subtracted."""
         from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
         from ouroboros.vision_image_limits import own_lane_without_media, query_image_messages
@@ -792,7 +794,15 @@ class LLMClient(
             from ouroboros.tools.vision_media import repin_required_originals
 
             route = (values["model"], bool(values.get("use_local", False)))
-            if media and (lane := own_lane_without_media(*route)):
+            if video_binding is not None:
+                target = {} if route[1] else self._resolve_remote_target(route[0])
+                if (tuple(video_binding) != (route[0], values.get("model_account_override"))
+                        or target.get("provider") != "claudexor" or target.get("connection") or model_role != "vision"):
+                    raise ValueError("VLM_MEDIA_RECIPIENT_CHANGED: video samples require the chosen engine route")
+                if not images or (media and (len(media) != 1 or media[0].get("type") != "input_audio"
+                                             or media[0].get("input_audio", {}).get("format") != "wav")):
+                    raise ValueError("VLM_NO_MEDIA_ROUTE: expected video frames with at most one WAV")
+            elif media and (lane := own_lane_without_media(*route)):
                 raise ValueError(f"VLM_NO_MEDIA_ROUTE: {values['model']}: our {lane} lane does not carry "
                                  "a video, audio or PDF original; nothing was sent")
             if media and route != pinned_for[0]:  # a new route only the owner's choice during a wait names
@@ -803,6 +813,8 @@ class LLMClient(
                 model_role=values.get("model_role", model_role),
                 model_account_override=values.get("model_account_override")), purpose=purpose)
             parts = [part for message in messages for part in message.get("content", [])]
+            if video_binding is not None and sum(_is_image(part) for part in parts) != len(images):
+                raise ValueError("VLM_NO_MEDIA_ROUTE: video frame coverage changed during preparation")
             sent.update(model=values["model"], digests=[_image_digest(part) for part in parts if _is_image(part)],
                         note=" ".join(part["text"] for part in parts[1:] if part.get("type") == "text"))
             if _has_image(canonical) and not sent["digests"]:

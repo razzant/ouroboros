@@ -40,6 +40,16 @@ _AUDIO_FORMATS = {"audio/wav": "wav", "audio/mpeg": "mp3", "audio/ogg": "ogg", "
                   "audio/aac": "aac", "audio/mp4": "m4a"}
 _VIDEO_LABELS = {"video/quicktime": "video/mov"}
 _WHAT = {"video": "video", "audio": "audio", "file": "PDF document"}
+
+
+def _sample_advice(kind: str, mime: str) -> str:
+    if kind != "video" or mime == "video/ogg":
+        return ""
+    return (" For a trusted video on this computer's Claudexor Vision route (blank Vision follows an acting Main), "
+            "use vlm_query with this same file_path and video_window={} for timestamped samples instead. "
+            "Choose closer intervals as needed; include audio=true inside video_window when sound is wanted.")
+
+
 # The host-only key of a transcript's reference to an attached original (stripped from every wire copy).
 MEDIA_REF_KEY = "_media_original"
 # The task metadata's record of the route an attachment's owner input was admitted on.
@@ -138,7 +148,7 @@ def load_media_original(ctx: Any, file_path: str, route: Any = None) -> Tuple["M
             raw, too_large = b"", fp.stat().st_size > MEDIA_MAX_BYTES
             if not too_large and not (kind == "audio" and mime not in _AUDIO_FORMATS):
                 if route is not None and (why := route(kind)):
-                    return None, no_media_route(ctx, kind, why)
+                    return None, no_media_route(ctx, kind, why, mime=mime)
                 handle.seek(0)
                 raw = handle.read(MEDIA_MAX_BYTES + 1)
                 too_large = len(raw) > MEDIA_MAX_BYTES
@@ -148,7 +158,7 @@ def load_media_original(ctx: Any, file_path: str, route: Any = None) -> Tuple["M
         return None, _refuse(ctx, (
             f"⚠️ VLM_MEDIA_TOO_LARGE: nothing was sent. {fp.name} is over {MEDIA_MAX_BYTES} bytes, the most of an "
             f"original one request carries (this host's budget, not a provider's). {_cut_advice(kind)} and ask about "
-            "that file: its bytes, not the whole attachment's, are then what is sent."), code="VLM_ERROR")
+            "that file: its bytes, not the whole attachment's, are then what is sent." + _sample_advice(kind, mime)), code="VLM_ERROR")
     if kind == "audio" and mime not in _AUDIO_FORMATS:
         return None, _refuse(ctx, f"⚠️ VLM_ERROR: no audio input format is known for {mime}.", code="VLM_ERROR")
     return MediaOriginal(fp, mime, kind, len(raw), hashlib.sha256(raw).hexdigest(),
@@ -163,13 +173,14 @@ def _cut_advice(kind: str) -> str:
     return f"Cut the excerpt of the {_WHAT[kind]} the question needs (ffmpeg through run_command, into artifact_store)"
 
 
-def media_route(ctx: Any, requested_model: str = "") -> Tuple[str, str, str]:
+def media_route(ctx: Any, requested_model: str = "", *, sampled: bool = False) -> Tuple[str, str, str]:
     """``(model, basis, refusal)``: the analyzer the owner chose and how, else ``refusal`` naming why none.
 
     Only the owner's choice sends an original to a separate analyzer: the vision route chosen during a wait, else
     the Vision model chosen in Settings. A ``model`` the conversation names is no choice of the owner's: it is
     accepted only as that same route. Without one nothing is sent, neither to this conversation's own model in a
-    separate call nor to any other route (no payer changes unasked); our lane's limit refuses as for an image."""
+    separate call nor to any other route. Only an explicit sample read can use a blank Vision slot following
+    Main, and only while that same model is acting. Never try the image fallback chain for a recording."""
     from ouroboros.model_wait import current_model_wait
     from ouroboros.route_choice import model_role_slot_override
     from ouroboros.vision_image_limits import own_lane_without_media
@@ -183,11 +194,25 @@ def media_route(ctx: Any, requested_model: str = "") -> Tuple[str, str, str]:
         basis = "the vision route the owner chose while this call waited"
     else:
         candidate, basis = model_role_slot_override({"model_role": "vision"}), "the Vision model chosen in Settings"
+        if sampled and candidate is None:
+            from ouroboros.route_choice import following_route
+            from ouroboros.vision_routing import acting_candidate
+
+            candidate, basis = following_route("vision"), "Vision following Main"
+            if candidate not in candidate_routes([acting_candidate(ctx)], set()):
+                return "", "", "Vision follows Main but it is not the acting model; choose Vision explicitly"
     if not candidate or not candidate[0]:
         return "", "", "no Vision model is chosen in Settings"
     if requested and requested != candidate[0]:
         return "", "", f"{requested} is named for this call, but the owner chose {candidate[0]} ({basis})"
     for model, use_local in candidate_routes([candidate], set()):
+        if sampled:
+            from ouroboros.llm_routing import resolve_target
+
+            target = {} if use_local else resolve_target(model)
+            if target.get("provider") != "claudexor" or target.get("connection"):
+                return "", "", "video_window needs a Vision model on this computer's Claudexor engine"
+            return model, basis, ""
         lane = own_lane_without_media(model, use_local)
         if not lane and (wire := "" if use_local else _target_wire(model, read=True)):
             return "", "", f"{model}, {basis}, goes out on the {wire} wire, which has no form for this original"
@@ -229,14 +254,14 @@ def _target_wire(model: str, *, read: bool = False) -> str:
         return ""
 
 
-def no_media_route(ctx: Any, original: Any, why: str) -> str:
+def no_media_route(ctx: Any, original: Any, why: str, *, mime: str = "") -> str:
     from ouroboros.tools.vision import _refuse
 
     return _refuse(ctx, (
         f"⚠️ VLM_NO_MEDIA_ROUTE: nothing was sent: {why}. Only the owner chooses where an original goes: ask them "
         f"to choose a model that accepts this {_WHAT[getattr(original, 'kind', original)]} as the Vision model (Settings, Models). "
         "Locally, frames, a transcript or a text layer can still be read (extract_video_frames, "
-        "extract_pdf_text)."), code="VLM_ERROR")
+        "extract_pdf_text)." + _sample_advice(getattr(original, "kind", original), getattr(original, "mime", mime))), code="VLM_ERROR")
 
 
 # --- The conversation's own Send ------------------------------------------------------------------------------------
@@ -247,15 +272,22 @@ def attachment_reference(path: pathlib.Path, label: str, recorded_sha256: str = 
     None. It holds the path, size and digest under ``MEDIA_REF_KEY``, never the bytes. A digest the staging measured
     for this size is taken as is (no second full read); dispatch verifies the bytes against it (``_read_original``)."""
     with path.open("rb") as handle:
-        mime, kind = media_kind(handle.read(_HEAD_BYTES), path.name)
+        head = handle.read(_HEAD_BYTES)
+        mime, kind = media_kind(head, path.name)
         if not kind:
+            # A local sampling hint only: these containers remain ordinary files
+            # for inline serving and never become sendable original references.
+            if ((head[:4] == b"RIFF" and head[8:12] == b"AVI ")
+                    or (head.startswith(b"\x1aE\xdf\xa3") and b"matroska" in head)):
+                return {"type": "text", "text": f"[Attachment: {label}; original: {path}] File not sent."
+                        + _sample_advice("video", "")}
             return None
         size = path.stat().st_size
         if size > MEDIA_MAX_BYTES:
             return {"type": "text", "text": (
                 f"[{_WHAT[kind]}: {label}; {mime}, {size} bytes; original: {path}] Over the {MEDIA_MAX_BYTES} bytes "
                 f"of originals one request carries, so no request carries it whole. {_cut_advice(kind)} and ask "
-                "vlm_query about that file.")}
+                "vlm_query about that file." + _sample_advice(kind, mime))}
         if recorded_sha256 and recorded_size == size:
             sha256 = recorded_sha256
         else:
@@ -484,7 +516,7 @@ def project_media_originals(messages: list, model: str, use_local: Any = None, u
                 f"{block.get('text', '')} {_omission(why, was, historical)} Answer about it only from what "
                 f"{'this conversation has read' if was else 'this request carries'}. vlm_query file_path={ref['path']} "
                 "asks the Vision model the owner chose in Settings, if there is one, and names it in its reply; "
-                "otherwise only the owner can choose where it goes.")}]
+                "otherwise only the owner can choose where it goes." + _sample_advice(ref["kind"], ref["mime"]))}]
             continue
         room, kept = room - len(raw), kept or bool(prior)
         part = media_part(raw, ref["mime"], ref["kind"], str(ref.get("name") or "attachment"))

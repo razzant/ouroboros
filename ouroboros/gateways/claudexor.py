@@ -635,11 +635,15 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     # waiting, billing and explicit acknowledgement. The engine owns account
     # choice; this client preserves the caller's Auto/pin request verbatim.
 
-    def list_model_sources(self, *, view: Optional[str] = None, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+    def list_model_sources(self, *, view: Optional[str] = None, timeout_sec: Optional[float] = None,
+                           include_audio_input: bool = False) -> Dict[str, Any]:
         """Return the engine's opaque source ids and credential-harness bindings."""
         path = "/v2/model-sources"
-        if view is not None:
-            path += "?" + urlencode({"view": view})
+        query = {"view": view} if view is not None else {}
+        if include_audio_input:
+            query["includeAudioInput"] = "true"
+        if query:
+            path += "?" + urlencode(query)
         return _model_object(self._request("GET", path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {})))
 
     def list_source_models(self, source: str,

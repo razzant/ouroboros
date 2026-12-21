@@ -522,6 +522,26 @@ def test_only_unsettled_image_call_retries_under_parent_wait(child_fixture, monk
     assert len(state["paths"]) == 2  # No tool/image-preparation replay; only the unsettled LLM call.
 
 
+def test_video_samples_do_not_follow_a_wait_to_a_new_account(child_fixture, monkeypatch):
+    from ouroboros.model_wait import task_model_wait_scope
+
+    state, events, root = child_fixture
+    state["mode"] = "quota"
+    with task_model_wait_scope(task={"id": "image-task"}, drive_root=root,
+                               event_queue=None, worker_slot_held=True) as wait:
+        def resume(client, error, kwargs):
+            assert error.code == "subscription_window_exhausted"
+            state["mode"] = "success"
+            return {**kwargs, "model_account_override": "replacement"}
+
+        monkeypatch.setattr(wait, "wait", resume)
+        with pytest.raises(ValueError, match="RECIPIENT_CHANGED"):
+            _call(SimpleNamespace(), video_binding=(MODEL, "account-exact"), model_account_override="account-exact")
+    [upload] = [row["payload"] for row in _events(events) if row["kind"] == "upload"]
+    assert upload["account"] == {"mode": "pin", "profileId": "account-exact"}
+    assert len(state["paths"]) == 1
+
+
 def test_subscription_tool_envelope_uses_existing_task_ceiling(monkeypatch):
     monkeypatch.setattr(vision, "_resolve_vlm_model", lambda *_a, **_k: MODEL)
     monkeypatch.setattr(vision, "_get_llm_client", lambda: None)

@@ -29,7 +29,7 @@ from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
 from ouroboros.kimi_code import ECHO_OWNER_KEY
 from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, _READ_TIMEOUT_SEC
-from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway, remembered_engine
+from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway, remembered_engine, require_audio_input
 from ouroboros.llm_attempt import (
     _PhysicalSendNotStarted, _attempt_request, _candidate_before_dispatch, effort_request_facts, physical_attempt_headroom)
 from ouroboros.llm_capability_policy import (
@@ -704,6 +704,8 @@ class _ModelInvocation:
                     time.sleep(min(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC, max(0, deadline - time.monotonic())))
             self.admit_role()  # what this call carries must be consented for the recipient reached
             self.bind_engine_identity()  # before any byte of this request reaches the engine
+            if self.role == "vision":
+                require_audio_input(self.gateway, operations, self.payload, deadline - time.monotonic())
             self.create_options = capture_flags(operations)
             if self.credit_operations is not None:
                 self.credit_operations = operations
