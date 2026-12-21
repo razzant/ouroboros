@@ -15,7 +15,7 @@ import { room } from './work_fixture.js';
 // edge.
 const SETTLE_FRAMES = 3, GLIDE_FRAMES = 13, APEX_FRAMES = 8, LONG_APEX = 40;
 
-function fixture(t, exact = true, restoreTo = 80) {
+function fixture(t, exact = true, restoreTo = 80, onNavigate) {
     const previous = globalThis.requestAnimationFrame;
     const frames = [];
     globalThis.requestAnimationFrame = callback => frames.push(callback);
@@ -33,7 +33,7 @@ function fixture(t, exact = true, restoreTo = 80) {
         ownerDocument.listeners.get(event.type)?.(event);
     };
     const bookmark = { scrollTop: 2400, stick: false, historyAnchor: { historyId: 'chat:old', offset: 80 } };
-    const reading = createChatReadingPosition({ feed, visible: () => visible,
+    const reading = createChatReadingPosition({ feed, visible: () => visible, onNavigate,
         alive: () => true, ready: () => ready, anchors: { serialize: () => bookmark.historyAnchor, capture: () => null,
             restore: () => { restored++; if (restoreTo !== null) feed.scrollTop = restoreTo; return typeof exact === 'function' ? exact() : exact; } },
         changed() { changes++; }, afterWrite() {}, activity() {}, updateButton() {},
@@ -53,6 +53,17 @@ test('explicit navigation clears approximate position and immediately republishe
     f.reading.cancel();
     assert.equal(f.reading.approximate, false);
     assert.equal(f.changed(), 2, 'the persistent notice clears without waiting for another history read');
+});
+
+test('explicit navigation supersedes even an unread opening still waiting for its cursor', t => {
+    let moves = 0;
+    const { reading } = fixture(t, true, 80, () => moves++);
+    reading.claim(false, true);  // return or notification before the read cursor is known
+    const arrival = reading.claim(true);
+    assert.equal(moves, 0, 'neither automatic landing is a move by the reader');
+    reading.claim();  // both the work list and the question button claim their landing
+    assert.equal(moves, 1);
+    assert.equal(arrival(), false);
 });
 
 test('a jump keeps its own reading intent when a later visit moves the same room', t => {

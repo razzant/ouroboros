@@ -42,7 +42,7 @@ def capability_ui(tmp_path, monkeypatch, replay):
     from starlette.applications import Starlette
     from starlette.routing import Route
     from starlette.testclient import TestClient
-    from tests import test_subscription_setup_browser as pages
+    from tests import _subscription_browser_shared as pages
     f = replay("both")
     with pytest.raises(transport.ClaudexorModelError):
         call(f)
@@ -92,6 +92,9 @@ def capability_ui(tmp_path, monkeypatch, replay):
                 hashes[path] = hashlib.sha256(body).hexdigest()
             (evidence / "browser-source.json").write_text(json.dumps(hashes, indent=2), encoding="utf-8")
             yield ui, evidence
+            # Resume the fixture to check its page errors before teardown.
+            with pytest.raises(StopIteration):
+                next(generator)
         finally:
             generator.close()
             candidate.release()
@@ -103,6 +106,7 @@ def test_capability_line_and_main_notice(capability_ui, width, height, theme):
 
     ui, evidence = capability_ui
     page = ui["page"]
+    ui["errors"].watch(page)  # This journey reloads the page between observations.
     mark = ui["fixture"]["status"]["profiles"]["routing_evidence"]["capabilities"][0]
     # Preserve the recorded engine wire; exercise both sides of its expiry with a fixed browser clock.
     page.clock.set_fixed_time(mark["observed_at"])

@@ -16,7 +16,7 @@ const MOVE_FRAMES = 3, HELD_FRAMES = 12;
 const NEAR_END = 48;
 
 export function createChatReadingPosition({ visible, alive, ready, feed, anchors, changed, afterWrite, activity, updateButton,
-    band = () => null, afterScroll = () => {}, wakeRow = () => {}, viewportMoved = () => {} }) {
+    band = () => null, afterScroll = () => {}, wakeRow = () => {}, viewportMoved = () => {}, onNavigate }) {
     let generation = 0, scheduled = false;
     let mutationDepth = 0, reply = null;
     // A write by the reading owner can still move this frame after the read receipt took its view. Report it at the
@@ -1105,7 +1105,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         },
         /** One navigation (↓), including its later history load: the reader's
          * own gesture supersedes it, even one a bounded box absorbs. */
-        claim(arrive = false) {
+        claim(arrive = false, automatic = arrive) {
+            // A return can precede the shared cursor: automatic, even with no known unread arrival.
+            if (!automatic) onNavigate?.();
             state.cancel();
             state.ownMove = false;
             const token = claimed = generation;
