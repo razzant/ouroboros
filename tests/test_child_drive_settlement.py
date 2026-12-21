@@ -666,6 +666,70 @@ def test_a_family_proven_again_meets_the_whole_barrier_again(tmp_path, monkeypat
     assert _settle(data, drive)["status"] == "removed"
 
 
+@pytest.mark.parametrize("named_by", [
+    "ledger_row",  # the row a registration appends to the installation's ledger
+    "imported_record",  # a command's record an older release left on disk, indexed by the start's one import
+])
+@pytest.mark.parametrize("registered", [
+    "after_publication",  # between the move's proof and its last check: the drive's files were published before it
+    "before_the_pass",  # the pass's own read already names it, ended
+])
+@pytest.mark.parametrize(("kind", "door"), [("headless", "pass"), ("task_drives", "free")])
+def test_a_family_launch_the_pass_did_not_name_keeps_the_drive_until_its_files_are_published_again(
+        tmp_path, monkeypatch, kind, door, registered, named_by):
+    """A move publishes the drive's files, then proves that no process of the family runs. A family launch that is
+    registered only after that publication may have written since, and an ended one leaves no hold of its own: the
+    drive stays under the family's own reason, and the next look publishes what the drive holds now. A launch the
+    pass's read already named, ended, keeps nothing: launches elsewhere still only make the move prove again."""
+    from ouroboros import platform_layer, workspace_executor
+
+    data, drive = _finished_family(tmp_path, kind)
+    table = _process_table(monkeypatch)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid not in table)
+    notes = artifacts.task_artifact_dir_path(drive, TASK) / "notes.txt"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("before", encoding="utf-8")
+    pid = 7_455_321  # never in the table: whenever a reader asks, the family's command has already ended
+    if named_by == "imported_record":
+        monkeypatch.setattr(workspace_executor, "invocation_binding", lambda: {})
+        monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _pid: "")
+        with monkeypatch.context() as older_release:  # it wrote the record and published it to no ownership set
+            older_release.setattr(owned_shutdown, "record_executor_process", lambda *_: True)
+            assert workspace_executor._register_process(data, {
+                "record_type": "foreground", "executor_type": "local", "executor_id": "host", "task_id": "sibling",
+                "root_task_id": "lead", "host_pid": pid}) is not None
+        assert owned_shutdown.owned_records(data) == []
+
+    def register():
+        if named_by == "imported_record":
+            assert owned_shutdown.import_inherited_records(data) == 1
+        else:
+            assert append_jsonl(process_custody.ledger_path(data), {
+                "pid": pid, "owner_task": "sibling", "purpose": "query_data", "scope": "task", "fingerprint": {"start_time": "born"}})
+
+    def last_write():
+        register()
+        notes.write_text("after", encoding="utf-8")  # the command's last bytes, in a file the move already published
+
+    elsewhere = _Elsewhere(data, "ledger")
+    reads = _move_reads(monkeypatch)
+    if registered == "before_the_pass":
+        register()
+        guard = _queue_guard(lambda entry: entry == 1 and elsewhere())
+        assert "path" in _through(door, data, kind, guard)[1] and not drive.exists()
+        assert (reads, guard.entries) == ([_FAMILY], [1, 2]), "proven again for the launch elsewhere, and moved"
+        assert _canonical(data, "notes.txt").read_text(encoding="utf-8") == "before"
+        return
+    guard = _queue_guard(lambda entry: entry == 1 and last_write())
+
+    assert _through(door, data, kind, guard)[1] == {"task_id": TASK, "reason": drive_use.PROCESS_PENDING}
+    assert drive.is_dir() and notes.read_text(encoding="utf-8") == "after"
+    assert (reads, guard.entries) == ([_FAMILY], [1]), "the family's own read names the launch: no second barrier"
+    assert "path" in _through(door, data, kind)[1] and not drive.exists()
+    saved = {path.read_text(encoding="utf-8") for path in _canonical(data, "notes.txt").parent.glob("notes*")}
+    assert saved == {"before", "after"}, "the last bytes are in canonical custody, not only in the trash"
+
+
 @pytest.mark.parametrize("kind", ["headless", "task_drives"])
 def test_missing_immutable_source_retains_each_drive_and_a_restore_converges(tmp_path, kind):
     data, drive, record = _cancelled_with_capture(tmp_path, kind)

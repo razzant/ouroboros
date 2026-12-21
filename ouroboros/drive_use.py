@@ -6,7 +6,9 @@ claim locks it compares addressed witnesses, not history or the process table.
 A witness of the family itself that moved holds the drive. The installation's
 process ledger, ownership set and pending copies are moved by every task's
 launch and exit, so when only they moved the mover leaves Q and proves the
-family again, a bounded number of times (``SHARED_MOVED``).
+family again, a bounded number of times (``SHARED_MOVED``). A launch of the
+family that a move's read names and the pass's read did not was registered
+after publication: it holds the drive for the next pass, which publishes again.
 """
 from __future__ import annotations
 
@@ -35,6 +37,7 @@ HOLDS = frozenset({RELATED_ACTIVE, RELATED_UNKNOWN, CONTINUE_PENDING, PROCESS_LI
 SHARED_MOVED = "shared_process_carriers_moved"
 LAUNCH_READS = 3  # reads of the custody union one move proof takes for one that no carrier moved under
 MOVE_PROOFS = 3  # proofs one move takes while shared carriers move between a proof and its last check under Q
+_NO_LAUNCH: frozenset = frozenset()
 
 _LINEAGE = ("root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")
 
@@ -253,6 +256,7 @@ class _LaunchUse(NamedTuple):
     inputs: dict
     ledgers: dict
     evaluated: set
+    named: dict  # {owner: the ids of the launch rows and ownership records that name it in this read}
 
 
 class DriveUse:
@@ -484,8 +488,9 @@ class DriveUse:
         """Read the existing custody union once; remember the inputs each owner actually used.
         ``owners`` (a move's family) are the only tasks whose launches and records are then observed."""
         from ouroboros.launch_custody import read_custody, retained_processes
+        from ouroboros.process_custody import custody_record_id
 
-        stamps, common, ledgers = {}, set(), {}
+        stamps, common, ledgers, named = {}, set(), {}, defaultdict(set)
 
         def watch(*paths, shared=False):
             for path in paths:
@@ -505,7 +510,13 @@ class DriveUse:
                                checkpoint=self._checkpoint)
         found = retained_processes(self.root, custody, matches=lambda owner, _root: owners is None or str(owner) in owners,
                                    watch=owned_path, checkpoint=self._checkpoint)
-        return _LaunchUse(_process_holds(found), stamps, common, inputs, ledgers, {id(row) for row in custody.rows})
+        for row in custody.rows:
+            if row.get("owner_task"):
+                named[str(row["owner_task"])].add(custody_record_id(row))
+        for entry in custody.records:
+            if owner := str(entry.get("owner_task") or entry.get("task_id") or ""):
+                named[owner].add(str(entry.get("record_id") or ""))
+        return _LaunchUse(_process_holds(found), stamps, common, inputs, ledgers, {id(row) for row in custody.rows}, named)
 
     def _launch_sample(self, use):
         """The custody union this proof may use, and why no read of it stood (``""`` when one did).
@@ -518,6 +529,11 @@ class DriveUse:
         cover a launch registered behind the reader; it is taken again, ``LAUNCH_READS`` in all. The last one
         comes back with ``PROCESS_PENDING`` when a carrier of the family kept moving and with ``SHARED_MOVED``
         when only installation-wide ones did.
+
+        The drive's files were published after the pass's read and before any read a move takes. A launch of
+        the family that such a read names and the pass's read did not was registered in between: it may have
+        written into the drive since, and once it has ended it leaves no hold of its own. That read answers
+        ``PROCESS_PENDING``; the next pass names the launch from its start and publishes what the drive holds then.
         """
         launches = self._launches.get("read")
         if not self.moving:
@@ -525,11 +541,14 @@ class DriveUse:
                 launches = self._launches["read"] = self._read_launches()
                 self._drive_ledgers.clear()  # which rows the union covered may have changed
             return launches, ""
-        reads = 0
+        known, reads = launches, 0
         while True:
             if launches is None:
                 self._launches, self._drive_ledgers = {}, {}  # this probe's own from here on, never the pass's
                 launches, reads = self._read_launches(use.stamps), reads + 1
+                if known is not None and any(launches.named.get(task, _NO_LAUNCH) - known.named.get(task, _NO_LAUNCH)
+                                             for task in use.stamps):
+                    return launches, PROCESS_PENDING
             # Other ledgers are rechecked only for the work that their ownership rows name.
             paths = launches.common.union(*(launches.inputs.get(task, ()) for task in use.stamps))
             moved = {path for path in paths if _scope_stamp(path) != launches.stamps[path]}
