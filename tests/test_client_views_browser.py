@@ -34,6 +34,7 @@ from tests.separate_ui_support import (
 pytestmark = [pytest.mark.ui_browser]
 EXAMPLE = REPO_ROOT / "docs/examples/client_views"
 BROWSERS = ["chromium", "webkit"]
+PAGES = {"/": "index.html", "/auth/login": "auth/index.html", "/onboarding": "onboarding.html"}  # where the core serves them
 
 
 def _client_files(tmp_path: Path, *, copied_builtin: bool = False) -> Path:
@@ -202,6 +203,88 @@ def _keyless_models_step(document, endpoint):
     _painted_document(document)
 
 
+@contextmanager
+def _example_browser(browser_name):
+    """One real headless browser for the stub-core cases below (no Caddy, no real core)."""
+    if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
+        pytest.skip("set OUROBOROS_RUN_UI_SMOKE=1 for browser API qualification")
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, browser_name).launch(headless=True)
+        try:
+            yield browser
+        finally:
+            browser.close()
+
+
+def _example_page(browser, answers=None, **options):
+    """A page that runs the example's exact bytes against a ready core of a release that has no
+    ``GET /api/ui/config``; ``answers`` maps an API path to the function that answers it instead. The routes in
+    ``PAGES`` answer with the example's own page files, as the core serves them.
+
+    The WebSocket is a recording stub whose ``close`` event a test can fire. ``reads`` collects
+    every request for the published values and ``errors`` every uncaught page error.
+    """
+    page = browser.new_context(ignore_https_errors=True, **options).new_page()
+    seen = SimpleNamespace(page=page, errors=[], reads=[])
+    page.on("pageerror", lambda error: seen.errors.append(str(error)))
+    page.add_init_script("""window.sent = []; window.sockets = [];
+        window.WebSocket = class {
+            static OPEN = 1;
+            readyState = 1;
+            listeners = {};
+            constructor() { window.sockets.push(this); }
+            addEventListener(type, callback) {
+                (this.listeners[type] ||= []).push(callback);
+                if (type === 'open') setTimeout(callback, 0);
+            }
+            send(value) { window.sent.push(JSON.parse(value)); }
+            close() { this.readyState = 3; }
+        };""")
+    answers = answers or {}
+
+    def serve(route):
+        path = urlparse(route.request.url).path
+        if path == "/api/ui/config":
+            seen.reads.append(route.request.url)
+        if path in answers:
+            answers[path](route)
+        elif path == "/api/onboarding/bootstrap":
+            route.fulfill(json={"ready": True, "bootstrap": {}})
+        elif path == "/api/state":
+            route.fulfill(json={"served_ui": {"source": "directory"}})
+        else:
+            member = PAGES.get(path) or path.removeprefix("/static/").lstrip("/")
+            source = EXAMPLE / member
+            kind = "text/javascript" if source.suffix == ".js" else (
+                "text/css" if source.suffix == ".css" else "text/html")
+            if source.is_file():
+                route.fulfill(body=source.read_bytes(), content_type=kind)
+            else:
+                route.fulfill(status=404, body="")
+
+    page.route("**/*", serve)
+    return seen
+
+
+def _settle(page, done, what):
+    """Poll ``done()`` through Playwright calls, which is when route handlers get to run."""
+    for _ in range(400):
+        if done():
+            return
+        page.wait_for_timeout(25)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _chat_works(page, text):
+    """Sending is enabled, and one message reaches the socket."""
+    page.locator("#send:not([disabled])").wait_for()
+    page.locator("#message").fill(text)
+    page.locator("#send").click()
+    assert page.evaluate("window.sent.at(-1).content") == text
+
+
 @pytest.mark.parametrize("browser_name", BROWSERS)
 @pytest.mark.parametrize("scheme", ["http", "https"])
 def test_example_message_ids_work_on_insecure_and_secure_origins(browser_name, scheme):
@@ -210,58 +293,133 @@ def test_example_message_ids_work_on_insecure_and_secure_origins(browser_name, s
     This pins Web Crypto availability, not TLS or backend behaviour (the real-core cases
     below own those claims). Restoring randomUUID must fail on the insecure origin.
     """
-    if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
-        pytest.skip("set OUROBOROS_RUN_UI_SMOKE=1 for browser API qualification")
-    from playwright.sync_api import sync_playwright
+    with _example_browser(browser_name) as browser:
+        example = _example_page(browser)
+        page = example.page
+        page.goto(f"{scheme}://client-views.test/")
+        page.locator("#send:not([disabled])").wait_for()
+        assert page.evaluate("isSecureContext") is (scheme == "https")
+        for text in ("First message", "Second message"):
+            page.locator("#message").fill(text)
+            page.locator("#send").click()
+        sent = page.evaluate("window.sent")
+        assert [item["content"] for item in sent] == ["First message", "Second message"]
+        ids = [item["client_message_id"] for item in sent]
+        assert all(isinstance(value, str) and value for value in ids) and len(set(ids)) == 2
+        assert not example.errors
 
-    with sync_playwright() as playwright:
-        browser = getattr(playwright, browser_name).launch(headless=True)
-        try:
-            context = browser.new_context(ignore_https_errors=True)
-            page = context.new_page()
-            errors = []
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.add_init_script("""window.sent = [];
-                window.WebSocket = class {
-                    static OPEN = 1;
-                    readyState = 1;
-                    addEventListener(type, callback) {
-                        if (type === 'open') setTimeout(callback, 0);
-                    }
-                    send(value) { window.sent.push(JSON.parse(value)); }
-                    close() {}
-                };""")
 
-            def route(request):
-                path = urlparse(request.request.url).path
-                if path == "/api/onboarding/bootstrap":
-                    request.fulfill(json={"ready": True, "bootstrap": {}})
-                elif path == "/api/state":
-                    request.fulfill(json={"served_ui": {"source": "directory"}})
-                else:
-                    member = "index.html" if path == "/" else path.removeprefix("/static/").lstrip("/")
-                    source = EXAMPLE / member
-                    kind = "text/javascript" if source.suffix == ".js" else (
-                        "text/css" if source.suffix == ".css" else "text/html")
-                    if source.is_file():
-                        request.fulfill(body=source.read_bytes(), content_type=kind)
-                    else:
-                        request.fulfill(status=404, body="")
+@pytest.mark.parametrize("browser_name", BROWSERS)
+def test_example_shows_the_published_instance_label_once_and_as_text(browser_name):
+    """A published INSTANCE_LABEL appears as written below the chat form and setup links, once per document,
+    without moving the input, Send or the links, and chat does not wait for it; a dropped socket and Reconnect
+    neither lose it nor read it again."""
+    label = '  <i>Team "A"</i> & co\nsecond line ' + "x" * 80 + '  '
+    held = []
+    with _example_browser(browser_name) as browser:
+        example = _example_page(browser, {"/api/ui/config": held.append}, viewport={"width": 390, "height": 844})
+        page = example.page
+        badge = page.locator("#instance-label")
+        title = page.get_by_role("heading", level=1)
+        styles = []
+        page.on("response", lambda r: r.url.endswith(".css") and styles.append((urlparse(r.url).path, r.status)))
+        page.goto("https://client-views.test/")
+        # Main takes the shared CSS from the selected /static/ (or the static host), not from /auth/.
+        assert styles == [("/static/auth/style.css", 200)]
+        # The answer is still on its way: the page is the working default and chat is usable.
+        _chat_works(page, "Before the label")
+        _settle(page, lambda: held, "the request for the published values")
+        assert badge.is_hidden() and title.is_visible()
+        title_text = title.text_content().strip()
+        assert title_text
+        controls = [page.locator(selector) for selector in (
+            "#message", "#send", 'a[href="/onboarding"]', 'a[href="/onboarding?builtin=1"]')]
+        before = [control.bounding_box() for control in controls]
 
-            page.route("**/*", route)
-            page.goto(f"{scheme}://client-views.test/")
-            page.locator("#send:not([disabled])").wait_for()
-            assert page.evaluate("isSecureContext") is (scheme == "https")
-            for text in ("First message", "Second message"):
-                page.locator("#message").fill(text)
-                page.locator("#send").click()
-            sent = page.evaluate("window.sent")
-            assert [item["content"] for item in sent] == ["First message", "Second message"]
-            ids = [item["client_message_id"] for item in sent]
-            assert all(isinstance(value, str) and value for value in ids) and len(set(ids)) == 2
-            assert not errors
-        finally:
-            browser.close()
+        held[0].fulfill(json={"INSTANCE_LABEL": label, "OTHER_NAME": "is not shown"})
+        badge.wait_for(state="visible")
+        assert badge.text_content() == label
+        assert badge.evaluate("node => node.childElementCount") == 0
+        assert "is not shown" not in page.locator("body").inner_text()
+        assert title.is_visible() and title.text_content().strip() == title_text
+        _check_geometry(page)
+        # Arriving text moves neither the field, Send nor the links; the label lies below all of them,
+        # starts at the content edge, keeps its line break and wraps inside the page.
+        after = [control.bounding_box() for control in controls]
+        assert all(abs(a[key] - b[key]) < 0.5 for a, b in zip(after, before) for key in a), (before, after)
+        box = badge.bounding_box()
+        assert box["y"] >= max(a["y"] + a["height"] for a in after)
+        assert abs(box["x"] - title.bounding_box()["x"]) < 1
+        assert box["x"] + box["width"] <= page.viewport_size["width"]
+        assert badge.evaluate("node => node.scrollWidth <= node.clientWidth")
+        assert "\n" in badge.inner_text()
+
+        page.evaluate("""() => { const socket = window.sockets[0]; socket.readyState = 3;
+            socket.listeners.close.forEach(callback => callback()); }""")
+        page.locator("#reconnect").click()
+        _chat_works(page, "After reconnecting")
+        assert page.evaluate("window.sockets.length") == 2
+        assert badge.text_content() == label
+        assert len(example.reads) == 1
+        assert not example.errors
+
+
+def _answer(**reply):
+    return lambda route: route.fulfill(**reply)
+
+
+_NO_LABEL_TO_SHOW = {
+    "an older core": {},
+    "no published values": {"/api/ui/config": _answer(json={})},
+    "another name only": {"/api/ui/config": _answer(json={"OTHER_NAME": "x"})},
+    "an empty value": {"/api/ui/config": _answer(json={"INSTANCE_LABEL": ""})},
+    "a blank value": {"/api/ui/config": _answer(json={"INSTANCE_LABEL": " \t "})},
+    "an error status": {"/api/ui/config": _answer(status=500, json={"INSTANCE_LABEL": "from an error"})},
+    "a body that is not JSON": {"/api/ui/config": _answer(body="<html>", content_type="text/html")},
+    "a failed request": {"/api/ui/config": lambda route: route.abort()},
+}
+
+
+@pytest.mark.parametrize("browser_name", BROWSERS)
+def test_example_keeps_its_default_page_when_there_is_no_label_to_show(browser_name):
+    """An older core (404), an unset, empty or blank value, an error and a failed request each leave
+    the working default page, with one read and no page error."""
+    with _example_browser(browser_name) as browser:
+        for case, answers in _NO_LABEL_TO_SHOW.items():
+            example = _example_page(browser, answers)
+            page = example.page
+            page.goto("https://client-views.test/")
+            _chat_works(page, case)
+            _settle(page, lambda: example.reads, f"the request for the published values ({case})")
+            page.wait_for_timeout(100)
+            assert page.locator("#instance-label").is_hidden(), case
+            assert page.locator("#instance-label").text_content() == "", case
+            assert page.locator("#reconnect").is_hidden(), case
+            assert len(example.reads) == 1, case
+            assert not example.errors, case
+            page.context.close()
+
+
+@pytest.mark.parametrize("browser_name", BROWSERS)
+def test_example_asks_for_published_values_only_after_sign_in_and_setup(browser_name):
+    """The redirects to sign-in and to setup come first. The example's own pages there, shown by a core that is
+    not signed in or not set up, never read the published values."""
+    unauthorized = {"/api/onboarding/bootstrap": _answer(status=401, json={"error": "Authentication required."})}
+    least_setup = {"contract": {"providerFields": [], "modelSlots": []}, "initialState": {}}  # all setup.js reads
+    not_ready = {"/api/onboarding/bootstrap": _answer(json={"ready": False, "bootstrap": least_setup})}
+    with _example_browser(browser_name) as browser:
+        for answers, destination, view in ((unauthorized, "/auth/login", "login"), (not_ready, "/onboarding", "setup")):
+            example = _example_page(browser, answers)
+            page = example.page
+            page.goto("https://client-views.test/")
+            page.wait_for_url(lambda url: urlparse(url).path == destination)
+            page.locator(f'body[data-client-view="{view}"]').wait_for()  # the example's page, not a 404 body
+            if view == "setup":
+                page.locator("#save:not([disabled])").wait_for()  # its own read of the setup information is done
+            page.wait_for_timeout(100)
+            assert example.reads == [], destination
+            assert not example.errors, destination
+            page.context.close()
 
 
 @pytest.mark.parametrize("browser_name", BROWSERS)

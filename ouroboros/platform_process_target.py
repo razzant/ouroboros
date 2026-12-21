@@ -1,4 +1,4 @@
-"""Native process targets retained by the public platform layer.
+"""Native process observations and retained targets behind the public platform layer.
 
 Capture pins an authorized process for later requests. A tracked POSIX child
 also retains its waitable status so its group number cannot be recycled. A
@@ -10,7 +10,51 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 from time import monotonic
+
+
+def linux_process_stat(pid: int) -> tuple[int, list[bytes]]:
+    """Start ticks (field 22) and the suffix from state onward, read from one Linux stat record."""
+    pid = int(pid)
+    path = Path("/proc") / str(pid) / "stat"
+    head, separator, suffix = path.read_bytes().rpartition(b")")  # comm can contain ')'
+    if not separator or not head.startswith(f"{pid} (".encode("ascii")):
+        raise ValueError("invalid /proc stat header")
+    fields = suffix.split()
+    return int(fields[19]), fields
+
+
+def proc_start_ticks(pid: int) -> int:
+    """Boot-relative start time (``/proc/<pid>/stat`` field 22), or 0 when it cannot be read."""
+    try:
+        return linux_process_stat(pid)[0]
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def windows_process_observation(pid: int) -> tuple[str | None, bool | None]:
+    """Read one already range-checked Windows PID; the query handle lasts only for the sample.
+
+    Creation time and the zero-time wait describe the same object even when a PID is reused.
+    Termination is asynchronous; an exit code can be set before the process signals.
+    """
+    from ouroboros import platform_layer as platform
+
+    def read(handle):
+        birth = platform._windows_handle_birth(handle)
+        wait = platform._kernel32.WaitForSingleObject(handle, 0)
+        # A signalled process has exited even without a birth. If waiting fails,
+        # a different birth can still exclude the recorded process.
+        return birth or None, {0: False, 0x102: True}.get(wait)  # WAIT_OBJECT_0, WAIT_TIMEOUT
+
+    try:
+        error, result = platform._windows_query(pid, read, synchronize=True)
+    except (OSError, ValueError):
+        return None, None
+    if error:
+        return None, False if error == 87 else None  # ERROR_INVALID_PARAMETER for a valid positive PID: absent
+    return result
 
 
 def capture_process_stop_target(pid: int) -> dict:
