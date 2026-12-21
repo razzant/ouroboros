@@ -1,8 +1,10 @@
 // Chat timeline ordering, keyed item reconciliation and reading anchors.
 // These helpers own no history source, navigation or task authority.
-import { adoptsCardRowAddress, timelineReadFields } from './chat_history_replay.js';
+import { adoptsCardRowAddress, blocksLiveCardRowReplacement, findTimelineSource, matchesTimelineStoredRow, rememberPendingCardEdit, rowAddressStem,
+    timelineReadFields } from './chat_history_replay.js';
 import { foldWaitRow, syncWaitFace, waitFoldLine } from './task_checkpoints.js';
 import { noticeCardWords, taskPresentation } from './log_events.js';
+import { noticeWords } from './host_notice_text.js';
 import { syncHistoryRetentionItem } from './history_retention.js';
 import { keepPlace, measure, scrollPlace, timelineContentPoint } from './layout_batch.js';
 import { appendDelegatedItem, heldDelegatedRuns, reconcileDelegatedItems } from './delegated_activity.js';
@@ -396,6 +398,8 @@ function createCardNodePatcher() {
             }
             for (const attr of Array.from(current.attributes)) {
                 if (!next.hasAttribute(attr.name) && !attr.name.startsWith('data-scroll-')
+                    && !['data-row-menu-open', 'data-row-held', 'data-row-press', 'data-row-swipe'].includes(attr.name)
+                    && !(attr.name === 'tabindex' && attr.value === '-1' && current.hasAttribute('data-row-menu-open'))
                     && !(attr.name === 'open' && disclosure)
                     && !(keptOutput && ['tabindex', 'role', 'aria-label'].includes(attr.name))) current.removeAttribute(attr.name);
             }
@@ -421,6 +425,22 @@ function createCardNodePatcher() {
 }
 
 const cardFacts = createCardNodePatcher(), factMarkup = new WeakMap();
+
+/** Before save the line is its own menu target but has no row address. Confirmation changes only its source facts. */
+export function timelineReplyAttrs(item, expandable, words) {
+    if (!item.replyAddress && !item.pendingRow) return '';
+    // A child line's title can be its role, and its body can include diagnostic details. Quote the source's phrase.
+    const preview = (item.replyRole === 'system' && noticeWords(item.hostProjection?.row)?.phrase || item.replyWords || words);
+    return [
+        `data-work-reply-row="${escapeHtmlAttr(item.replyRole || 'system')}"`,
+        expandable ? '' : 'tabindex="0"',
+        item.replyAddress ? `data-row-address="${escapeHtmlAttr(item.replyAddress)}"`
+            : `data-pending-row="${escapeHtmlAttr(item.pendingRow)}"`,
+        item.replyAuthorLabel ? `data-reply-author="${escapeHtmlAttr(item.replyAuthorLabel)}"` : '',
+        item.replyAuthorDefault ? 'data-reply-author-default="1"' : '',
+        preview ? `data-row-words="${escapeHtmlAttr(preview.slice(0, 200))}"` : '',
+    ].filter(Boolean).join(' ');
+}
 
 export function paintCardFactRows(el, rows, kept, retained) {
     const html = rows.filter(([, , value]) => value).map(([key, label, value, translated]) =>
@@ -462,7 +482,7 @@ export function paintCardFactMarkup(el, html, { kept, retained, keyed = false } 
 }
 
 export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false,
-    measureTimelinePin = measure, retainedRanges = () => null }) {
+    measureTimelinePin = measure, retainedRanges = () => null, addressed = () => {} }) {
     const { remember, patchNode } = createCardNodePatcher(), generated = new WeakMap();
     let replayed = null;
     const defer = (record) => {
@@ -483,8 +503,10 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
         return next;
     };
     const patchLine = (current, next, selection) => {
+        const target = current.dataset.rowAddress || current.dataset.pendingRow;
         const changed = patchNode(current, next, selection);
         generated.set(current, generated.get(next));
+        if (target !== (current.dataset.rowAddress || current.dataset.pendingRow)) measure(() => current, addressed);
         return changed;
     };
     // Where a timeline is scrolled before a write changes it, and the selection it keeps. A caller that changes many
@@ -501,7 +523,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             const byKey = new Map(Array.from(el.children).map((node) => [node.dataset.liveLineKey, node]));
             const saved = scroll ? (before?.language ? before.kept : at.kept) || keepSelection(el.ownerDocument) : null;
             const retained = retainedRanges(), holds = saved && heldWithin(el, saved, retained);
-            const selection = before?.language && (holds || retained?.length) ? [saved, retained] : null;
+            const selection = saved && (holds || before?.language && retained?.length) ? [saved, retained] : null;
             heldLines.delete(record);
             reconcileDelegatedItems(record, holds ? {
                 holds: (item) => holds(byKey.get(item.lineKey)),
@@ -523,7 +545,9 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
                 if (!current || (current !== next && patchLine(current, next, selection))) { updateInnerFade(before, node); changed = true; }
                 if (el.children[index] !== node) {
                     moved = moved || node.parentNode === el;
-                    el.insertBefore(node, el.children[index] || null);
+                    const at = el.children[index] || null;
+                    if (node.parentNode === el && el.moveBefore) el.moveBefore(node, at);
+                    else el.insertBefore(node, at);
                     changed = true;
                 }
                 index += 1;
@@ -1025,7 +1049,8 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
 export function childProgressKey(record, occurrence) {
     if (record.items.some((item) => item.occurrenceKey === occurrence)) return occurrence;
     for (let index = record.items.length - 1; index >= 0; index -= 1) {
-        const { dedupeKey, occurrenceKey } = record.items[index];
+        const { dedupeKey, occurrenceKey, pendingRow, replyAddress } = record.items[index];
+        if (pendingRow || replyAddress) break;
         if (dedupeKey?.startsWith('subagent-progress:')) return dedupeKey;
         if ([dedupeKey, occurrenceKey].some((key) => key?.startsWith('reasoning:'))) break;
     }
@@ -1045,19 +1070,40 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
     }
     let timelineUpdate = 'none', patchIndex = -1;
     const lastIdx = record.items.length - 1;
-    // Full-array dedup keeps routine history syncs from growing Notes.
-    const existingIdx = record.items.findIndex((it) => it.dedupeKey === syntheticKey || it.occurrenceKey === syntheticKey);
-    if (existingIdx !== -1 && (inPlaceByKey || syntheticKey.startsWith('cardrow|'))) {
+    const named = Boolean(summary.pendingRow || summary.replyAddress);
+    const cardRow = syntheticKey.startsWith('cardrow|');
+    const inPlace = cardRow || inPlaceByKey && !(named && syntheticKey.startsWith('subagent-progress:'));
+    if (named && !inPlace) {
+        const prior = findTimelineSource(record.items, summary);
+        if (prior) {
+            // History may precede both the receipt and the early CHAT frame it names. Keep its revised words and position.
+            if (summary.pendingRow) prior.pendingRow ||= summary.pendingRow;
+            return { timelineUpdate: 'duplicate-skip', patchIndex };
+        }
+    }
+    const existingIdx = named && !inPlace ? -1 : record.items.findIndex((it) =>
+        (it.dedupeKey === syntheticKey || it.occurrenceKey === syntheticKey) && (inPlace || !it.pendingRow && !it.replyAddress));
+    if (existingIdx !== -1 && inPlace) {
         const it = record.items[existingIdx];
-        if (Number.isSafeInteger(it.cardRowRevision)
-            && (!Number.isSafeInteger(summary.cardRowRevision) || summary.cardRowRevision <= it.cardRowRevision)) {
-            if (!adoptsCardRowAddress(it, summary)) return { timelineUpdate: 'duplicate-skip', patchIndex };
-            Object.assign(it, { replyAddress: summary.replyAddress, replyRole: summary.replyRole });
+        const stored = summary.storedHistoryId, stem = rowAddressStem(summary.replyAddress);
+        if (cardRow && blocksLiveCardRowReplacement(it, summary, rawTs)) {
+            if (!adoptsCardRowAddress(it, summary)) {
+                rememberPendingCardEdit(record, it, summary, rawTs);
+                return { timelineUpdate: 'duplicate-skip', patchIndex };
+            }
+            Object.assign(it, { replyAddress: summary.replyAddress, replyRole: summary.replyRole,
+                replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
+                replyWords: summary.replyWords,
+                // Live adoption adds the address, but the previously unaddressed carrier still only locates a page.
+                sourceHistoryRevision: undefined,
+                ...(stored && { storedHistoryId: stored }) });
             return { timelineUpdate: 'patch-at', patchIndex: existingIdx };
         }
+        const sameSource = matchesTimelineStoredRow(it, stored, stem);
         const patch = {
-            replyAddress: summary.replyAddress,
-            replyRole: summary.replyRole,
+            replyAddress: summary.replyAddress, replyRole: summary.replyRole,
+            replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
+            pendingRow: summary.pendingRow || undefined, storedHistoryId: summary.storedHistoryId || undefined,
             cardRowRevision: summary.cardRowRevision, phase: summary.phase || it.phase,
             headline: headline || it.headline, fullHeadline: summary.fullHeadline || headline || it.fullHeadline,
             body: summary.body || '', fullBody: summary.fullBody || summary.body || it.fullBody || '',
@@ -1065,6 +1111,9 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
             evidenceRef: summary.evidenceRef || it.evidenceRef || null,
             // A call's failure frame replaces its receipt start: the row is content again once it reports an error.
             receipt: Boolean(summary.receipt), ts: ts || it.ts,
+            // An unaddressed revision keeps its earlier page locator until history brings its own.
+            ...(cardRow && !sameSource ? { historyId: undefined, sourceTs: rawTs,
+                ...(summary.replyAddress && { sourceHistoryId: undefined, sourceHistoryRevision: undefined, historyPosition: undefined }) } : {}),
             // Replay compares the child's current status with older pages: source time advances with live status, not narration.
             ...(syntheticKey.startsWith('subagent-lifecycle:') && rawTs ? { sourceTs: rawTs } : {}),
             // A replaced note's row now holds this frame; the saved copy of the one it replaced stands as its own row.
@@ -1094,8 +1143,9 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
     } else {
         const lineKey = `line-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         record.items.push({
-            replyAddress: summary.replyAddress,
-            replyRole: summary.replyRole,
+            replyAddress: summary.replyAddress, replyRole: summary.replyRole,
+            replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
+            pendingRow: summary.pendingRow || undefined, storedHistoryId: summary.storedHistoryId || undefined,
             cardRowRevision: summary.cardRowRevision, phase: summary.phase || 'working',
             headline: headline || tx('Update'), fullHeadline: summary.fullHeadline || headline || tx('Update'),
             body: summary.body || '', fullBody: summary.fullBody || summary.body || '',

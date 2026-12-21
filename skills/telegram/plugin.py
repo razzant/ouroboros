@@ -50,7 +50,7 @@ from .lib import telegram_group_wiring as group_wiring
 from .lib.telegram_share import make_prepare_share
 from .lib.telegram_typing import TypingCue, host_reply_preparation
 from .lib.telegram_poll_binding import (
-    InjectNotAccepted, PollCursor, bot_id, handle_poll_batch, park_until_settings_change,
+    InjectNotAccepted, PollCursor, bot_id, forwarded_control, forwarded_starts_work, handle_poll_batch, park_until_settings_change,
     saved_server as _saved_server, server_fingerprint, update_key,
 )
 from .lib.miniapp_registration import _read_status, register as register_miniapp
@@ -151,6 +151,24 @@ def _is_exact_bot_command(text: str, command: str) -> bool:
         and " " not in normalized
         and normalized.count("@") == 1
     )
+
+
+def _owner_words(message: dict) -> tuple[str, str]:
+    caption = str(message.get("caption") or "")
+    text = str(message.get("text") or (caption if caption.strip() else ""))
+    return (text if caption else text.strip()), caption
+
+
+def _forwarded_words(text: str, caption: str, mode: str) -> tuple[str | None, str | None]:
+    return _translate_command(text, mode), _translate_command(caption, mode) if caption else caption
+
+
+def _starts_owner_work(update: dict, mode: str) -> bool:
+    message = update.get("message")
+    if update.get("callback_query") or not isinstance(message, dict):
+        return False
+    text, caption = _forwarded_words(*_owner_words(message), mode)
+    return text is not None and caption is not None and forwarded_starts_work(text)
 
 
 def _build_menu_keyboard(command_mode: str, lang: str = "en") -> tuple[str, list[list[dict]]]:
@@ -490,8 +508,10 @@ async def _authorized_owner(api, client, update, pinned_chat: str, lang: str) ->
     message = update.get("message") or {}
     chat = ((callback.get("message") or {}).get("chat") or (message.get("chat") or {}))
     sender = callback.get("from") or message.get("from") or {}
-    chat_id = int(chat.get("id") or 0)
-    user_id = int(sender.get("id") or 0)
+    try:
+        chat_id, user_id = int(chat.get("id") or 0), int(sender.get("id") or 0)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
     if chat_id <= 0 or user_id <= 0:
         return None
     if not pinned_chat:
@@ -796,7 +816,7 @@ async def _poll_bound(api, panels) -> None:
                 on_message=partial(_handle_owner_message, panels=panels),
                 on_callback=partial(_handle_poll_callback, panels=panels), group_period=period,
                 on_group=group_wiring.on_group(api, feed, client, period, cursor=cursor),
-                is_mind_switch=telegram_mind.is_switch_press,
+                is_mind_switch=telegram_mind.is_switch_press, starts_work=_starts_owner_work,
             )
             await asyncio.sleep(_NOT_ACCEPTED_RETRY_SEC if deferred else 0.1)
         except (TelegramBindingChanged, TelegramTokenMissing):
@@ -845,10 +865,7 @@ async def _handle_owner_message(
     # Owner binding + filtering is already enforced at the top of
     # the update loop (TOFU for all command modes), so chat_id is
     # guaranteed to equal the pinned owner chat here.
-    caption = str(message.get("caption") or "")
-    text = str(message.get("text") or (caption if caption.strip() else ""))
-    if not caption:  # ordinary text and commands keep their earlier behavior
-        text = text.strip()
+    text, caption = _owner_words(message)
     # Handle /menu command locally — always allowed
     cleaned_text = text.lower().strip()
     if _is_exact_bot_command(cleaned_text, "/menu"):
@@ -922,8 +939,7 @@ async def _handle_owner_message(
 
     # Translate commands to safe natural-language text.
     # _translate_command returns None when the command is rejected.
-    safe_text = _translate_command(text, command_mode)
-    safe_caption = _translate_command(caption, command_mode) if caption else caption
+    safe_text, safe_caption = _forwarded_words(text, caption, command_mode)
     if safe_text is None or safe_caption is None:
         if command_mode == _COMMAND_MODE_STRICT:
             await client.send_message(
@@ -954,15 +970,29 @@ async def _handle_owner_message(
             request_key=update_key(update), lang=lang, post=_host_post,
             receive=(lambda: telegram_inbound.receive_media(api, client, media, park_photo=True)) if media else None)
         return
-    def read_target():
-        return _reply_target(api, client.bot_id, chat_id, message)
-
-    target = reply_target(read_target) if reply_target is not None else read_target()
     if not safe_text and media is None:
         # Acknowledge an unsupported message kind (sticker, poll,
         # location…) instead of silently swallowing it.
         if telegram_inbound.unsupported_kind(message):
             await client.send_message(chat_id, telegram_inbound.unsupported_text(lang))
+        return
+    target = {"address": ""}
+    has_reply = isinstance(reply_to, dict) and bool(reply_to.get("message_id"))
+    if has_reply:
+        read_target = partial(_reply_target, api, client.bot_id, chat_id, message,
+                              global_command=bool(forwarded_control(safe_text)))
+        target = await asyncio.to_thread(reply_target, read_target) if reply_target else await asyncio.to_thread(read_target)
+        client.check_binding()
+    if target.get("unavailable"):
+        # Refuse before receiving a file or starting a turn, and answer only in the owner's Telegram chat.
+        try:
+            await client.call("sendMessage", data={"chat_id": str(chat_id),
+                              "text": _LOCALIZED_TEXTS[lang]["reply_target_unavailable"],
+                              "reply_to_message_id": int(message.get("message_id") or update_id)})
+        except TelegramBindingChanged:
+            raise
+        except Exception:
+            api.log("warning", "Telegram reply refusal could not be delivered.")
         return
     sender_name = _extract_sender_label(sender, chat_id)
     sender_label = f"Telegram ({sender_name})"
@@ -970,6 +1000,8 @@ async def _handle_owner_message(
     # did not arrive is a pathless fact beside the caption on the same accepted row (lib/telegram_inbound.py).
     media_fields, parked = await telegram_inbound.receive_media(api, client, media) if media else ({}, None)
     try:
+        if has_reply and media:
+            client.check_binding()  # the download may have yielded to a token change after target resolution
         await _inject(api, {
             **_owner_ingress_fields(api, client.bot_id, chat_id, message, update_id, target),
             "text": safe_text,

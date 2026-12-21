@@ -100,6 +100,7 @@ def source_reader(ctx: Any, target: Mapping[str, Any], room: Any = None) -> Opti
     text, address = target.get("text"), str(target.get("address") or "")
     if not (ctx is not None and isinstance(text, str) and len(text) > WHOLE_REPLY_CHARS and _row_chat(address)):
         return None
+    from ouroboros.chat_chain import source_row_id
     from ouroboros.chat_references import project_answer_text
     from ouroboros.tools.arg_feedback import repair_call_available
 
@@ -109,7 +110,7 @@ def source_reader(ctx: Any, target: Mapping[str, Any], room: Any = None) -> Opti
     middle = text[WHOLE_REPLY_HEAD:len(text) - WHOLE_REPLY_TAIL]
     for chat in dict.fromkeys(str(chat) for chat in (room, _row_chat(address)) if chat not in (None, "")):
         row, words = _read_row(ctx, chat, address)
-        if row is None:
+        if row is None or (target.get("row_sha256") and source_row_id(row) != target["row_sha256"]):
             continue
         if middle in words:
             return chat, address
@@ -155,10 +156,12 @@ def shown_target(target: Mapping[str, Any], root: Any) -> Mapping[str, Any]:
     from ouroboros.store import StoreError
 
     try:
-        row = resolve_row(root, str(target.get("address") or ""))[0]
+        row, found = resolve_row(root, str(target.get("address") or ""))
     except (StoreError, OSError, ValueError, TypeError):
         return target
-    answer = project_answer_text(row) if row else ""
+    if not row or (target.get("row_sha256") and found["address"]["row_sha256"] != target["row_sha256"]):
+        return target  # a stored progress source's full identity outvotes a chat-only short-address match
+    answer = project_answer_text(row)
     return {**target, "author": "Ouroboros", "text": answer} if answer else target
 
 

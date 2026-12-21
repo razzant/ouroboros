@@ -244,6 +244,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/projects/{project_id}/folder` | |
 | GET | `/api/fs/dirs` | Server directories and Git markers for Projects clients, including over the network (CLIENT_CONTRACT §6). |
 | GET | `/api/chat/history` | |
+| GET | `/api/chat/receipts` | `gateway/chat_receipts.py`, `ChatReceiptsResponse`: visible saved addresses for explicit pending keys (CLIENT_CONTRACT §5) |
 | GET | `/api/chat/archive` | |
 | GET | `/api/chat/search` | |
 | GET | `/api/recall` | neighbour door (CLIENT_CONTRACT §5) |
@@ -300,7 +301,7 @@ Update-status, log-tail and schedule-list run off-loop. `/api/state` reports `cu
 
 ### WebSocket protocol
 
-`/ws` streams live browser events (CLIENT_CONTRACT §5); durable truth lives with queue, task, Project, review, skill, settings, cost and update owners for REST/history recovery. `gateway/ws.py` admits JSON objects, owned extension namespaces, `command` text and `chat` text/attachments. Chat acceptance (row → queue → echo) runs off-loop (`gateway._helpers.run_sync_to_completion`), chained in receive order per socket unawaited so Panic/Restart stay responsive behind held chats (§5 Bridge intake); disconnect awaits `settle_to_completion`. Public sockets carry no Host Service or owned-daemon tokens. Feature subscriptions and initial Project chat-id lookup (which can fail) precede first open; each decoded frame emits `message`, then its type event (including reviewed namespaced events for Widgets).
+`/ws` streams live events; REST/history recover durable facts (CLIENT_CONTRACT §5). `gateway/ws.py` admits JSON objects: owned extension namespaces, `command` text and `chat` text/files. Chat acceptance (row → queue → echo) is chained per socket in receive order via off-loop `run_sync_to_completion`. The receive loop does not await that chain so Panic/Restart stay responsive (§5 Bridge intake); disconnect awaits `settle_to_completion`. Public sockets carry no Host Service/daemon tokens. Feature subscriptions and initial Project address lookup precede first open (lookup may fail). Decoded frames emit `message` before their type, including reviewed Widget events.
 
 #### WebSocket chat
 
@@ -314,9 +315,9 @@ Offline frames queue in memory (`ws.js`; overflow drops the oldest, reload clear
 
 #### Frame addressing
 
-Outbound types follow `gateway.contracts.WS_MESSAGE_TYPES` minus `command`. `update_progress_changed` invalidates update observations without proving boot completion; progress carries additive `ChatOutbound` (`GET /api/contract`) where absent optional fields never mean no receipt, cost or result.
+Outbound types follow `gateway.contracts.WS_MESSAGE_TYPES` minus `command`. Progress carries additive `ChatOutbound` (`/api/contract`); missing fields prove no absence. `chat_row_saved` (`ChatRowSavedOutbound`) binds a delayed row to its saved address without replaying it. `update_progress_changed` invalidates update observations without proving boot completion.
 
-Project panels take chat, typing, media and log frames by `chat_id` or `also_rooms` (Main: §3; `projects_changed` extends known ids pre-fetch). The bus stamps `project_thread` by registry membership, not ID range (Telegram unstamped); `chat_activity.mainThreadAccepts` honors web `room_echo` as display-only. `supervisor/log_addressing.py::address_task_event` stamps task log audiences at ingress (`0` is `HIDDEN_CHAT_ID`, not missing); turns carry addresses by value since queued events can outlive a turn row. `message_annotation` updates one canonical owner row; `task_named` names but never mounts a card (wire meanings: CLIENT_CONTRACT §5).
+Panels route by `chat_id` or `also_rooms` (`projects_changed` extends known ids pre-fetch; Main: §3). The bus stamps `project_thread` by registry membership, not ID range (Telegram unstamped); web `room_echo` is display-only (`chat_activity.mainThreadAccepts`). `log_addressing.address_task_event` stamps audiences at ingress (`0` is hidden, not absent); queued turn events carry addresses by value. `message_annotation` updates the canonical owner row; `task_named` names a card without mounting it (CLIENT_CONTRACT §5).
 
 Extension WS traffic namespaces via `extension_loader.extension_surface_name()` so extensions cannot shadow built-ins. Each inbound frame resolves its skill and rechecks desired/reviewed/granted/enabled/live state; out-of-process handlers run in their extension child off the event loop, in-process synchronous ones off the ASGI loop, trusted in-process async ones on it; handler failure never ends the socket loop.
 

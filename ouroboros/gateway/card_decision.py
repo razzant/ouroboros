@@ -196,14 +196,15 @@ def _route_press(drive_root: pathlib.Path, record: Dict[str, Any], submission: D
     """``(delivery, reason)`` for one recorded press: ``delivered`` into its author's, else its admitted
     Continue successor's, mailbox (``awaiting_recipient_read`` while that one reads no mail now),
     ``forwarded`` or ``owed``; a press the owner's ingress already accepted converges there."""
-    from ouroboros.card_store import acknowledge_press, mark_delivery, pin_mailbox_delivery, press_snapshot
+    from ouroboros.card_store import (acknowledge_press, mark_delivery, pin_mailbox_delivery, press_snapshot,
+                                      publication_address, restore_publication)
     from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
     from ouroboros.gateway.task_decision import _mail_holder, deliver_as_owner_message
     from ouroboros.install_identity import StoreForeign
     from ouroboros.owner_mailbox import (KIND_CARD_INPUT, MailboxWriteUnconfirmed, mail_read_state, mailbox_holds,
                                          write_owner_message)
     from ouroboros.question_answers import admitted_successor, reading_recipient
-    from ouroboros.store import StoreError
+    from ouroboros.store import StoreError, acquisition_budget
     from supervisor import message_bus, queue as q
     from supervisor.workers import get_direct_chat_agent
 
@@ -215,7 +216,8 @@ def _route_press(drive_root: pathlib.Path, record: Dict[str, Any], submission: D
     press = {"card_id": card_id, "request_id": request_id, "task_id": task_id, "submission": press_snapshot(submission)}
     card_delivery = {"card_id": card_id, "request_id": request_id, "canonical_root": str(drive_root)}
     snapshot = press["submission"]
-    chat_id = record.get("publication_chat_id", record.get("chat_id"))
+    publication = submission.get("publication", record)
+    chat_id = publication.get("publication_chat_id", publication.get("chat_id"))
     client_id = f"card_input:{card_id}:{request_id}"
     if "mailbox_target" in submission:
         # The previous reader may have finished and its mailbox may already be retired.
@@ -233,7 +235,7 @@ def _route_press(drive_root: pathlib.Path, record: Dict[str, Any], submission: D
             return "delivered", ""
         return "owed", "mailbox_write_unconfirmed"
     # A press the owner's ingress already accepted keeps that one effect: its retry converges there.
-    accepted = type(chat_id) is int and message_bus.accepted_chat_message(drive_root, chat_id, client_id) is not None
+    accepted = message_bus.accepted_chat_message(drive_root, chat_id, client_id) if type(chat_id) is int else None
     # The author, else its admitted Continue successor: whichever lives holds the press, as for an answer.
     recipient, holder = reading_recipient(drive_root, task_id, _mail_holder) if task_id and not accepted else ("", None)
     attempted = set()
@@ -282,7 +284,26 @@ def _route_press(drive_root: pathlib.Path, record: Dict[str, Any], submission: D
     if type(chat_id) is not int or is_a2a_chat_id(chat_id) or chat_id == HIDDEN_CHAT_ID:
         return "owed", "card_chat_unanswerable"
     # The owner's bubble holds their words; replying to the card's row tells the model which card they answered.
-    address = str(record.get("publication_address") or "")
+    if accepted:
+        address = (accepted.get("reply_to") or {}).get("address", "")  # retry the acceptance's original target
+    else:
+        try:
+            with acquisition_budget(0):
+                address = publication_address(drive_root, publication, exact=True)
+            saved = None
+            if not address and publication.get("publication_pending"):
+                address, saved = restore_publication(drive_root, record, publication)
+        except (StoreError, OSError, ValueError):
+            return "owed", "card_publication_unavailable"
+        if not address and publication.get("publication_pending"):
+            return "owed", "card_publication_unavailable"
+        if saved is not None:
+            try:
+                from ouroboros.gateway.chat_receipts import announce
+
+                announce(drive_root, saved, publication["publication_pending"])
+            except Exception:
+                log.debug("Recovered card publication receipt was not announced", exc_info=True)
     # No living holder: the typed press follows its author's thread in routing, the way a late answer does.
     metadata = {**({"reply_to": address} if address else {}),
                 **({"card_press": press} if task_id else {})}

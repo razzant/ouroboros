@@ -45,10 +45,12 @@ const touchIn = (list, id) => {
 
 /**
  * `feed` is the room's transcript, `rowOf(target)` and `replyRef(row)` the row menu's own target and reference,
- * and `reply(ref)` that Reply. `icon` is the reply glyph's markup. Returns the disposer.
+ * and `reply(ref)` that Reply; `replyRowOf(row)` locks the row it quotes before a gallery can expand, while
+ * `faceOf(row)` is what moves (a grouped photo's or file's bubble). `afterRelease` hears the ended drag. `icon`
+ * is the reply glyph's markup. Returns the disposer.
  */
 export function createRowSwipe({
-    feed, rowOf, replyRef, reply, icon = '',
+    feed, rowOf, replyRef, reply, icon = '', faceOf = (row) => row, replyRowOf = (row) => row, afterRelease = () => {},
     isStack = () => false, isCoarse = () => false,
     // The layout owner's change notification (layout.js onLayoutChange): returns its disposer.
     onLayout = () => () => {},
@@ -63,7 +65,7 @@ export function createRowSwipe({
     const settling = new Map();  // row → the timer that ends its settle
 
     function eligible(target, row) {
-        if (!row || row.dataset.selectText || !feed.contains(row)) return false;
+        if (!row || row.dataset.selectText || faceOf(row)?.dataset.selectText || !feed.contains(row)) return false;
         if (target.closest?.(FIELD_SELECTOR) || target.closest?.(SIDEWAYS_SELECTOR) || hasSelection()) return false;
         if (isBlocked() || chainKeepsGesture(target, { win, doc })) return false;
         return true;
@@ -133,10 +135,11 @@ export function createRowSwipe({
         const target = event.target;
         const row = rowOf(target);
         if (!touch || !eligible(target, row)) return;
-        const ref = replyRef(row);
+        const source = replyRowOf(row);
+        const ref = replyRef(source);
         if (!ref) return;
-        g = { id: touch.identifier, target, row, ref, x0: touch.clientX, y0: touch.clientY, mode: 'wait', lockX: 0,
-            armed: false };
+        g = { id: touch.identifier, target, row: faceOf(row) || row, source, ref, x0: touch.clientX, y0: touch.clientY, mode: 'wait',
+            lockX: 0, armed: false };
         listen(target);
     }
 
@@ -158,6 +161,7 @@ export function createRowSwipe({
             g.lockX = touch.clientX;
             clearTimeout(settling.get(g.row));
             g.row.dataset.rowSwipe = 'drag';
+            if (g.source !== g.row) g.source.dataset.rowSwipe = 'drag';
             showMark(g.row);
             return;
         }
@@ -179,9 +183,14 @@ export function createRowSwipe({
         const gg = end();
         if (!gg || gg.mode !== 'drag') return;
         settleRow(gg.row);
+        if (gg.source !== gg.row) delete gg.source.dataset.rowSwipe;
         hideMark();
         if (withTail) tail.arm();
-        if (byFinger && gg.armed) reply(gg.ref);
+        if (byFinger && gg.armed) {
+            const ref = feed.contains(gg.source) ? replyRef(gg.source) : gg.ref;
+            if (ref) reply(ref);
+        }
+        afterRelease();
     }
     function onEnd(event) {
         if (g && touchIn(event.changedTouches, g.id)) finish(true);

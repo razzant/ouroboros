@@ -1,8 +1,7 @@
 // The host's card placement (`card_row`) puts a task-keyed System row inside
 // that task's card, live and on replay, as ONE content-only timeline item keyed
-// by the host's row identity. A row the page cannot place — no placement fact,
-// or no card record for its task — keeps the standalone System row it has
-// always had, because hiding it would lose the fact.
+// by the host's row identity. A receipt that refers to work without a card stays
+// standalone; its own placed progress may open the card.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -33,12 +32,13 @@ function captureRenderedLines() {
     return () => built.map((node) => node.innerHTML).filter((html) => html.includes('class="chat-live-line '));
 }
 
-function openCardChat(fetchImpl) {
-    const { prior, mount } = installDom(fetchImpl);
+function openCardChat(fetchImpl, { proven = false, timelineText = false } = {}) {
+    const { prior, mount } = installDom(fetchImpl, { timelineText });
     const handlers = new Map();
     const ws = {
         on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
         isConnected: () => true, send() {},
+        ...(proven && { servingProfileScope: () => PREVIEW_SCOPE }),
     };
     const instance = createChatInstance({
         ws, state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
@@ -98,6 +98,159 @@ test('a placement-stamped row whose task has no card keeps its standalone System
         assert.match(bubbles[0].innerHTML, /Open delegated execution: run-x\./);
         assert.equal(walkCard(messages(), 't9'), null, 'and it minted no card of its own');
     } finally { instance?.destroy(); restoreDom(prior); }
+});
+
+test('the first placed System warning stays one row through history before its save receipt', async () => {
+    const warning = { chat_id: 2, task_id: 't1', role: 'system', is_progress: true, narration: false,
+        system_type: 'host_progress', card_row: 'timeline', card_row_id: 't1:model_substitution:requested',
+        ts: '2026-09-16T00:02:00Z', content: '💬 ⚠️ Example answered instead of the requested model.' };
+    const pending = `pending:progress:2@${warning.ts}#${'7'.repeat(64)}`;
+    const address = `row:2@${warning.ts}#123456789abc`;
+    const saved = { ...warning, text: warning.content, history_id: 'progress:14', row_address: address,
+        reply_author_label: 'System', history_position: { source: 'progress', offset: 14 } };
+    for (const historyFirst of [false, true]) {
+        let rows = historyFirst ? [saved] : [];
+        const chat = openCardChat(async (url) => ({ ok: true, json: async () => String(url).startsWith('/api/chat/history')
+            ? { profile_scope: PREVIEW_SCOPE, messages: rows } : { active_direct_turns: [] } }));
+        try {
+            const markup = captureRenderedLines();
+            await chat.instance.refreshHistory({ revision: 1 });
+            if (!historyFirst) {
+                assert.equal(walkCard(chat.messages(), 't1'), null);
+                chat.handlers.get('log')({ chat_id: 2, data: { type: 'send_message', ...warning, chat_row_companion: true } });
+                chat.handlers.get('chat')({ ...warning, pending_row: pending });
+            }
+            const card = walkCard(chat.messages(), 't1');
+            expand(card);
+            const [shown] = phasedLines(card, 'warn');
+            assert.ok(shown);
+            if (historyFirst) chat.handlers.get('chat')({ ...warning, pending_row: pending });
+            else {
+                assert.match(markup().at(-1), /data-pending-row="pending:progress:/);
+                rows = [saved];
+                await chat.instance.refreshHistory({ revision: 2 });
+            }
+            assert.deepEqual(timelineLines(card), [shown], 'the card line kept its DOM and no second warning was drawn');
+            assert.equal(systemBubbles(chat.messages()).length, 0);
+            assert.ok(markup().at(-1).includes(`data-row-address="${address}"`), 'only history named the saved source');
+            assert.match(markup().at(-1), /data-source-history-id="progress:14"/);
+            chat.handlers.get('chat_row_saved')({ ...saved, pending_row: pending, stored_history_id: 'progress:14' });
+            assert.deepEqual(timelineLines(card), [shown]);
+        } finally { chat.instance.destroy(); restoreDom(chat.prior); }
+    }
+});
+
+test('an admission refusal quotes its own System row after save and reload without adopting the refused child', async () => {
+    const task_id = 'parent', ts = '2026-09-16T00:02:00Z';
+    const row = { chat_id: 2, role: 'system', system_type: 'subagent_admission_notice', is_progress: true,
+        narration: false, task_id, parent_task_id: task_id, subagent_task_id: 'refused', delegation_role: 'subagent',
+        subagent_event: 'rejected', status: 'failed', ts, content: 'The helper was not admitted.',
+        requested_executor_route: { kind: 'agent_session', target_id: 'codex=gpt-6' } };
+    const pending_row = `pending:progress:2@${ts}#${'7'.repeat(64)}`;
+    const receipt = { chat_id: 2, task_id, pending_row, row_address: `row:2@${ts}#123456789abc`,
+        stored_history_id: 'progress:14', reply_author_label: 'Admission desk' };
+    let rows = [];
+    const history = async url => ({ ok: true, json: async () => String(url).startsWith('/api/chat/history')
+        ? { profile_scope: PREVIEW_SCOPE, messages: rows } : { active_direct_turns: [] } });
+    const open = () => openCardChat(history, { proven: true, timelineText: true });
+    const refusals = card => timelineLines(card).filter(node => node.textContent.includes(row.content));
+    const chat = open();
+    try {
+        chat.working(task_id);
+        chat.handlers.get('chat')({ ...row, pending_row });
+        const card = walkCard(chat.messages(), task_id);
+        expand(card);
+        const shown = timelineLines(card).find(node => node.dataset.pendingRow === pending_row);
+        assert.ok(shown, 'before saving, the System notice already owns its menu');
+        assert.equal(shown.dataset.workReplyRow, 'system');
+        assert.equal(shown.dataset.rowAddress, undefined);
+        assert.equal(walkCard(chat.messages(), 'refused'), null);
+        assert.notEqual(card.dataset.finished, '1');
+
+        shown.focus();
+        chat.handlers.get('chat_row_saved')({ ...receipt, pending_row: `pending:progress:2@${ts}#${'8'.repeat(64)}`,
+            row_address: `row:2@${ts}#222222222222`, stored_history_id: 'progress:15' });
+        assert.equal(shown.dataset.pendingRow, pending_row, 'a receipt at the same time for another write does not take this row');
+        assert.equal(shown.dataset.rowAddress, undefined);
+        chat.handlers.get('chat_row_saved')(receipt);
+        assert.equal(timelineLines(card).find(node => node.dataset.rowAddress === receipt.row_address), shown);
+        assert.equal(shown.dataset.pendingRow, undefined);
+        assert.equal(document.activeElement, shown);
+        assert.equal(shown.dataset.replyAuthor, receipt.reply_author_label);
+        assert.equal(shown.dataset.rowWords, row.content, 'the requested executor is a display qualifier, not quoted words');
+
+        rows = [{ ...row, text: row.content, row_address: receipt.row_address, history_id: receipt.stored_history_id,
+            reply_author_label: receipt.reply_author_label, history_position: { source: 'progress', offset: 14 } }];
+        await chat.instance.refreshHistory({ revision: 1 });
+        chat.handlers.get('chat')({ ...row, ...receipt });
+        const matches = refusals(card);
+        assert.equal(matches.length, 1);
+        assert.equal(matches[0], shown, 'save, replay and duplicate delivery converge to the existing physical row');
+        assert.equal(shown.dataset.rowAddress, receipt.row_address);
+        assert.equal(shown.dataset.historyId, receipt.stored_history_id);
+        assert.equal(shown.dataset.replyAuthor, receipt.reply_author_label);
+        assert.equal(walkCard(chat.messages(), 'refused'), null);
+        assert.notEqual(card.dataset.finished, '1');
+    } finally { chat.instance.destroy(); restoreDom(chat.prior); }
+
+    const reload = open();
+    try {
+        await reload.instance.refreshHistory({ revision: 1 });
+        const card = walkCard(reload.messages(), task_id);
+        expand(card);
+        const matches = refusals(card);
+        assert.equal(matches.length, 1);
+        const [saved] = matches;
+        assert.equal(saved.dataset.rowAddress, receipt.row_address);
+        assert.equal(saved?.dataset.historyId, receipt.stored_history_id);
+        assert.equal(saved?.dataset.workReplyRow, 'system');
+        assert.equal(saved?.dataset.replyAuthor, receipt.reply_author_label);
+        assert.equal(walkCard(reload.messages(), 'refused'), null);
+    } finally { reload.instance.destroy(); restoreDom(reload.prior); }
+});
+
+for (const held of [false, true]) test(`a ${held ? 'pending' : 'saved'} service-stop revision keeps the line, not its previous source`, async () => {
+    const base = { type: 'task_checkpoint', system_type: 'task_checkpoint', role: 'system', chat_id: 2,
+        task_id: 'service', checkpoint_kind: 'service_stop' };
+    const checkpoint = (revision) => {
+        const ts = `2026-09-16T00:02:0${revision}Z`;
+        return { ...base, ts, card_row_revision: revision, row_address: `row:2@${ts}#${String(revision).repeat(12)}`,
+            reply_author_label: 'System', text: `Stop result ${revision}`,
+            service_stop: { launch_id: 'launch-a2', name: 'demo', process: { state: revision === 2 ? 'stopped' : 'unconfirmed' },
+                journal: { state: 'unknown' }, outputs: [] } };
+    };
+    const older = checkpoint(1), current = checkpoint(2);
+    let rows = [{ ...older, is_progress: true, history_id: 'progress:1', history_position: { source: 'progress', offset: 1 } }];
+    const chat = openCardChat(async (url) => ({ ok: true, json: async () => String(url).startsWith('/api/chat/history')
+        ? { profile_scope: PREVIEW_SCOPE, messages: rows } : { active_direct_turns: [] } }), { proven: true });
+    try {
+        const markup = captureRenderedLines();
+        await chat.instance.refreshHistory({ revision: 1 });
+        const card = walkCard(chat.messages(), 'service');
+        expand(card);
+        const [shown] = timelineLines(card);
+        assert.ok(markup().at(-1).includes(`data-row-address="${older.row_address}"`));
+        const pending_row = `pending:progress:2@${current.ts}#${'b'.repeat(64)}`;
+        chat.handlers.get('log')({ chat_id: 2, data: held ? { ...current, row_address: undefined, pending_row }
+            : { ...current, stored_history_id: 'progress:2' } });
+        if (held) {
+            assert.deepEqual(timelineLines(card), [shown]);
+            assert.doesNotMatch(markup().at(-1), /data-row-address=/);
+            assert.ok(markup().at(-1).includes(`data-pending-row="${pending_row}"`));
+            chat.handlers.get('chat_row_saved')({ ...current, pending_row, stored_history_id: 'progress:2' });
+        }
+        assert.deepEqual(timelineLines(card), [shown]);
+        assert.ok(markup().at(-1).includes(`data-row-address="${current.row_address}"`));
+        assert.doesNotMatch(markup().at(-1), /data-source-history-id="progress:1"/);
+        rows = [...rows, { ...current, is_progress: true, history_id: 'progress:2', history_position: { source: 'progress', offset: 2 } }];
+        await chat.instance.refreshHistory({ revision: 2 });
+        assert.deepEqual(timelineLines(card), [shown]);
+        assert.match(markup().at(-1), /data-source-history-id="progress:2"/);
+        chat.handlers.get('log')({ chat_id: 2, data: { ...base, checkpoint_kind: 'usage_lock_wait', phase: 'started',
+            episode_id: 'wait', ts: '2026-09-16T00:03:00Z', row_address: current.row_address } });
+        assert.equal(timelineLines(card).length, 2);
+        assert.doesNotMatch(markup().at(-1), /data-row-address=|data-pending-row=/);
+    } finally { chat.instance.destroy(); restoreDom(chat.prior); }
 });
 
 test('a reviews-placed row attaches to the card and asks the Reviews group to re-read once', async () => {
@@ -268,6 +421,40 @@ const expand = (card) => {
         card.querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
     }
 };
+
+test('log-only child finalization and Chat withdrawal preview their own System words', () => {
+    const chat = openCardChat(), task_id = CHILD.subagent_task_id;
+    try {
+        chat.working(CHILD.parent_task_id);
+        const phrases = [
+            ['finalization_grace', 'The task reached its deadline; it is wrapping up and stops after its grace window.'],
+            ['finalization_withdrawn', 'The stop request was withdrawn because its condition no longer applies; if the task already read it, it may still wrap up.'],
+        ];
+        const markup = captureRenderedLines();
+        // task_reaper.py sends both forms with ancestry, a System role and notice details,
+        // but without subagent_event or a card_row. They can be the first line of this child's card.
+        for (const [index, [code, text]] of phrases.entries()) {
+            const ts = `2026-09-16T00:05:0${index + 1}Z`;
+            const { delegation_role, parent_task_id, root_task_id } = CHILD;
+            const msg = { delegation_role, parent_task_id, root_task_id, task_id,
+                chat_id: 2, role: 'system', system_type: 'finalization_notice', is_progress: true,
+                narration: false, ts, notice: { code, template: text, details: `internal-detail-${index}` },
+                content: text, row_address: `row:2@${ts}#${String(index + 1).repeat(12)}`,
+                stored_history_id: `progress:${40 + index}`, reply_author_label: 'System', reply_author_default: true };
+            if (index === 0) chat.handlers.get('log')({ chat_id: 2, data: { ...msg, type: 'send_message', direction: 'out', text } });
+            else chat.handlers.get('chat')(msg);
+            const kid = walkCard(chat.messages(), task_id);
+            assert.ok(kid?.classList.contains('subagent'), 'the fallback learned child ancestry without inventing a root');
+            expand(kid);
+            assert.equal(timelineLines(kid).length, index + 1);
+            const rendered = markup().find(html => html.includes(`data-row-address="${msg.row_address}"`));
+            assert.ok(rendered?.includes(`data-row-words="${text}"`), 'Reply on this line previews its own notice');
+            assert.match(rendered, /data-work-reply-row="system"/);
+            assert.doesNotMatch(rendered, /data-row-words="[^"]*internal-detail/);
+        }
+        assert.equal(systemBubbles(chat.messages()).length, 0);
+    } finally { chat.instance.destroy(); restoreDom(chat.prior); }
+});
 
 async function replayChat(rows) {
     const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () =>

@@ -52,6 +52,9 @@ class Client:
         self.token = token
         self.sent, self.panels, self.edits, self.toasts = [], [], [], []
 
+    def check_binding(self) -> None:
+        """This fake represents a client whose token binding stays current."""
+
     async def call(self, method, **kwargs):
         return {"ok": True, "result": {}}
 
