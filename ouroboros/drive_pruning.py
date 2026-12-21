@@ -4,13 +4,15 @@ of one subagent drive; ``task_custody.settle_child_drive`` decides each drive, t
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import logging
 import os
 import pathlib
 import shutil
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros.headless_status import _FINAL_STATUSES
 from ouroboros.retention import task_result_timestamp as _timestamp_from_result
@@ -18,7 +20,9 @@ from ouroboros.task_results import load_task_result, validate_task_id
 
 log = logging.getLogger(__name__)
 
-_ADOPT_PER_PASS_LIMIT = 50  # unadopted child results one prune pass adopts before holding the rest (30 s deadline too)
+# Unadopted child results one prune pass adopts before holding the rest; the gate adds its clock, which
+# the first adoption begun starts (``workspace_residual.try_adopt_unadopted_drive``).
+_ADOPT_PER_PASS_LIMIT = 50
 
 HEADLESS_TASKS_DIR = pathlib.Path("state") / "headless_tasks"
 TASK_DRIVES_DIR = pathlib.Path("task_drives")
@@ -173,6 +177,28 @@ def _earliest(known: Optional[float], instant: float) -> float:
     return float(instant) if known is None else min(float(known), float(instant))
 
 
+class _Stages(dict):
+    """Where one pass's seconds went, by stage (a prune report's ``stage_sec``): totals for diagnosis, no contract."""
+
+    @contextlib.contextmanager
+    def spent(self, stage: str) -> Iterator[None]:
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            self[stage] = self.get(stage, 0.0) + time.monotonic() - began
+
+    def rows(self, stage: str, rows: Iterable[Any]) -> Iterator[Any]:
+        """ROWS as they come, the time each took to produce counted under STAGE."""
+        rows = iter(rows)
+        while True:
+            with self.spent(stage):
+                row = next(rows, None)
+            if row is None:
+                return
+            yield row
+
+
 def _moved_inputs(recorded: Any, basis: Dict[str, Any]) -> Optional[set]:
     """The inputs of the layout's recorded basis that differ from the current one, when each has an
     addressed reading: the terminal-write counter (rows were written terminal somewhere: look at the
@@ -210,10 +236,16 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     """The prune both layouts share: cheap per-name facts select possible work;
     fresh strict canonical status/date and existing checks still decide eligibility.
     Settlement through ``task_custody.settle_child_drive`` runs in name order after ``after`` (wrapping), at
-    most ``budget`` attempts per call; ``cursor`` is where the next pass resumes (after it): the last attempted
-    drive, or the place before the first drive whose adoption this pass never tried (past that drive when the
-    allowance ran out before any settlement); ``deferred`` the unreached rest
-    (no verdict is read and no row decoded for it). ``rested`` is the caller's durable verdicts
+    most ``budget`` attempts per call; ``cursor`` is the last drive that walk attempted and never moves back;
+    ``deferred`` the unreached rest (no verdict is read and no row decoded for it). A pass's adoption allowance
+    (``_ADOPT_PER_PASS_LIMIT`` adoptions, none later than the gate's clock allows after the first one begun:
+    ``workspace_residual.try_adopt_unadopted_drive``) can be spent before a drive's turn. A drive retained with
+    its adoption not tried is carried in the rest (``untried_adoptions``: in the order met, at most one budget of
+    names; a drive beyond that is met by the walk again), and the next pass looks at the carried drives first,
+    while its allowance is whole, then walks with the budget they left. A carried drive never moves the cursor.
+    It stays carried while a pass does not reach it or again does not try its adoption (the first that finds
+    the allowance spent ends the carried turn: those behind it cost no attempt), and leaves on any other look,
+    or with its folder. ``rested`` is the caller's durable verdicts
     (``task_custody.rested_verdict``), updated in place, or a callable that loads them: a pass that walks reads
     them, one that looks at named drives only when one of them reaches a verdict (a running or young drive
     never does), one at rest never. ``rest`` is the layout's durable rest, updated in place: the inputs
@@ -226,8 +258,12 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     elsewhere or a new drive leaves the rest standing under the moved inputs, still without a listing. A
     whole pass that attempted nothing and read no row busy (``store_busy``) records the rest; any other clears it.
     ``only`` restricts the pass to those task ids (the free action's previewed folders; every other drive is
-    untouched, no rest is kept); ``progress`` is called with the report after each of those drives, kept, moved or
-    failed, and that report alone names the trash entry a moved one became (``trash``: task id -> entry name)."""
+    untouched, no rest is kept and no drive carried); ``progress`` is called with the report after each of those
+    drives, kept, moved or failed, and that report alone names the trash entry a moved one became (``trash``:
+    task id -> entry name). A pass that looked at drives reports ``stage_sec``: the seconds it spent selecting
+    (the listing and the candidates' facts), on verdicts (the departure sweep, ``rested_verdict``, the strict
+    re-read), observing families (``drive_use_observation``), settling (``settle_child_drive``) and in the whole
+    pass, each rounded to 0.1: pass totals for diagnosis, not a contract."""
     from ouroboros.drive_use import DriveUse, HOLDS
     from ouroboros.retention import age_cutoff
     from ouroboros.store import StoreBusy, StoreError
@@ -236,7 +272,8 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
 
     days = _resolve_retention_days(retention_days)
     cutoff = age_cutoff(days, now)
-    adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": _ADOPT_PER_PASS_LIMIT, "deadline": time.monotonic() + 30.0}
+    stages, began = _Stages(dict.fromkeys(("select", "verdicts", "observe", "settle"), 0.0)), time.monotonic()
+    adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": _ADOPT_PER_PASS_LIMIT}  # its clock: the first adoption begun
     report: Dict[str, Any] = {"retention_days": days, "scanned": 0, "pruned": [], "skipped": [], "errors": [],
                               "deferred": [], "cursor": after, "rested": False, "arrivals": [],
                               **({"trash": {}} if progress is not None else {})}
@@ -268,17 +305,33 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         return rested
 
     attempts, busy, youngest = 0, False, (None if names is None else rest.get("youngest"))
-    resume, previous = None, ""  # where the next pass starts if an adoption was never tried; the last name looked at
     if names is None:
-        names = _drive_names(base)
-        forget_departed(verdicts(), base.name, names)
+        with stages.spent("select"):
+            names = _drive_names(base)
+        with stages.spent("verdicts"):
+            forget_departed(verdicts(), base.name, names)
         waiting.clear()  # the full lap replaces the previous addressed wait set
     if chosen is not None:
         names = [name for name in names if name in chosen]  # select facts only for actual entries in this layout
+    carried: List[str] = []  # the drives the last pass left with their adoption untried, still standing: the first turn
+    if basis is not None and rest.get("untried_adoptions"):
+        listed = set(names)
+        carried = [name for name in rest["untried_adoptions"] if name in listed]
+    ahead, carry, spent = set(carried), [], False  # carry: what this pass leaves untried; spent: its allowance ran out
     use = DriveUse(parent, live, before_publish=True, stop=stop) if live is not None else None
     owed = owed_declarations(parent)  # one read of the kept-output debts for this whole pass
-    for task_id, status, retention_at, inside_wait, fact in drive_candidates(base, parent, cutoff, stop, after=after,
-                                                                               names=names):
+
+    def defer(task_id: str) -> None:  # unreached this pass: its turn comes after the cursor, a carried drive's first
+        report["deferred"].append(task_id)
+        if task_id in ahead:
+            carry.append(task_id)
+
+    # Each carried drive is selected alone, in the order it was met (the selector sorts the names it is given); then the
+    # walk over the others from the cursor.
+    walk = [name for name in names if name not in ahead]
+    for task_id, status, retention_at, inside_wait, fact in stages.rows("select", itertools.chain(
+            *(drive_candidates(base, parent, cutoff, stop, names=[name]) for name in carried),
+            drive_candidates(base, parent, cutoff, stop, after=after, names=walk))):
         task_dir = base / task_id
         report["scanned"] += 1
         try:
@@ -293,17 +346,21 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                     youngest = _earliest(youngest, retention_at if retention_at is not None else task_dir.stat().st_mtime)
                     report["skipped"].append({"task_id": task_id, "reason": "younger_than_retention"})
                     continue
-            if (stop is not None and stop()) or (budget is not None and attempts >= budget):
-                report["deferred"].append(task_id)  # unreached this pass: its turn comes after the cursor
+            if ((stop is not None and stop()) or (budget is not None and attempts >= budget)
+                    or (spent and task_id in ahead)):  # ... or a carried drive behind one that found the allowance spent
+                defer(task_id)
                 continue
-            if verdict := rested_verdict(verdicts(), parent, task_id, task_dir, drive_of(task_dir)):
+            with stages.spent("verdicts"):
+                verdict = rested_verdict(verdicts(), parent, task_id, task_dir, drive_of(task_dir))
+            if verdict:
                 waiting.discard(task_id)
                 report["skipped"].append({"task_id": task_id, "reason": "custody_unchanged", "retained": verdict.get("reason")})
                 continue
             # A hint never authorizes removal. In particular a date changed after
             # selection must be checked here; settlement rechecks custody, not age.
             try:
-                result = load_task_result(parent, task_id, strict=True) or {}
+                with stages.spent("verdicts"):
+                    result = load_task_result(parent, task_id, strict=True) or {}
             except (OSError, ValueError, StoreError) as exc:  # this drive's own hold, never the pass's error:
                 busy = busy or isinstance(exc, StoreBusy)  # contention says nothing of the row: no rest, read next pass
                 reason = "store_busy" if isinstance(exc, StoreBusy) else "task_result_unreadable"  # quarantined or torn
@@ -324,9 +381,10 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                 report["skipped"].append({"task_id": task_id, **skip})
                 continue
             if use is not None:
-                proof = drive_use_observation(use, drive_of(task_dir), task_id)
+                with stages.spent("observe"):
+                    proof = drive_use_observation(use, drive_of(task_dir), task_id)
                 if proof.reason == "generation_closed":
-                    report["deferred"].append(task_id)
+                    defer(task_id)
                     continue
                 if proof.reason in HOLDS or proof.reason in {"task_result_unreadable", "task_live", "liveness_unknown"}:
                     waiting.add(task_id)
@@ -342,17 +400,19 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                     waiting.discard(task_id)
                     continue
             attempts += 1
-            cursor, adoptions = report["cursor"], adopt_budget["attempts"]
-            report["cursor"] = task_id
-            if (outcome := settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
-                                              report=report, owed=owed, adopt_budget=adopt_budget, use=use,
-                                              related_cutoff=cutoff if days > 0 else None))["status"] == "removed":
+            adoptions = adopt_budget["attempts"]
+            if task_id not in ahead:
+                report["cursor"] = task_id  # the walk's last attempt: a carried drive never moves it
+            with stages.spent("settle"):
+                outcome = settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
+                                             report=report, owed=owed, adopt_budget=adopt_budget, use=use,
+                                             related_cutoff=cutoff if days > 0 else None)
+            if outcome["status"] == "removed":
                 report["pruned"].append({"task_id": task_id, "path": str(task_dir)})
-            if resume is None and outcome["reason"] == "adoption_deferred" and adopt_budget["attempts"] == adoptions:
-                # Never tried: the next pass starts at it, so a lap within one budget cannot skip it forever. A pass
-                # whose allowance ran out before its first settlement starts there instead (the names it skipped come
-                # after the wrap), or past the drive itself when nothing preceded it: never the same window again.
-                resume = cursor if attempts > 1 else (previous or task_id)
+            untried = outcome["reason"] == "adoption_deferred" and adopt_budget["attempts"] == adoptions
+            spent = spent or untried  # the allowance is out: the carried drives behind this one keep their place
+            if untried or (task_id in ahead and outcome["reason"] == "generation_closed"):
+                carry.append(task_id)  # adoption not tried: the next pass begins with it, so no lap skips it forever
             if outcome["reason"] in HOLDS or outcome["reason"] in {"task_result_unreadable", "task_live", "liveness_unknown"}:
                 waiting.add(task_id)
             else:
@@ -361,15 +421,16 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         except Exception as exc:
             report["errors"].append({"task_id": task_id, "error": f"{type(exc).__name__}: {exc}"})
         finally:
-            previous = task_id
             if progress is not None:
                 progress(report)  # each row as it is written: the pass may fail before the next drive
-    if resume is not None:
-        report["cursor"] = resume
+    stages["pass"] = time.monotonic() - began
+    report["stage_sec"] = {stage: round(seconds, 1) for stage, seconds in stages.items()}
     if basis is not None:
         rest.clear()
         if waiting:
             rest["waiting"] = sorted(waiting)
+        if carry := carry[:budget]:  # at most one budget of names, the longest carried first
+            rest["untried_adoptions"] = carry  # each was attempted or deferred by this pass: no basis is recorded below
         if not (attempts or busy or report["deferred"] or report["errors"] or (stop is not None and stop())):
             rest.update({"basis": basis, "youngest": youngest})  # a whole pass with nothing to do: its inputs stand
     return report

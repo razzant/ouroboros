@@ -6,6 +6,7 @@ import os
 import time
 import contextlib
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -232,6 +233,107 @@ def test_budget_counts_settlements_only_cursor_wraps_and_stop_defers(tmp_path, k
     assert closed["cursor"] == "c"
     last = prune(root, retention_days=7, now=NOW, live=lambda _: False, budget=1, after="c")
     assert [row["task_id"] for row in last["pruned"]] == ["a"]
+
+
+def _paced_layout(root, monkeypatch, names, adopting):
+    """Old finished direct drives NAMES, every one kept by a settlement double, so the population stands. A drive of
+    ADOPTING first asks the real adoption gate, where each adoption begun meets a busy publisher and outlasts the whole
+    allowance. Returns the drives settled and the adoptions begun, in order, and ``turn(state, budget)``: one pass
+    that carries the cursor and the rest in STATE, as the server's pass keeps them on its job row."""
+    from ouroboros import task_custody, workspace_residual
+
+    publish(root, *(document(name, ts=OLD) for name in names))
+    for name in names:
+        (root / "task_drives" / name).mkdir(parents=True)
+    attempted, begun, ahead = [], [], [0.0]  # ahead: the seconds the gate's clock runs before the real one
+    monkeypatch.setattr(workspace_residual, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + ahead[0]))
+
+    def busy_publisher(_root, _drive, task_id, **_kwargs):
+        begun.append(task_id)
+        ahead[0] += 31.0
+        raise task_custody.CustodyBusy("another publisher holds the custody lock")
+
+    def settle(parent, task_id, drive, *, stop=None, adopt_budget=None, **_kwargs):
+        attempted.append(task_id)
+        reason = "custody_busy"
+        if task_id in adopting:
+            adopted = workspace_residual.try_adopt_unadopted_drive(parent, drive, task_id, stop=stop, budget=adopt_budget)
+            reason = {"adopted": reason, "deferred": "adoption_deferred"}.get(adopted, "child_result_unadopted")
+        return {"status": "retained", "reason": reason, "published": 0}
+
+    monkeypatch.setattr(headless, "adopt_child_drive", busy_publisher)
+    monkeypatch.setattr(task_custody, "settle_child_drive", settle)
+
+    def turn(state, budget):
+        report = headless.prune_task_drives(root, retention_days=7, now=NOW, live=None, budget=budget,
+                                            after=state.setdefault("after", ""), rest=state.setdefault("rest", {}))
+        state["after"] = report["cursor"]
+        return report
+
+    return attempted, begun, turn
+
+
+def test_three_passes_over_a_large_layout_walk_forward_and_each_begins_with_a_carried_adoption(tmp_path, monkeypatch):
+    """200 drives, one in four needing an adoption that outlasts the allowance, 64 attempts a pass. A pass begins one
+    adoption; the drives it met after that are carried, not a reason to step back. The next pass begins with the first
+    of them (its adoption begun), spends one more attempt on the second, which finds the allowance spent, leaves the
+    others carried untouched, and walks on from the cursor with the 62 attempts left. A cursor that stepped back to the
+    first untried drive made each pass attempt the window behind it again."""
+    names = [f"task{index:04}" for index in range(200)]
+    attempted, begun, turn = _paced_layout(tmp_path / "data", monkeypatch, names, set(names[1::4]))
+    state, cursors = {}, []
+    for _pass in range(3):
+        carried = list(state.get("rest", {}).get("untried_adoptions", ()))
+        settled, adoptions = len(attempted), len(begun)
+        turn(state, 64)
+        cursors.append(state["after"])
+        if carried:  # the pass begins with the first carried drive and begins its adoption; the others keep their order
+            assert attempted[settled] == carried[0] and begun[adoptions:] == [carried[0]], (attempted[settled], carried)
+            assert state["rest"]["untried_adoptions"][:len(carried) - 1] == carried[1:]
+    assert cursors == ["task0063", "task0125", "task0187"], "the cursor only moves forward"
+    assert begun == ["task0001", "task0005", "task0009"]
+    assert len(attempted) == 3 * 64 and len(set(attempted)) == 64 + 62 + 62, "a later pass spends two attempts on carried drives"
+    assert len(state["rest"]["untried_adoptions"]) == 44 and "basis" not in state["rest"], "carried names are not a rest"
+
+
+def test_a_run_of_adoptions_longer_than_one_budget_is_walked_past_and_each_carried_drive_gets_its_try(tmp_path, monkeypatch):
+    """Twenty drives in a row need an adoption that outlasts the allowance; a pass has eight attempts. The carried turn
+    takes two of them (the adoption it begins and the drive that finds the allowance spent), so the walk passes the run
+    in 2 + ceil((20 - 8) / (8 - 2)) = 4 passes and reaches the ordinary drives beyond it. The list never holds more
+    than one budget of names, and a drive at place p of it has its adoption begun within p + 1 passes."""
+    run, beyond = [f"a{index:02}" for index in range(20)], ["z0", "z1", "z2", "z3"]
+    attempted, begun, turn = _paced_layout(tmp_path / "data", monkeypatch, run + beyond, set(run))
+    state, due, reached = {}, {}, []
+    for number in range(1, 13):
+        adoptions = len(begun)
+        turn(state, 8)
+        carried = state["rest"].get("untried_adoptions", [])
+        assert len(carried) <= 8, carried
+        assert len(begun) == adoptions + 1, "one adoption begun a pass: each outlasts the allowance"
+        for name in begun[adoptions:]:
+            assert number <= due.pop(name, number), f"{name} waited past its place in the list"
+        for place, name in enumerate(carried):
+            due.setdefault(name, number + place + 1)
+        reached += [number] * (not reached and bool(set(beyond) & set(attempted)))
+    assert reached == [4], "the walk passed the run"
+    assert set(beyond) <= set(attempted) and not [name for name, last in due.items() if last <= 12]
+
+
+def test_a_pass_that_looked_at_drives_reports_where_its_seconds_went_and_a_layout_at_rest_nothing(tmp_path):
+    """``stage_sec``: pass totals for diagnosis (selection, verdicts, family observation, settlement, the whole pass)."""
+    root = tmp_path / "data"
+    directory, drive, prune = _layout(root, "direct", "task")
+    write_task_result(root, "task", "completed", ts=OLD, child_drive_root=str(drive))
+    rest: dict = {}
+    moved, walked, rested = (prune(root, retention_days=7, now=NOW, live=lambda _: False, rested={}, rest=rest)
+                             for _pass in range(3))
+    assert moved["pruned"] and not directory.exists()
+    for report in (moved, walked):  # the second pass lists an empty layout and records its rest
+        stages = dict(report["stage_sec"])
+        assert set(stages) == {"select", "verdicts", "observe", "settle", "pass"} and not report["rested"], report
+        assert all(type(seconds) is float and 0 <= seconds == round(seconds, 1) for seconds in stages.values()), stages
+        assert stages.pop("pass") >= max(stages.values()), "a stage is a part of the pass"
+    assert rested["rested"] and "stage_sec" not in rested and "basis" in rest
 
 
 @pytest.mark.parametrize("kind", ["headless", "direct"])
