@@ -908,7 +908,7 @@ def test_d7_held_reply_keeps_its_row_and_native_card_after_restart_at_server_ali
     monkeypatch.setattr(plugin, "_NOT_ACCEPTED_RETRY_SEC", 0.5)
     posts, accepted = _scripted_host(monkeypatch, plugin, ["not_accepted"])
     targets = {"address": "task:first-card", "child": "first-card", "card_message_id": 8}
-    monkeypatch.setattr(plugin, "_reply_target", lambda *_args: dict(targets))
+    monkeypatch.setattr(plugin, "_reply_target", lambda *_args, **_kwargs: dict(targets))
 
     async def scenario():
         async with _CloudServer(first_update_id=10) as server:

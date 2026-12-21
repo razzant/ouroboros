@@ -510,4 +510,5 @@ def _held(found, pid):
     if any(item.get("kind") == "owned_process" and str(item.get("detail") or item.get("pid")) == str(pid)
            for item in found):
         return "live"
-    return "unknown" if any(item.get("detail") == f"launch of process {pid} unobserved" for item in found) else "none"
+    return "unknown" if any(item.get("kind") in {"process_exit_unconfirmed", "process_custody_unreadable"}
+                            and item.get("detail") == f"launch of process {pid} unobserved" for item in found) else "none"

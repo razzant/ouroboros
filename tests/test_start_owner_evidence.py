@@ -907,19 +907,20 @@ def test_live_project_reply_uses_the_read_that_supplied_its_body_and_author(tmp_
     _drain(work.ctx)
     resolve, attempts = chat_chain.resolve_row, []
 
-    def read(root, address, **kwargs):
+    def read(root, address, *, stream="chat"):
         if address == reply["address"]:
-            attempts.append(address)
-            if len(attempts) > 1:
+            attempts.append(stream)
+            if stream == "chat" and attempts.count("chat") > 1:
                 raise StoreError("history unavailable after the first read")
-        return resolve(root, address, **kwargs)
+        return resolve(root, address, stream=stream)
 
     monkeypatch.setattr(chat_chain, "resolve_row", read)
     frame = _one(work.live())
     shown = json.loads(frame.split("context, not the owner's words]\n", 1)[1])
     assert (shown["text"], shown["author"], shown[SOURCE_AVAILABLE]) == (PLAN, "Ouroboros", True)
     assert "author not recorded" not in frame
-    assert attempts == [reply["address"]] and LATER in frame and work.live() == {}
+    # This legacy Reply holds only the short address. Check both streams, without rereading the chat body.
+    assert attempts == ["chat", "progress"] and LATER in frame and work.live() == {}
 
 
 def _told(tmp_path, reply):

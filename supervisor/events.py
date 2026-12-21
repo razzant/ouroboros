@@ -394,6 +394,7 @@ from supervisor.events_task_done import (  # noqa: E402, F401 -- intentional pub
 )
 from supervisor.events_worker_reports import (  # noqa: E402, F401 -- intentional public re-exports
     _handle_acceptance_fence,
+    _handle_chat_row_saved,
     _handle_log_event,
     _handle_mcp_configuration_changed,
     _handle_mcp_signed_in,
@@ -475,6 +476,7 @@ EVENT_HANDLERS = {
     "task_heartbeat": _handle_task_heartbeat,
     "task_dispatch_resolved": _handle_task_dispatch_resolved,
     "task_focus_updated": _handle_task_focus_updated,
+    "chat_row_saved": _handle_chat_row_saved,
     "ui_i18n_updated": _handle_ui_i18n_updated,
     "ui_preferences_changed": _handle_ui_preferences_changed,
     "mcp_signed_in": _handle_mcp_signed_in,

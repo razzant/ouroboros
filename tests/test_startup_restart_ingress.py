@@ -142,6 +142,55 @@ def test_host_service_restart_uses_current_owner_or_preserves_normal_intake(star
             assert expected in ctx.sent[-1][1]
 
 
+@pytest.mark.parametrize('named', [False, True])
+def test_host_service_startup_restart_stamps_pending_command_origin(startup_controls, monkeypatch, named):
+    from ouroboros import dialogue_retry
+    from ouroboros.gateway.host_service import create_host_service_app
+    from supervisor import message_bus, state
+    from tests._dialogue import pin_retry_store, seed_retry_store
+    from tests.test_host_service_api import _seed_token
+
+    obj = startup_controls
+    seed_retry_store(obj.data, monkeypatch)
+    room = 1234  # a connector conversation in the Project numeric range
+    bridge = message_bus.LocalChatBridge()
+    bridge.startup_owner_command = obj.server._startup_owner_command
+    monkeypatch.setattr(message_bus, '_BRIDGE', bridge)
+    monkeypatch.setattr(state, 'load_state', lambda: {'owner_external_id': 17, 'owner_external_chat_id': room})
+    restarted = []
+    monkeypatch.setattr(obj.server, '_perform_owner_restart', lambda *_: (restarted.append(True) or True, 'ok'))
+    events = []
+    monkeypatch.setattr(message_bus, 'publish_event', lambda _kind, event: events.append(event))
+    send = message_bus.send_with_budget
+
+    def hold_reply(*args, **kwargs):
+        with pin_retry_store(obj.data, writer=True):
+            return send(*args, **kwargs)
+
+    monkeypatch.setattr(message_bus, 'send_with_budget', hold_reply)
+    _seed_token(obj.data, permissions=['inject_chat'])
+    app = create_host_service_app(obj.data, bridge_getter=lambda: bridge)
+    payload = {'text': '/restart', 'user_id': 17, 'chat_id': room}  # no optional transport
+    if named:
+        payload['client_message_id'] = 'startup-command'
+    try:
+        with TestClient(app) as client:
+            response = client.post('/chat/inject', headers={'X-Skill-Token': 'token'}, json=payload)
+            assert response.status_code == 202, response.text
+        _join_restarts()
+        assert restarted == [True] and bridge.get_updates(0, timeout=0) == []
+        [event] = [event for event in events if event.get('system_type') == 'command_reply']
+        assert event['role'] == 'system' and event['chat_id'] == room and event['transport'] == {}
+        assert 'row_address' not in event and dialogue_retry.resolve_pending(obj.data, event['pending_row']) is None
+        assert event['source'] == 'skill:test_skill'
+        if named:
+            assert event['origin_message_ref']['client_message_id'] == 'startup-command'
+        else:
+            assert 'origin_message_ref' not in event
+    finally:
+        dialogue_retry.drain()
+
+
 @pytest.mark.parametrize('checkout_ok', [True, False])
 def test_correlated_restart_is_accepted_once_without_holding_ingress_or_claiming_completion(
         startup_controls, monkeypatch, checkout_ok):

@@ -371,7 +371,11 @@ def _send_ctx(root, sends, *, fail=False):
 
     def send(chat_id, text, **_kwargs):
         if fail:
-            raise RuntimeError("chat transport down")
+            from ouroboros.store import StoreError
+
+            refused = StoreError("the answer's room cannot be read now")
+            refused.before_room_send = True  # the sender's proven pre-effect refusal; a raw error is an unknown effect
+            raise refused
         sends.append((chat_id, text))
 
     return SimpleNamespace(DRIVE_ROOT=root, RUNNING={}, send_with_budget=send, append_jsonl=append_jsonl)
@@ -420,7 +424,7 @@ def test_an_unconfirmed_or_uncaptured_send_proves_no_bytes_and_a_replay_captures
     write_task_result(tmp_path, TASK, "completed", chat_id=3, result="answer B")
     event = _answer_event("answer B")
     registry.register_pending_delivery(tmp_path, event)
-    # The send raised: nothing is registered, the answer stays owed, the version unknown.
+    # The send was refused before any effect: nothing is registered, the answer stays owed, the version unknown.
     chat._handle_send_message(dict(event), _send_ctx(tmp_path, [], fail=True))
     assert terminal_answer_receipts(tmp_path, TASK)["state"] == "owed"
     # The send landed but capture failed: retain the exact sent obligation, without proof yet.

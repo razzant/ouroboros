@@ -12,8 +12,11 @@ from collections.abc import Callable
 from hashlib import sha256
 from typing import Any, Dict, Mapping
 
+from ouroboros import chat_chain
 from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
+from ouroboros.chat_chain import resolve_history_row as resolve_history_row
 from ouroboros.chat_uploads import delivery_failures, web_attachment_caption
+from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
 from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
 
@@ -81,9 +84,20 @@ def exact_row_address(address: Any) -> bool:
     return True
 
 
+def _visible_history_row(root, address, *, strict_transient=False):
+    """An exact Reply uses the history resolver and the owner-visible home of an internal progress row."""
+    row, found = (resolve_history_row(root, address, strict_transient=True) if strict_transient
+                  else resolve_history_row(root, address))
+    if found.get("source") == "progress" and found["address"]["chat_id"] <= HIDDEN_CHAT_ID:
+        facts = _strict_room(root, 1, {}, strict_transient=strict_transient)
+        if not facts or history_row_destination(root, row, 1, *facts)["state"] not in {"found", "moved"}:
+            return None, {}  # an internal address alone proves no owner-visible home
+    return row, found
+
+
 def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, visible: bool = False) -> Dict[str, Any]:
-    """One exact read of a Reply target as context, never my human's words. Late results keep a locator;
-    an ordinary selected passage keeps its captured source if the original is now unreadable. ``with_source``, for a
+    """A whole Reply reads either history stream as context, never my human's words. Late results keep a locator;
+    a selected passage reads authored chat or keeps its captured source if now unreadable. ``with_source``, for a
     reader that tells a source it could not read from an empty one: ``source_available``, whether the addressed row
     was read (even empty, or files alone) or a selected passage's captured source rides by value (no such key for a
     late result's locator), and ``AUTHORED_SOURCE`` (``authored_source``) where the text opens with its row's words.
@@ -100,11 +114,16 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, 
     if reference.get("unresolved"):
         return {**base, **citation, **({"source_available": False} if with_source else {})}
     try:
-        from ouroboros import chat_chain
-
-        row, found = chat_chain.resolve_row(drive_root, address) if drive_root is not None else (None, {})
+        resolve = chat_chain.resolve_row if citation else _visible_history_row
+        wanted = address
+        if not citation and (digest := reference.get("row_sha256")):
+            if not isinstance(digest, str) or not digest.startswith(parse_address(address)["row_sha256"]):
+                raise ValueError("Reply source digest disagrees with its address")
+            wanted = address.rsplit("#", 1)[0] + "#" + digest
+        row, found = resolve(drive_root, wanted) if drive_root is not None else (None, {})
+        progress = found.get("source") == "progress"
     except (StoreError, OSError, ValueError, TypeError):
-        row, found = None, {}
+        row, found, progress = None, {}, False
     kind = program_source(row) if row else reference.get("program_source")
     if kind == "late_result":
         return {**base, "program_source": kind}
@@ -127,10 +146,12 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, 
     if display := card_reply_display(drive_root, row):
         return {**base, "author": "System", "text": display, **citation, **read}
     answer = project_answer_text(row) if citation or visible else ""
-    base["author"] = "Ouroboros" if answer else _author(drive_root, row, found.get("seq"))
+    base["author"] = "Ouroboros" if answer else _author(drive_root, row, None if progress else found.get("seq"))
+    if progress:
+        base["row_sha256"] = found["address"]["row_sha256"]
 
     def proof(text):
-        fact = authored_source(drive_root, row, text) if read else {}
+        fact = authored_source(drive_root, row, text) if read and not progress else {}
         if fact and not citation:
             fact[AUTHORED_SOURCE]["author"] = base["author"]
         return fact
@@ -141,8 +162,9 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, 
         return {**base, "text": text, **citation, **({"role": reply_role(row)} if citation else {}),
                 **({"attachments": files} if files else {}), **read, **proof(text)}
     own_reply = row.get("reply_to")
-    text = answer or (quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
-                      else render_row_text(row, model_reply=True))
+    text = answer or (_legacy_progress_text(row) if progress else "") or (
+        quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
+        else render_row_text(row, model_reply=True))
     return {**base, "text": text, **read, **proof(text)}
 
 
@@ -270,7 +292,7 @@ def card_reply_display(root, row: dict) -> str:
     return card["content"] + suffix
 
 
-def projection_fields(row: dict, root=None) -> dict:
+def projection_fields(row: dict, root=None, *, progress: bool = False) -> dict:
     """Live and history fields from the same row. ``client_message_id`` names the submission answered;
     ``row_client_message_id`` names the outgoing row itself (e.g. ``relay:<id>:<task>``).
     Progress merges its frame's meta, including owner correlation, and has no such name."""
@@ -284,7 +306,7 @@ def projection_fields(row: dict, root=None) -> dict:
             and row.get("client_message_id"):
         fields["row_client_message_id"] = str(row["client_message_id"])
     fields["row_address"] = format_address(row_address(row))
-    fields["reply_author_label"], default_author = _reply_author(row)
+    fields["reply_author_label"], default_author = _reply_author(row, role=reply_role(row, progress=progress))
     if default_author:
         fields["reply_author_default"] = True
     if _card_display_only(row, _card_display(root, row)):
@@ -358,7 +380,7 @@ def project_answer_text(row: dict) -> str:
 REPLY_ROLES = ("user", "assistant", "system")
 
 
-def _reply_author(row: dict) -> tuple[str, bool]:
+def _reply_author(row: dict, *, role: str | None = None) -> tuple[str, bool]:
     """A recorded label stays literal. Only the role's own fallback is interface text."""
     from ouroboros.dialogue_provenance import (author_words, declared_author, dialogue_speaker, place_machine_actor,
                                                recorded_speaker_name, row_author, row_provenance)
@@ -370,7 +392,7 @@ def _reply_author(row: dict) -> tuple[str, bool]:
         return row_author(row)["label"], False
     if place_machine_actor(row):
         return dialogue_speaker(row), False
-    role = reply_role(row)
+    role = role or reply_role(row)
     # Older Place replies copied the participant into sender_label. Only user rows
     # identify their speaker by that field. Signed notices were handled above.
     if role == "user":
@@ -380,16 +402,23 @@ def _reply_author(row: dict) -> tuple[str, bool]:
     return ("Ouroboros" if role == "assistant" else "System"), True
 
 
-def reply_role(row: dict) -> str:
+def reply_role(row: dict, *, progress: bool = False) -> str:
     """A Reply's display role, distinct from its author: lifecycle answers are assistant speech; stored receipts stay System."""
     if project_answer_text(row):
         return "assistant"
+    if progress and row.get("role") in REPLY_ROLES:
+        return row["role"]
     return "system" if row.get("role") == "system" else {"in": "user", "out": "assistant"}.get(
-        row.get("direction"), "system")
+        row.get("direction"), "assistant" if progress and not row.get("direction") else "system")
 
 
-def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
-    """The stored row as a Reply quotes it. ``shown``: the words its caller already read of a question card."""
+def _legacy_progress_text(row: dict) -> str:
+    # History displays imported narration from content. A recorded text still owns the newer row's source.
+    return str(row["content"]) if "text" not in row and "content" in row else ""
+
+
+def reference_from_row(row: dict, root=None, *, shown=None, progress: bool = False) -> dict:
+    """The stored row as a Reply quotes it; ``progress`` comes from its physical stream, ``shown`` from a question card."""
     kind = str(row.get("type") or "message")
     # The address still hashes the raw System row of an authored lifecycle answer.
     answer = project_answer_text(row)
@@ -402,15 +431,16 @@ def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
     kind = ("question" if kind == "quiz" else "completion" if kind in
             {"project_completion_summary", "task_summary"} else
             "system" if "system" in (row.get("direction"), row.get("role")) else "message")
-    role = reply_role(row)
+    role = reply_role(row, progress=progress)
     body = card_reply_display(root, row)  # the host's account of a card display, for its preview alone: the row is still its sender's
     from ouroboros.room_membership import reply_target_home
     address = row_address(row)
     failures = delivery_failures(row.get("attachments"))
     program = program_source(row)
     project_notice = bool(project_notice_skill(row))
+    legacy_words = _legacy_progress_text(row) if progress else ""
     preview = (agent_note_text(row) if program in {"agent_note", "late_result"} and not project_notice
-               else body or answer or chose or row.get("text") or row.get("caption"))
+               else body or answer or chose or legacy_words or row.get("text") or row.get("caption"))
     if project_notice:  # the previous kernel can carry this snippet inside its system view
         from ouroboros.host_notice import project_notice_receipt
 
@@ -421,7 +451,7 @@ def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
         shown = drawn_words(preview)  # its card draws Markdown
     quiz = row.get("quiz") if row.get("type") in {"quiz", "quiz_answer"} else None
     label, default_author = ((str(row.get("sender_label") or "You"), not row.get("sender_label"))
-                             if chose else _reply_author(row))
+                             if chose else _reply_author(row, role=role))
     return {"address": format_address(address), "row_sha256": address["row_sha256"], "chat_id": address["chat_id"],
             **({"quiz_id": str(quiz["quiz_id"])} if isinstance(quiz, dict) and quiz.get("quiz_id") else {}),
             **({"program_source": program} if program else {}),
@@ -460,17 +490,15 @@ def resolve_reply(root, address: str, *, strict_transient: bool = False) -> dict
                     "target_home": "work"}
     else:
         try:
-            row, _resolution = resolve_row(root, address)
-            if row is None:
-                row = resolve_progress_row(root, address)
+            row, found = _visible_history_row(root, address, strict_transient=strict_transient)
         except (StoreBusy, StoreMigrating):
             if strict_transient:
                 raise
             row = None
-        except (ValueError, StoreError):
+        except (OSError, ValueError, StoreError):
             row = None
         if row:
-            return reference_from_row(row, root)
+            return reference_from_row(row, root, progress=found.get("source") == "progress")
     return {"address": address, "unresolved": True}
 
 
@@ -662,7 +690,7 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
         return ({**resolved, "work_task_id": resolved.get("task_id", "")}
                 if route_work and address.startswith("task:") else resolved)
     try:
-        row, resolved_at = (resolve_row(root, address) if selected else resolve_history_row(root, address))
+        row, resolved_at = (resolve_row(root, address) if selected else _visible_history_row(root, address))
     except (ValueError, StoreError, OSError) as exc:
         if selected:
             raise ReplyExcerptUnavailable("The quoted message is unavailable. Retry or clear the quote.") from exc
@@ -670,7 +698,7 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
     if not selected:
         if not row:
             return {"address": address, "unresolved": True}
-        return _with_reply_work(root, row, reference_from_row(row, root))
+        return _with_reply_work(root, row, reference_from_row(row, root, progress=resolved_at.get("source") == "progress"))
     if row is None:  # resolve_row checks the room, timestamp and every supplied digest digit
         raise ReplyExcerptUnavailable("The quoted message is unavailable. Retry or clear the quote.")
     if not _quotable(root, row):
@@ -1103,17 +1131,17 @@ def turn_reply_transport(root, task_id: str, *, anchor: bool = True, strict: boo
     end's notice without the anchor, ``anchor`` False), when the owner's Telegram chat began it: an accepted exact
     Reply's address with its strict anchor, as the host accepted it and the turn carries it from its start
     (``TURN_ADDRESS``), so no read of the source row is needed; his late answer to a question there, the bot and
-    chat that answer came from (``late_answer_surface``). A helper inherits its root's surface without the root's
+    chat that answer came from (``late_telegram_surface``). A helper inherits its root's surface without the root's
     anchor. ``{}`` for every other turn: the room's binding, as before.
-    Ordinary host progress checks only live provenance (``live_only``). Unreadable answers ``{}``, or raises for ``strict``."""
+    Ordinary host progress checks only live provenance (``live_only``). If unreadable, return ``{}`` or raise in strict mode."""
     if not root or not task_id:
         return {}
     try:
         task = _turn_task(root, task_id, live_only=live_only)
-        address = reply_transport_from_metadata(root, _turn_metadata(task), anchor=anchor)
+        address = reply_transport_from_metadata(root, _turn_metadata(task), anchor=anchor, strict=strict)
         if not address and (root_id := _subagent_root(task)) and root_id != task_id:
             parent = _turn_task(root, root_id, live_only=live_only)
-            address = reply_transport_from_metadata(root, _turn_metadata(parent), anchor=False)
+            address = reply_transport_from_metadata(root, _turn_metadata(parent), anchor=False, strict=strict)
         return address
     except (OSError, ValueError, TypeError, StoreError):
         if strict:
@@ -1121,11 +1149,14 @@ def turn_reply_transport(root, task_id: str, *, anchor: bool = True, strict: boo
         return {}
 
 
-def reply_transport_from_metadata(root, metadata: dict, *, anchor: bool = True) -> dict:
+def reply_transport_from_metadata(root, metadata: dict, *, anchor: bool = True, strict: bool = False) -> dict:
     """Read the host's per-turn surface by value, separate from the room's binding."""
     carried = metadata.get(TURN_ADDRESS)
     if not (isinstance(carried, dict) and carried.get(ADDRESS) == REPLY_ADDRESS):
-        carried = late_answer_surface(root, metadata.get("late_answer"))
+        from ouroboros.owner_quiz import late_telegram_surface
+
+        surface = late_telegram_surface(root, metadata.get("late_answer"), strict=strict)
+        carried = {**surface, ADDRESS: REPLY_ADDRESS} if surface else {}
     if not (carried.get("kind") == "telegram" and str(carried.get("conversation_id") or "").lstrip("-").isdigit()
             and str(carried.get("bot_id") or "").isdigit()):
         return {}
@@ -1133,21 +1164,6 @@ def reply_transport_from_metadata(root, metadata: dict, *, anchor: bool = True) 
     if anchor and isinstance(carried.get("exact_reply"), dict):
         address["exact_reply"] = dict(carried["exact_reply"])
     return address
-
-
-def late_answer_surface(root, late) -> dict:
-    """The Telegram bot and chat the owner's late answer came from, as its question's record keeps it
-    (``answer_surface``, written with the answer the bundled bridge relayed), marked ``reply``, without an anchor;
-    ``{}`` for an answer from anywhere else, and for one recorded before the record kept its surface."""
-    from ouroboros.owner_quiz import accepted_telegram_surface, late_answer_ref, resolved_late_quiz
-
-    ref = late_answer_ref(late)
-    try:
-        block = resolved_late_quiz(root, ref) if ref else {}
-    except (OSError, ValueError, TypeError, StoreError):
-        return {}
-    surface = accepted_telegram_surface(block)
-    return {**surface, ADDRESS: REPLY_ADDRESS} if surface else {}
 
 
 def program_turn(root, task_id: str, *, live_only: bool = False, root_task_id: str = "") -> bool:
@@ -1174,18 +1190,20 @@ def delivery_transport(root, bound: dict, task_id) -> dict:
     return turn_reply_transport(root, str(task_id or "")) or bound
 
 
-def answer_reference(root, meta: dict, task_id: str, *, is_progress: bool, chat_id=1, display_row=None) -> None:
+def answer_reference(root, meta: dict, task_id: str, *, is_progress: bool, chat_id=1, display_row=None,
+                     strict_transport: bool = False) -> None:
     """The send seam's quote and address for one answer of ``task_id`` (``meta``, set only where absent): it quotes
     the owner message that began its turn (``origin_reply``, best effort), and answers where that turn's own address
     says (``turn_reply_transport``), its own row read or not. A row naming another source keeps the quote it names and
-    the room's binding; a host receipt names its address itself (``host_operation_reply_kwargs``). Progress gets
-    its address separately, without an anchor."""
+    the room's binding; a host receipt names its address itself (``host_operation_reply_kwargs``). A required
+    answer resolving its own address defers if the record is unreadable; progress gets its address separately."""
     if is_progress:
         return
     explicit = "reply_to" in meta
     if not explicit and (reply := origin_reply(root, task_id, meta, chat_id=chat_id, display_row=display_row)):
         meta.update(reply_to=reply, origin_reply=True)
-    if (not explicit or not meta["reply_to"]) and (exact := turn_reply_transport(root, task_id)):
+    if (not explicit or not meta["reply_to"]) and (exact := turn_reply_transport(
+            root, task_id, strict=strict_transport and "transport" not in meta)):
         meta.setdefault("transport", exact)
     elif ((row := _origin_row(root, task_id, meta if meta.get("origin_message_ref") else None))
           and telegram_chat_row(row.get("source"), row.get("chat_id"), row.get("client_message_id"))
@@ -1283,39 +1301,6 @@ def resolve_progress_row(root, address):
 
     A missing or ambiguous row answers None, as a chat row that does not resolve does."""
     return resolve_row(root, address, stream="progress")[0]
-
-
-def resolve_history_row(root, address):
-    """Exact navigation reads BOTH typed sources; ingress's unresolved preview is not a verdict.
-
-    A readable match survives the other source's import/failure. Only two complete readable
-    misses prove absence; conflicting matches and an ambiguous prefix remain ambiguous. A
-    same-time different row beside unreadable lines proves nothing here, though generic
-    ``resolve_row`` callers keep that ``row_mismatch`` and its candidates.
-    """
-    from ouroboros import dialogue_positions as dp
-    from ouroboros.chat_chain import source_row_id
-    from ouroboros.store import StoreMigrating
-
-    matches, states, errors = {}, set(), []
-    for source in ("chat", "progress"):
-        try:
-            row, resolution = resolve_row(root, address, stream=source)
-            gap = resolution["status"] == "row_mismatch" and dp.skipped_between(root, source)
-            states.add("row_unreadable" if gap else resolution["status"])
-            if row is not None:
-                matches.setdefault(source_row_id(row), (row, {**resolution, "source": source}))
-        except (OSError, StoreError) as exc:
-            errors.append(exc)
-    if len(matches) > 1 or "row_ambiguous" in states:
-        return None, {"state": "ambiguous"}
-    if matches:
-        return next(iter(matches.values()))
-    if errors or "row_unreadable" in states:
-        if errors and all(isinstance(exc, StoreMigrating) for exc in errors) and "row_unreadable" not in states:
-            raise StoreMigrating("Dialogue history is still importing")
-        raise StoreError("Dialogue history source unavailable")
-    return None, {"state": "absent"}
 
 
 def question_key(row) -> tuple | None:
@@ -1534,7 +1519,7 @@ def question_quote(root, chat_id, row, cache=None, *, typed=None) -> dict:
     return dict(cache[key])
 
 
-def _strict_room(root, chat_id, cache):
+def _strict_room(root, chat_id, cache, *, strict_transient=False):
     """``(project ids, source refs, rooms)`` of room ``chat_id`` as the quote's press reads them (the exact read's
     strict authority, ``gateway.history._project_history_context``), read once per ``cache``: the registry once, lent
     to the room rule and to the homes it checks; None while that authority cannot be read."""
@@ -1549,7 +1534,9 @@ def _strict_room(root, chat_id, cache):
             projects = {row["chat_id"] for row in rows}
             refs = source_refs_for_project(root, chat_id, bindings=rooms.bindings) if chat_id in projects else []
             cache[("strict_room", chat_id)] = projects, refs, rooms
-        except (OSError, ValueError, TypeError, KeyError, StoreError):
+        except (OSError, ValueError, TypeError, KeyError, StoreError) as exc:
+            if strict_transient and isinstance(exc, (StoreBusy, StoreMigrating)):
+                raise
             cache[("strict_room", chat_id)] = None
     return cache[("strict_room", chat_id)]
 

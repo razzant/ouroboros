@@ -2,7 +2,8 @@
 import { foldWaitRow } from './task_checkpoints.js';
 import { tx } from './i18n.js';
 import { childLineCause, noticeCardWords } from './log_events.js';
-import { compareHistoryPosition } from './chat_timeline_order.js';
+import { compareHistoryPosition, compareTimelineOrder, timelineTime } from './chat_timeline_order.js';
+import { heldWithin } from './selection_lifecycle.js';
 export { compareHistoryPosition } from './chat_timeline_order.js';
 
 export function historyRowIds(row) {
@@ -118,18 +119,27 @@ export function matchesHistoryBubble(node, opts, legacyKey, chatId) {
     const address = opts.reply?.row_address;
     if (data.rowAddress && address && data.rowAddress !== address) return false;
     if (opts.originId && data.originId === opts.originId) return true;
+    // A row shown before its write joins history only by its receipt's exact identity (chat_row_receipts.js).
+    if (data.pendingRow || conflictsStoredIdentity(data, opts.historyId)) return false;
     if (!opts.clientMessageId) return !data.historyId && data.messageKey === legacyKey;
     if (opts.originProjected || data.originProjected || data.clientMessageId !== opts.clientMessageId) return false;
-    if (data.historyId && data.historyId !== opts.historyId) return false;
     if (data.rowAddress && address) return true;
     return ownerRowRoom({ row_address: data.rowAddress }, data.ownerChatId ?? chatId) === ownerRowRoom(opts.reply, chatId);
 }
 
-/** Saved openings keep their own placement key; the old key is only for echo correlation. */
+/** A live frame of a row the host has yet to write: its key (`pending:…`, never an address) until a receipt names the row. */
+export const pendingRowKey = row => (!row?.row_address && typeof row?.pending_row === 'string' ? row.pending_row : '');
+
+/** Saved openings keep their own placement key; the old key is only for echo correlation. Same words of one task are
+ * two rows when the host names two (an address, or a row yet to be written), System's included. */
 export function messagePlacementKey(opts, legacyKey) {
     if (opts.historyId) return `history:${opts.historyId}`;
     if (opts.originId) return `origin|${opts.originId}`;
-    const address = ['user', 'assistant'].includes(opts.reply?.role) && opts.reply.row_address;
+    const pending = pendingRowKey(opts.reply);
+    if (pending) return `pending|${pending}`;
+    const address = ['user', 'assistant', 'system'].includes(opts.reply?.role) && opts.reply.row_address;
+    const stored = opts.reply?.stored_history_id;
+    if (address && stored) return `stored|${stored}|${rowAddressStem(address)}`;
     return address ? `row|${address}` : legacyKey;
 }
 
@@ -240,21 +250,31 @@ export function versionBubble(bubbles, row, keys) {
 }
 
 const storedAt = (nodes, stored, stem) => stored && stem && nodes().find(({ dataset }) =>
-    (dataset.storedHistoryId || dataset.historyId) === stored && rowAddressStem(dataset.rowAddress) === stem);
+    (dataset.storedHistoryId || dataset.historyId) === stored && !conflictsStoredIdentity(dataset, stored)
+    && rowAddressStem(dataset.rowAddress) === stem);
+
+function bubbleAtAddress(bubbles, address, id, admit = () => true) {
+    const matches = bubbles().filter(node => node.dataset.rowAddress === address
+        && !conflictsStoredIdentity(node.dataset, id) && admit(node.dataset));
+    return matches.length === 1 ? matches[0] : null;
+}
 
 /** Physical evidence only: legacy text equality can reuse a node but cannot settle a send. */
 export function addressedBubble(bubbles, row, keys) {
+    // A row yet to be written is its own node until its receipt; never another by words or time.
+    const pending = pendingRowKey(row);
+    if (pending) return bubbles().find(({ dataset }) => dataset.pendingRow === pending) || null;
     const version = versionBubble(bubbles, row, keys);
     if (version) return version;
     const address = row?.row_address;
     const stored = row?.stored_history_id;
-    return ((!keys || keys.stored.has(stored)) && storedAt(bubbles, stored, rowAddressStem(address)))
-        || (address && (!keys || keys.address.has(address)) && bubbles().find(({ dataset }) => dataset.rowAddress === address));
+    return ((!keys || keys.stored.has(stored) || keys.history.has(stored)) && storedAt(bubbles, stored, rowAddressStem(address)))
+        || (address && (!keys || keys.address.has(address)) && bubbleAtAddress(bubbles, address, stored));
 }
 
 export function priorHistoryBubble(bubbles, opts, keys, legacyKey, chatId) {
     const stored = opts.historyId, stem = rowAddressStem(opts.reply?.row_address);
-    if (stored && stem && !opts.originProjected && (!keys || keys.stored.has(stored))) {
+    if (stored && stem && !opts.originProjected && (!keys || keys.stored.has(stored) || keys.history.has(stored))) {
         const exact = storedAt(bubbles, stored, stem);
         if (exact) return exact;
     }
@@ -265,10 +285,10 @@ export function priorHistoryBubble(bubbles, opts, keys, legacyKey, chatId) {
     }
     const version = versionBubble(bubbles, opts.reply, keys);
     if (version) return version;
-    // A row's address is its identity whatever its words: a host notice corrected before its first read keeps one node.
+    // A unique address still joins a live bubble whose producer supplied no conflicting physical identity.
     const address = ['assistant', 'system'].includes(opts.reply?.role) && !opts.originProjected && opts.reply.row_address;
     if (address && (!keys || keys.address.has(address))) {
-        const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.rowAddress === address);
+        const exact = bubbleAtAddress(bubbles, address, stored, data => !data.originProjected);
         if (exact) return exact;
     }
     const mounted = !keys || keys.client.has(opts.clientMessageId)
@@ -286,12 +306,14 @@ export function livePriorBubble(bubbles, opts, keys, legacyKey, chatId) {
         if (exact) return exact;
     }
     const row = opts.reply;
-    const address = ['user', 'assistant'].includes(row?.role) ? row.row_address : '';
+    // Another address is another row of the same words, System's too, even at one time; a revision keeps its node only
+    // by its stored id and stem (`addressedBubble`).
+    const address = ['user', 'assistant', 'system'].includes(row?.role) ? row.row_address : '';
     const room = ownerRowRoom(row, chatId);
     const physical = addressedBubble(bubbles, row, keys);
-    if (physical || (keys && !address && !keys.legacy.has(legacyKey))) return physical || null;
+    if (physical || pendingRowKey(row) || (keys && !address && !keys.legacy.has(legacyKey))) return physical || null;
     return bubbles().find(({ dataset: data }) => {
-        if (address && data.rowAddress) return false;
+        if (address && data.rowAddress || data.pendingRow || conflictsStoredIdentity(data, row?.stored_history_id)) return false;
         if (data.messageKey !== legacyKey) return false;
         if (row?.role !== 'user') return !data.originProjected;
         if (data.originProjected && (address || data.rowAddress)) return false;
@@ -380,6 +402,7 @@ export function timelineReadFields(summary, previous = {}) {
         read.hostProjection = incoming && kept && sameHostProjection(incoming, kept) ? kept : incoming;
     }
     if (summary.bodyFormat || previous.bodyFormat) read.bodyFormat = summary.bodyFormat;
+    if (summary.replyWords !== undefined || previous.replyWords !== undefined) read.replyWords = summary.replyWords;
     if (!stated) return previous.fullOutput ? { ...read, fullOutput: '', outputPreview: '' } : read;
     if (summary.fullOutput) return { ...read, fullOutput: summary.fullOutput, outputPreview: summary.outputPreview || '' };
     const fullOutput = previous.fullOutput || '', outputPreview = previous.outputPreview || '';
@@ -523,6 +546,97 @@ export function clearAnchoredCardRows(records, keepAddress = '') {
     return affected;
 }
 
+export function conflictsStoredIdentity(item, id, includeLocator = true) {
+    return id && ((item.historyId && item.historyId !== id) || (includeLocator && item.sourceHistoryId && item.sourceHistoryId !== id)
+        || (item.storedHistoryId && item.storedHistoryId !== id));
+}
+
+// A page locator may precede the current revision or come from a projection without a Reply address.
+const conflictsTimelineIdentity = (item, id) => conflictsStoredIdentity(item, id,
+    Boolean(item.replyAddress) && item.sourceHistoryRevision === item.cardRowRevision);
+
+/** An evolving line may remember where an older revision was read. Its current words must still belong to that id. */
+export function matchesTimelineStoredRow(item, id, stem) {
+    return Boolean(id && stem && rowAddressStem(item.replyAddress) === stem && !conflictsTimelineIdentity(item, id)
+        && (item.historyId === id || item.storedHistoryId === id
+            || item.sourceHistoryId === id && item.sourceHistoryRevision === item.cardRowRevision));
+}
+
+const sourceOrder = (incoming, current) => compareTimelineOrder(timelineTime(incoming), timelineTime(current));
+const addressedSystemRow = item => item?.replyRole === 'system' && (item.replyAddress || item.sourceHistoryId);
+const pendingCardEdits = new WeakMap();
+
+/** Keep only the newest unseen edit of a saved, unnumbered System slot. A later live or replayed row can supersede it. */
+export function rememberPendingCardEdit(record, item, summary, rawTs) {
+    if (!summary.pendingRow || summary.replyAddress || summary.replyRole !== 'system' || !addressedSystemRow(item)
+        || Number.isSafeInteger(item.cardRowRevision) || Number.isSafeInteger(summary.cardRowRevision)
+        || !(sourceOrder(rawTs, item.sourceTs) > 0)) return;
+    const edits = pendingCardEdits.get(record) || new Map();
+    const slot = item.dedupeKey, prior = edits.get(slot);
+    if (!prior || sourceOrder(rawTs, prior.ts) > 0) edits.set(slot, { key: summary.pendingRow, ts: rawTs });
+    pendingCardEdits.set(record, edits);
+}
+
+/** Pending keys live with the slot, not its DOM node: a pinned predecessor may leave the slot before confirmation. */
+export function waitingCardEdits(record) {
+    const edits = pendingCardEdits.get(record), keys = new Set();
+    if (!edits?.size) return keys;
+    const current = new Map(record.items.map(item => [item.dedupeKey, item]));
+    for (const [slot, { key, ts }] of edits) {
+        const item = current.get(slot);
+        if (addressedSystemRow(item) && !Number.isSafeInteger(item.cardRowRevision) && sourceOrder(ts, item.sourceTs) > 0) keys.add(key);
+        else edits.delete(slot);
+    }
+    return keys;
+}
+
+/** Whether a live card row must leave its current content in place, including when that row has an exact anchor. */
+export function blocksLiveCardRowReplacement(item, summary, rawTs) {
+    const revision = summary.cardRowRevision;
+    if (Number.isSafeInteger(item.cardRowRevision)) return !Number.isSafeInteger(revision) || revision <= item.cardRowRevision;
+    if (Number.isSafeInteger(revision) || !addressedSystemRow(item)) return false;
+    const id = summary.storedHistoryId, stem = rowAddressStem(summary.replyAddress);
+    return !id || !stem || !(sourceOrder(rawTs, item.sourceTs) > 0) || matchesTimelineStoredRow(item, id, stem);
+}
+
+/** Address equality alone is weaker than physical identity: two imported rows may share a short address. */
+export function findTimelineSource(items, { replyAddress: address, storedHistoryId: id, pendingRow: pending }) {
+    if (!address && !pending) return null;
+    const stem = rowAddressStem(address);
+    let atAddress = null, ambiguous = false;
+    for (const item of items) {
+        if (conflictsStoredIdentity(item, id)) continue;
+        if (pending && pending === item.pendingRow) return item;
+        if (!address || !item.replyAddress) continue;
+        if (matchesTimelineStoredRow(item, id, stem)) return item;
+        // A held frame without a receipt cannot borrow a saved row's identity.
+        if (item.replyAddress === address && (!id || !(item.historyId || item.sourceHistoryId || item.storedHistoryId))
+            && (!pending || id && !item.pendingRow)) {
+            if (atAddress) ambiguous = true; else atAddress = item;
+        }
+    }
+    return ambiguous ? null : atAddress;
+}
+
+const sameTimelineField = (item, key, value) => key === 'historyPosition' || key === 'evidenceRef'
+    ? JSON.stringify(item[key]) === JSON.stringify(value) : item[key] === value;
+
+function adoptTimelineHistory(record, item, summary, row, ts, key, occurrence) {
+    const author = summary.replyAuthorLabel?.trim() ? summary : item;
+    const reply = summary.replyAddress ? { replyAddress: summary.replyAddress, replyRole: summary.replyRole,
+        replyAuthorLabel: author.replyAuthorLabel, replyAuthorDefault: author.replyAuthorDefault } : {};
+    const update = { historyId: String(row.history_id), historyPosition: row.history_position ?? item.historyPosition,
+        sourceTs: row.ts || item.sourceTs, ts: ts || item.ts, dedupeKey: key, ...occurrence, count: 1, ...reply,
+        headline: summary.headline || item.headline, fullHeadline: summary.fullHeadline || summary.headline || item.fullHeadline,
+        body: summary.body || '', fullBody: summary.fullBody || summary.body || '', phase: summary.phase || item.phase,
+        evidenceRef: summary.evidenceRef || item.evidenceRef, ...timelineReadFields(summary, item) };
+    if (Object.entries(update).every(([k, value]) => sameTimelineField(item, k, value))) return false;
+    const moved = !sameTimelineField(item, 'historyPosition', update.historyPosition) || item.sourceTs !== update.sourceTs;
+    Object.assign(item, update);
+    if (moved) sortBySource(record);
+    return true;
+}
+
 export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor = null, anchoredRecords = null } = {}) {
     if (summary.visible === false || !(summary.headline || summary.body)) return false;
     const identity = String(row?.history_id || '');
@@ -557,9 +671,13 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
     const source = { sourceHistoryId: identity, sourceHistoryRevision: summary.cardRowRevision,
         historyPosition: row.history_position };
     let item = record.items.find((entry) => entry.dedupeKey === key);
-    if (!item && !evolving) {
-        item = record.items.find((entry) => !entry.historyId
-            && (entry.occurrenceKey ?? entry.dedupeKey) === summary.dedupeKey && entry.sourceTs === row.ts);
+    if (!evolving) {
+        item ||= findTimelineSource(record.items, { replyAddress: summary.replyAddress, storedHistoryId: identity })
+            // Older live rows lack any locator. This compatibility path never claims a named row by words and time.
+            || record.items.find((entry) => !entry.historyId && !entry.sourceHistoryId && !entry.storedHistoryId
+                && !entry.pendingRow && !entry.replyAddress && (entry.occurrenceKey ?? entry.dedupeKey) === summary.dedupeKey
+                && entry.sourceTs === row.ts);
+        if (item) return adoptTimelineHistory(record, item, summary, row, ts, key, occurrence);
     }
     let anchoredCardRow = '';
     if (item && evolving) {
@@ -567,22 +685,25 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
         // fallback can yield to its canonical current row without rolling back
         // content, while stale sources cannot redirect an already newer locator.
         const existingPosition = item.historyPosition;
-        const incomingTime = Date.parse(row.ts), existingTime = Date.parse(item.sourceTs || '');
+        const order = sourceOrder(row.ts, item.sourceTs);
         let rejected = false;
         let carryReport = false;
         let adoptAddress = false;
         let keepAddress = false;
+        const sameSource = matchesTimelineStoredRow(item, identity, rowAddressStem(summary.replyAddress))
+            || !item.replyAddress && item.storedHistoryId === identity && !conflictsTimelineIdentity(item, identity);
         if (Number.isSafeInteger(item.cardRowRevision)) {
             // Only a newer revision of this merge's review can enrich an equal receipt revision.
             const newerReview = summary.cardReview?.record_id && Number.isSafeInteger(summary.cardReview.revision)
                 && (!item.cardReview || summary.cardReview.record_id === item.cardReview.record_id
                     && summary.cardReview.revision > item.cardReview.revision);
-            adoptAddress = !newerReview && adoptsCardRowAddress(item, summary);
+            adoptAddress = !newerReview && (adoptsCardRowAddress(item, summary) || isCardRow && sameSource
+                && !item.replyAddress && hasHostRowAddress(summary.replyAddress) && summary.cardRowRevision === item.cardRowRevision);
             keepAddress = Boolean(newerReview && sameSystemCardRowRevision(item, summary)
                 && hasHostRowAddress(item.replyAddress) && !hasHostRowAddress(summary.replyAddress));
             if (!Number.isSafeInteger(summary.cardRowRevision) || summary.cardRowRevision < item.cardRowRevision
                 || summary.cardRowRevision === item.cardRowRevision && !newerReview && !adoptAddress) rejected = true;
-        } else if (!(outcome && summary.currentOutcome) && !Number.isSafeInteger(summary.cardRowRevision) && (incomingTime < existingTime || incomingTime === existingTime
+        } else if (!(outcome && summary.currentOutcome) && !Number.isSafeInteger(summary.cardRowRevision) && (order < 0 || order === 0
                 && compareHistoryPosition(row.history_position, existingPosition) < 0)) {
             // An older row still brings the report a newer frame of the outcome alone never carried: the line takes
             // the report and keeps its newer cause (without a report its body and fullBody are that cause's words).
@@ -602,16 +723,27 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
             item = null;
         }
         if (item) {
-            const sameAddressedSource = Boolean(item.sourceHistoryId !== identity
-                && sameSystemCardRowRevision(item, summary)
-                && hasHostRowAddress(item.replyAddress) && summary.replyAddress === item.replyAddress);
-            const adoptedSource = !item.sourceHistoryId || adoptAddress || sameAddressedSource
-                || Number.isSafeInteger(summary.cardRowRevision)
+            const sameAddressedRow = hasHostRowAddress(item.replyAddress) && summary.replyAddress === item.replyAddress
+                && (sameSystemCardRowRevision(item, summary) || sameSource && summary.cardRowRevision === item.cardRowRevision);
+            // A rejected content update can fill a locator without changing the displayed words or address.
+            const sourceFits = !rejected || (isCardRow
+                ? (!item.replyAddress || sameAddressedRow) && !conflictsTimelineIdentity(item, identity)
+                : !conflictsStoredIdentity(item, identity));
+            const sourceAdvanced = Number.isSafeInteger(summary.cardRowRevision)
                 && (!Number.isSafeInteger(item.sourceHistoryRevision) || summary.cardRowRevision > item.sourceHistoryRevision);
+            const adoptedSource = sourceFits && (!item.sourceHistoryId || adoptAddress || sourceAdvanced
+                || sameAddressedRow && item.sourceHistoryId !== identity);
             if (adoptedSource && !keepAddress) Object.assign(item, source);
             if (adoptAddress) {
                 item.replyAddress = summary.replyAddress;
                 item.replyRole = summary.replyRole;
+                item.replyWords = summary.replyWords;
+                if (!sameSource || summary.replyAuthorLabel?.trim()) {
+                    item.replyAuthorLabel = summary.replyAuthorLabel;
+                    item.replyAuthorDefault = summary.replyAuthorDefault;
+                }
+                // A logical slot may take a canonical revision without confirming which pending write it came from.
+                if (!sameSource) { item.pendingRow = undefined; item.storedHistoryId = undefined; }
                 return true;
             }
             if (rejected) return adoptedSource;
@@ -620,10 +752,15 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
                     { ...item, childCause: summary.childCause, fullOutput: summary.fullOutput, outputPreview: summary.outputPreview }));
                 return true;
             }
+            const keepSource = keepAddress || sameSource;
+            const author = (keepAddress || (sameSource && !summary.replyAuthorLabel?.trim())) ? item : summary;
             const update = { headline: summary.headline || item.headline,
                 cardRowRevision: summary.cardRowRevision,
                 replyAddress: keepAddress ? item.replyAddress : summary.replyAddress,
                 replyRole: keepAddress ? item.replyRole : summary.replyRole,
+                replyAuthorLabel: author.replyAuthorLabel, replyAuthorDefault: author.replyAuthorDefault,
+                pendingRow: keepSource ? item.pendingRow : undefined,
+                storedHistoryId: keepSource ? item.storedHistoryId : undefined,
                 cardReview: summary.cardReview || null, evidenceRef: summary.evidenceRef || null,
                 fullHeadline: summary.fullHeadline || summary.headline || item.fullHeadline,
                 body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
@@ -631,48 +768,28 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
                 phase: summary.phase || item.phase,
                 sourceTs: keepAddress ? (item.sourceTs || row.ts) : (row.ts || item.sourceTs),
                 ts: keepAddress ? (item.ts || ts) : ts, ...(keepAddress ? {} : source) };
-            if (Object.entries(update).every(([k, value]) => k === 'historyPosition'
-                ? JSON.stringify(item[k]) === JSON.stringify(value) : item[k] === value)) return adoptedSource;
+            if (Object.entries(update).every(([k, value]) => sameTimelineField(item, k, value))) return adoptedSource;
             Object.assign(item, update);
             return true;
         }
     }
-    if (item?.historyId === identity) return false;
-    if (item) {
-        item.historyId = identity;
-        item.historyPosition = row.history_position;
-        item.dedupeKey = key;
-        Object.assign(item, occurrence);
-        item.count = 1;
-        if (summary.hostProjection && !item.hostProjection) Object.assign(item, timelineReadFields(summary, item));
-        if (summary.evidenceRef && !item.evidenceRef) item.evidenceRef = summary.evidenceRef;
-        if (summary.replyAddress) {
-            item.replyAddress = summary.replyAddress;
-            item.replyRole = summary.replyRole;
-        }
-        sortBySource(record);
-    } else {
-        if (anchoredCardRow) anchoredRecords?.add(record);
-        record.items.push({
-            cardRowRevision: summary.cardRowRevision,
-            replyAddress: summary.replyAddress,
-            replyRole: summary.replyRole,
-            cardReview: summary.cardReview || null,
-            phase: summary.phase || 'working', headline: summary.headline || tx('Update', '', { passive: true }),
-            fullHeadline: summary.fullHeadline || summary.headline || tx('Update', '', { passive: true }),
-            body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
-            ...timelineReadFields(summary),
-            evidenceRef: summary.evidenceRef || null,
-            ts: ts || '', sourceTs: row.ts || '', count: 1,
-            dedupeKey: key, ...activity, ...occurrence,
-            ...(anchoredCardRow ? { anchoredCardRow } : {}),
-            ...(evolving ? source : { historyId: identity, historyPosition: row.history_position }),
-            lineKey: anchoredCardRow ? `anchored-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`
-                : evolving && !isCardRow ? `terminal-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
-                : `history-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`,
-        });
-        placeLastBySource(record);
-    }
+    if (anchoredCardRow) anchoredRecords?.add(record);
+    record.items.push({
+        cardRowRevision: summary.cardRowRevision, replyAddress: summary.replyAddress, replyRole: summary.replyRole,
+        replyAuthorLabel: summary.replyAuthorLabel, replyAuthorDefault: summary.replyAuthorDefault,
+        cardReview: summary.cardReview || null,
+        phase: summary.phase || 'working', headline: summary.headline || tx('Update', '', { passive: true }),
+        fullHeadline: summary.fullHeadline || summary.headline || tx('Update', '', { passive: true }),
+        body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
+        ...timelineReadFields(summary), evidenceRef: summary.evidenceRef || null,
+        ts: ts || '', sourceTs: row.ts || '', count: 1, dedupeKey: key, ...activity, ...occurrence,
+        ...(anchoredCardRow ? { anchoredCardRow } : {}),
+        ...(evolving ? source : { historyId: identity, historyPosition: row.history_position }),
+        lineKey: anchoredCardRow ? `anchored-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`
+            : evolving && !isCardRow ? `terminal-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
+            : `history-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`,
+    });
+    placeLastBySource(record);
     return true;
 }
 
@@ -680,7 +797,7 @@ const sourceTimes = new WeakMap();
 function sourceTime(item) {
     const raw = item.sourceTs || '', cached = sourceTimes.get(item);
     if (cached?.raw === raw) return cached.time;
-    const time = Date.parse(raw);
+    const time = timelineTime(raw);
     if (typeof raw === 'string' && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) sourceTimes.set(item, { raw, time });
     return time;
 }
@@ -693,13 +810,14 @@ function placeLastBySource(record) {
     const last = items[end], time = sourceTime(last);
     const compareTie = (a, b) => Number.isSafeInteger(a.historyPosition?.offset)
         && Number.isSafeInteger(b.historyPosition?.offset) ? compareHistoryPosition(a.historyPosition, b.historyPosition) : NaN;
-    if (!Number.isFinite(time)) return sortBySource(record);
-    let before = end, priorTime = -Infinity;
+    if (!Number.isFinite(time.ts)) return sortBySource(record);
+    let before = end, priorTime;
     for (let i = 0; i < end; i += 1) {
         const at = sourceTime(items[i]);
-        if (!Number.isFinite(at) || at < priorTime || (at === priorTime && !(compareTie(items[i - 1], items[i]) <= 0)))
+        const priorOrder = priorTime ? compareTimelineOrder(at, priorTime) : 1;
+        if (!Number.isFinite(at.ts) || priorOrder < 0 || (priorOrder === 0 && !(compareTie(items[i - 1], items[i]) <= 0)))
             return sortBySource(record);
-        const order = at - time || compareTie(items[i], last);
+        const order = compareTimelineOrder(at, time) || compareTie(items[i], last);
         if (Number.isNaN(order)) return sortBySource(record);
         if (order > 0 && before === end) before = i;
         priorTime = at;
@@ -708,11 +826,8 @@ function placeLastBySource(record) {
 }
 
 export function sortBySource(record) {
-    record.items.sort((a, b) => {
-        const first = sourceTime(a), second = sourceTime(b);
-        return (Number.isFinite(first) && Number.isFinite(second) ? first - second : 0)
-            || compareHistoryPosition(a.historyPosition, b.historyPosition);
-    });
+    record.items.sort((a, b) => compareTimelineOrder(sourceTime(a), sourceTime(b))
+        || compareHistoryPosition(a.historyPosition, b.historyPosition));
 }
 
 /** Each mounted node a released id removes, as [id, node]: the rows it renders
@@ -749,7 +864,7 @@ export function retireHistoryNodes(ids, { byId, due, held }, pending, seen, { re
             }
             if (node.dataset.letterPart) seen.delete(node.dataset.messageKey);
             release(node);
-            if (wrapper && wrapper !== node && !wrapper.querySelector('.chat-gallery-item, .chat-file-item, .chat-quiz-card')) {
+            if (wrapper?.isConnected && wrapper !== node && !wrapper.querySelector('.chat-gallery-item, .chat-file-item, .chat-quiz-card')) {
                 release(wrapper);
             }
         }
@@ -771,17 +886,20 @@ export function retireHistoryNodes(ids, { byId, due, held }, pending, seen, { re
     return released;
 }
 
-/** A page can leave the rendered window only outside reading, focus and selection. */
-export function historyNodeIsProtected(node, viewport, selection = globalThis.getSelection?.()) {
+/** An exact node's gesture or portalled menu holds it. A room's range still holds its nodes while WebKit is inert. */
+export function historyNodeIsHeld(node, selection = node?.ownerDocument?.getSelection?.() ?? globalThis.getSelection?.(), retained) {
     if (!node?.isConnected) return false;
+    const { rowHeld, rowMenuOpen, rowPress, rowSwipe } = node.dataset || {};
+    if (rowHeld === '1' || rowMenuOpen === '1' || rowPress === 'hold' || rowPress === 'lift' || rowSwipe === 'drag') return true;
     const active = node.ownerDocument?.activeElement;
     if (active && node.contains(active)) return true;
-    if (selection && !selection.isCollapsed) {
-        for (let index = 0; index < selection.rangeCount; index += 1) {
-            try { if (selection.getRangeAt(index).intersectsNode(node)) return true; } catch {}
-        }
-    }
-    return historyNodeOnScreen(node, viewport);
+    const live = selection?.isCollapsed ? null : selection;
+    return Boolean((live?.rangeCount || retained?.length) && heldWithin(node, { selection: live }, retained));
+}
+
+/** A page can leave the rendered window only outside reading and held interactions. */
+export function historyNodeIsProtected(node, viewport, selection = globalThis.getSelection?.()) {
+    return historyNodeIsHeld(node, selection) || historyNodeOnScreen(node, viewport);
 }
 
 /** A rendered node intersecting the feed's viewport (or a band of it); a collapsed one has no boxes. A row asleep

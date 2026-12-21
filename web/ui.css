@@ -1081,6 +1081,7 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      popover: one backed material on the float shadow, placed by ui_interactions.js and mounted outside clipping. A role
      chooses its layout, never its paint; a menu's row keeps only its domain's meaning (danger); a note says in meta words
      what a row cannot do or why, its words as wide as a row's unless its menu keeps it to the rows' width.
+   - .chat-row-menu — the row's menu shell takes keyboard focus while all its commands are waiting.
    - .ui-modal-backdrop .ui-modal .ui-modal-head .ui-modal-body .ui-modal-actions — the shared dialog
      (confirm_dialog.js and the dialogs drawn on these classes): one veil, one backed box clear of the bars, a head, a
      scrolling body and a foot that is a primary slot. A dialog's own class sets its width and its body (the secret
@@ -2212,6 +2213,9 @@ html[data-layout="stack"] { --search-h: 44px; }
     min-width: min(160px, var(--ui-popup-max-width));
     padding: var(--space-1);
 }
+/* A row menu with only an unavailable Reply still takes focus so Escape and Tab can act. */
+.ui-popup.chat-row-menu:focus { outline: none; }
+.ui-popup.chat-row-menu:not([data-pointer-focus]):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .ui-popup [role^="menuitem"] {
     flex: 0 0 auto;
     width: 100%;

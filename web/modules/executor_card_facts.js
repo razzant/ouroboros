@@ -276,7 +276,8 @@ export function requestedFact(selected, chip, lineModel, execution) {
 
 /** A parent-addressed admission refusal (`subagent_admission_notice`) is a row of its parent naming its own refused
  *  request: gateway/history.py keeps it a separate request, so none of its lineage or selection reaches a card's
- *  identity, and an admitted child under the same id stays as it is. */
+ *  identity, and an admitted child under the same id stays as it is. Its own publication and words survive the
+ *  projection; the refusal key is a compatibility key for the timeline when no physical identity is available. */
 export function admissionRefusalRow(msg) {
     const selected = requestedExecutor(msg), content = String(msg.content || msg.text || '');
     const asked = selected && joinMetaParts([selected.harness && harnessPresentation(selected.harness).label, selected.model]);
@@ -285,6 +286,8 @@ export function admissionRefusalRow(msg) {
     const refusalKey = msg.row_address || JSON.stringify([msg.subagent_task_id || '', msg.ts || msg.history_id || content,
         route?.kind || '', route?.target_id || msg.executor_route || '']);
     return { task_id: msg.task_id, ts: msg.ts, chat_id: msg.chat_id, role: msg.role, system_type: msg.system_type,
+        row_address: msg.row_address, pending_row: msg.pending_row, history_id: msg.history_id, stored_history_id: msg.stored_history_id,
+        reply_author_label: msg.reply_author_label, reply_author_default: msg.reply_author_default, text: msg.text ?? content,
         narration: msg.narration, provenance: msg.provenance, declared_author: msg.declared_author, notice: msg.notice, refusalKey,
         is_progress: true, content: msg.notice?.code ? content : admissionRefusalText(content, asked),
         ...(msg.notice?.code && asked ? { refusalExecutor: asked } : {}) };

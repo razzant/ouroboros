@@ -353,15 +353,14 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
 
 
 class _MediaOutbound(ChatReferenceFields):
-    """The fields the photo, video and document frames share; each frame adds its type, payload and own keys."""
+    """Photo, video and document frames carry bytes inline; history replays the durable artifact URL if available."""
 
     role: Literal["user", "assistant"]
     mime: str
     ts: str
     caption: NotRequired[str]
-    # Canonical durable task-artifact URL of the stored media (a document's captured file), replayed by chat history:
-    # the live frame carries the bytes inline, so replay never needs to persist them.
-    download_url: NotRequired[str]
+    stored_history_id: NotRequired[str]  # Committed chat row ("chat:<seq>"), matching history_id on replay.
+    download_url: NotRequired[str]  # Canonical task-artifact URL of the stored media or captured file.
     # Second address for the SAME bytes on the long-shipped /api/files/download route, non-empty only when the stored
     # file resolves inside the current file-browser root. Packaged desktop launchers gate their file bridge to a URL
     # allowlist that predates the artifact route, so the browser uses download_url and the host bridge prefers this one.
@@ -1501,7 +1500,7 @@ WS_MESSAGE_TYPES: tuple[str, ...] = (
     "heartbeat",
     "extension_lifecycle",
     "extension_health_changed",
-    "message_annotation",
+    "message_annotation", "chat_row_saved",  # chat_row_saved: gateway/history_contracts.py ChatRowSavedOutbound
     "projects_changed",
     "ui_preferences_changed",
     "task_named",

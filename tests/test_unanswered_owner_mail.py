@@ -1212,7 +1212,8 @@ def test_the_lane_waits_for_the_answer_it_put_back_for_a_busy_room(tmp_path, mon
 
 @pytest.mark.parametrize("restart", [False, True], ids=["behind-progress", "taken-restart-tail"])
 def test_registered_relay_return_transfers_ordinary_answer_coverage(tmp_path, monkeypatch, restart):
-    from collections import deque
+    import threading
+    from collections import OrderedDict, deque
 
     from ouroboros import dialogue_retry
     from ouroboros.chat_chain import format_address
@@ -1222,6 +1223,10 @@ def test_registered_relay_return_transfers_ordinary_answer_coverage(tmp_path, mo
     from supervisor.event_observation import ObservedEventQueue
     from tests._dialogue import chat_rows
 
+    # drain() serves every root. Neither inherit another test's backlog nor leave our Restart tail for it.
+    monkeypatch.setattr(dialogue_retry, "_rows", OrderedDict())
+    monkeypatch.setattr(dialogue_retry, "_bytes", 0)
+    monkeypatch.setattr(dialogue_retry, "_requested", threading.Event())
     # Both variants use the same relay id. They cannot share a process's send receipts.
     monkeypatch.setattr(events_chat_delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
     bridge, frames = _bridge(tmp_path, monkeypatch)
@@ -1244,7 +1249,6 @@ def test_registered_relay_return_transfers_ordinary_answer_coverage(tmp_path, mo
     host = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, EVENT_Q=bus,
                            send_with_budget=message_bus.send_with_budget, append_jsonl=lambda *_a, **_kw: None)
     if restart:
-        import threading
         import time
 
         from ouroboros import owned_shutdown, server_control, server_maintenance

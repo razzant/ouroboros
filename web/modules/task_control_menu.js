@@ -270,6 +270,7 @@ const HELD_EFFECT_WORDS = new Set(['started process', 'MCP request', 'task promo
 const HELD_FACTS = {
     running_member: (b) => ['task {id} is still running', { id: b.task_id }],
     dispatchable_member: (b) => ['task {id} is queued to run', { id: b.task_id }],
+    process_exit_unconfirmed: () => ['process exit has not been confirmed', {}], // work_stop.resume_outcome
     owned_process: (b) => ['a process of task {id} is still alive', { id: b.task_id }],
     // Mirrors work_stop.model_handoff_words (local_custody_repair.receiver_reason).
     model_handoff: (b) => (b.reason === 'local_call_live'

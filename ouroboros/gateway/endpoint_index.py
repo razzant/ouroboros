@@ -26,6 +26,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/settings/secret",
     "GET /api/settings/github-origin",
     "POST /api/settings/github-origin",
+    "GET /api/ui/config",
     "GET /api/ui/preferences",
     "POST /api/ui/preferences",
     "POST /api/ui/holds",
@@ -155,6 +156,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/fs/dirs",
     "GET /api/chat/history",
     "GET /api/chat/search",
+    "GET /api/chat/receipts",
     "GET /api/recall",
     "GET /api/chat/archive",
     "GET /api/logs/{name}",
@@ -352,6 +354,9 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/settings/github-origin": Shape(
         "200:GitHubOriginPreview|GitHubOriginSaved|GitHubOriginLocalOnly 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "GitHubOriginRequest",
         note="POST alone interprets actions; omitting confirmation on a recognized connect/create previews; confirmation binds account, repository, visibility, current origin and local-only state; local_only stops further automatic pushes; does not push"),
+    "GET /api/ui/config": Shape(
+        "200:UiPublicConfigResponse",
+        note="no-store; read once per server generation; the query selects nothing; writes nothing"),
     "GET /api/ui/preferences": Shape("200:UiPreferencesResponse 304:empty", headers="If-None-Match",
                                      note="private, no-store; readable saved data has a weak ETag; naming its tag (weak or strong, also in a list) gets an empty 304; * alone does not"),
     "GET /api/ui/contributions": Shape("200:UiContributionsResponse", note="live contributions, offers and owner preferences; no-store"),
@@ -576,6 +581,10 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/chat/search": Shape(
         "200,400,409,503:ChatSearchResponse", query="chat_id q cursor",
         note="read-only; one bounded read of the room's saved messages as candidates, newest first; the cursor continues older"),
+    "GET /api/chat/receipts": Shape(
+        "200:ChatReceiptsResponse 400,503:ErrorResponse", query="chat_id pending",
+        note="read-only, no read credit; pending (repeatable, 1..32) names rows live frames showed before their write "
+             "(dialogue_retry.pending_key); answers those saved and shown in chat_id, as WS chat_row_saved does"),
     "GET /api/recall": Shape(
         "200:RecallSearchResponse|RecallRowResponse 400,403,404,409,503:ErrorResponse",
         query="words room_id voice order date_from date_to count offset snapshot row",
@@ -949,6 +958,7 @@ WS_SHAPES: dict[str, tuple[str, str]] = {
     "extension_lifecycle": ("", "ExtensionLifecycleOutbound"),
     "extension_health_changed": ("", "ExtensionHealthChangedOutbound"),
     "message_annotation": ("", "MessageAnnotationOutbound"),
+    "chat_row_saved": ("", "ChatRowSavedOutbound"),  # a held row's saved address; never a second message frame
     "projects_changed": ("", "ProjectsChangedOutbound"),
     "ui_preferences_changed": ("", "UiPreferencesChangedOutbound"),
     "task_named": ("", "TaskNamedOutbound"),

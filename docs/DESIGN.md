@@ -2273,10 +2273,11 @@ for observers. Reply lifts no hold: a paused addressee finds the words later; on
 its quiet copy with helpers only. An unconfirmed write is marked; only that work may still answer. A late quiz answer
 is separate. The answer stays beneath the Reply where written; the Reply also appears in the work's room
 by the room rule. Each is one row and neither folds away.
-Saved bubbles offer Reply beside Copy and in the row menu; work cards and the rows inside them use the
-menu. Reply on a question card quotes the question in the composer. Only the card's own field and buttons submit a decision.
-On an older card the menu opens at once; it gains the saved question's Reply and message actions when its address (and any missing question text) arrives, without moving focus from another command.
-The quote and message actions read the question alone.
+Saved bubbles offer Reply beside Copy and in the row menu; work cards and their lines use the menu.
+When a shown row is saved, its open menu enables Reply in place and leaves focus on the current command.
+Each saved photo or file in a group has its own Reply; the group frame quotes nothing.
+An older question card opens its menu at once; its Reply and message actions arrive with the address and any missing text.
+They read the question alone. Only the card's field and buttons submit a decision.
 Select words in one message for **Reply to quote** beside them or
 in the native Mac menu alongside Copy and Look Up. On touch, **Select text** opens native handles.
 Selection alone leaves the draft intact. Reply stages a row or passage in the composer; × or Esc cancels and keeps typed words. Send fixes
@@ -2376,9 +2377,9 @@ is gated by the server's `convertible_to_project` rule on unbound convertible Ma
 and returns focus. Links, selected words and fields keep their native content menu;
 the desktop shell removes only commands that cannot work there (navigation away, stalls or no-ops).
 On touch the row sinks a little while held and lifts over the dimmed feed while its
-menu is open; inside a card, which would clip a lift, a line with its own Reply takes the
-quiet tone instead, and a line with no address presses its nearest card: that card's menu,
-without a Reply since nothing quotes the line, and no swipe.
+menu is open; a line with its own Reply inside a card takes the quiet tone instead, since the card clips a lift.
+A line waiting for its save owns its menu. A line with neither a saved address nor a pending save opens its nearest card's
+controls without Reply and does not swipe.
 
 Reading, setup and dialogs support familiar host actions to copy links and selected text and edit fields
 (owner, 2 Nov 2026); a disabled native menu is insufficient. Text buttons share one clipboard path,

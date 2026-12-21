@@ -16,8 +16,9 @@ operator supplies, not a bundled or automatically downloaded model.
 The optional entry files are `onboarding.html` and `auth/index.html`.
 `GET /onboarding` and `GET /auth/login` use those pages. Setup and Main code is
 under the selected `/static/`; everything in `auth/` is intentionally public
-through `/auth/`, including this example's common CSS. Keep secrets and private
-files out of that directory. `login` and `logout` are reserved core operations.
+through `/auth/`, including this example's common CSS, which Main loads as
+`/static/auth/style.css` and sign-in and setup load as `/auth/style.css`. Keep secrets
+and private files out of that directory. `login` and `logout` are reserved core operations.
 Missing assets are errors, not requests to borrow similarly named builtin files.
 
 The core remains the password/session and settings authority. The login page
@@ -34,6 +35,15 @@ own handoff. A plain browser navigates to Main only when no restart is required;
 otherwise it shows that the mode still needs a restart. An unknown save outcome
 does not cause an automatic second write. A later readiness read does not prove
 that the earlier attempt saved a particular value.
+
+Main shows an optional instance label. When the operator starts the core with
+`OUROBOROS_UI_PUBLIC_INSTANCE_LABEL`, `client.js` reads `INSTANCE_LABEL` once from
+`GET /api/ui/config` after sign-in and setup. The label wraps below the form and
+setup links. Chat never waits for it. An older core (404), an unset or blank
+value or a failed read leaves the label hidden. The
+route, who can read its values and when it changes are explained once in
+[the client contract](../../CLIENT_CONTRACT.md#public-values-for-the-interface);
+the commands are in [Deployment](../../DEPLOYMENT.md#public-interface-values).
 
 `/onboarding?builtin=1` and `/auth/login?builtin=1` reach complete builtin
 recovery pages. Their resources remain builtin. The standard macOS host also
