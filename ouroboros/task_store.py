@@ -462,6 +462,35 @@ def task_facts(root: Any, *, where: str = "", params: Iterable[Any] = ()) -> Dic
     return facts
 
 
+def presence_task_rows(root: Any, queue_ids: Iterable[str], *, binding: Optional[str] = None) -> Dict[str, dict]:
+    """Capture the binding's result candidates and exact queue keys, newest write first, without bodies.
+
+    A queue key must see its canonical row even when that row records a different or empty binding.
+    Without a binding, the running header only needs the addressed queue keys.
+    """
+    columns = ("task_id", "status", "delegation_role", "parent_task_id", "presence_binding_id",
+               "presence_authority_recorded", "write_seq", "updated_at")
+    select = "SELECT " + ",".join(f"t.{name}" for name in columns)
+    ids = sorted(set(queue_ids))
+    if binding is None and not ids:
+        return {}
+    # Make the small queue the outer loop even on stores with planner statistics.
+    by_id = f"{select} FROM json_each(?) AS q CROSS JOIN tasks AS t ON t.task_id=q.value"
+    with open_store(root, write=False) as txn:
+        sql, params = by_id, (json.dumps(ids),)
+        if binding is not None:
+            # The partial index covers settled rows too. Before the additive schema upgrade the same
+            # query still gives the exact result, without write-on-read; boot prepares the index.
+            index = (" INDEXED BY tasks_presence_binding"
+                     if int(txn.meta("schema_version") or 1) >= store.PRESENCE_BINDING_VERSION else "")
+            sql = (f"{select} FROM tasks AS t{index} WHERE t.presence_binding_id=? UNION ALL "
+                   f"{by_id} WHERE t.presence_binding_id IS NOT ?")
+            params = (binding, *params, binding)
+        captured = capture(txn.conn, sql, params, columns)
+    return {row["task_id"]: row for row in captured.rows(key=_newest("updated_at") if binding is not None else None,
+                                                        reverse=True)}
+
+
 def newest_ids(root: Any, limit: Optional[int] = None, *, where: str = "", params: Iterable[Any] = ()) -> List[str]:
     """Task ids newest first by the stored ``ts`` (a row without one sorts oldest), ties by id."""
     clause = f"WHERE {where} " if where else ""

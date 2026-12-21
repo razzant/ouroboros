@@ -317,7 +317,7 @@ def doors(focus, opened, monkeypatch, lone_host_world):  # its Host serves alone
 
     root, place, _admission, _event = focus
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     monkeypatch.setattr(host_call, "_authenticated", authenticated)

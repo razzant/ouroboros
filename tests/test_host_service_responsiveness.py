@@ -93,7 +93,7 @@ def _resolve_preparation_once(monkeypatch, ctx, binding_id: str) -> None:
     real resolution walks the skill tree, parses manifests, hashes payloads, takes the settings
     lock and builds a tool registry (the first also imports every tool module); a loaded Windows
     runner spent the 5 s and 10 s windows on a dozen of them while every occupancy assertion held.
-    Each read still runs as bounded executor work (``_bounded_host_read``); only its body is
+    Each read still runs as bounded executor work; only its body is
     constant-time, and it returns what the real resolution returned.
     """
     identity = ctx.authenticate_token_payload(TOKEN)
@@ -226,6 +226,136 @@ def test_retries_join_turns_whose_waiters_were_cancelled_even_at_full_budget(tmp
     asyncio.run(scenario())
     assert sorted(calls) == [f"e-{index}" for index in range(5)], "every event ran exactly once"
     assert ctx.presence_turns.live() == [] and not any(ctx._inflight.values())
+
+
+def test_two_wakes_held_in_their_money_question_hold_no_hearing_outbox_or_join(tmp_path, monkeypatch):
+    """#5597 over HTTP: two waking events whose total-budget question (the real ``global_limit_refuses``) is held
+    in its ledger read occupy only the wake's own two permits. Meanwhile an event that wakes nothing is heard,
+    ``GET /presence/place`` answers and a retry of a live turn joins it; a waiter cancelled there keeps its permit
+    until its worker returns, and every event starts once."""
+    import httpx
+
+    from ouroboros import places, usage_admission
+
+    started, finish = [], threading.Event()
+
+    def runner(**kwargs):
+        started.append(kwargs["event"].source_event_id)
+        assert finish.wait(30)
+        return _answer(**kwargs)
+
+    app, binding_id, ctx = _presence_app(tmp_path, runner, account_wide=True)
+    place, = places.load_places(tmp_path)  # the migrated place: Active, waking on its legacy addressed fact
+    assert place.state == "active"
+    holding, ledger, asked = threading.Event(), threading.Event(), []
+    room = usage_admission._limit_may_be_reached
+
+    def held_ledger(root):  # the question's first ledger read, as a loaded store holds it
+        if holding.is_set():
+            asked.append(threading.current_thread().name)
+            assert ledger.wait(30)
+        return room(root)
+
+    monkeypatch.setattr(usage_admission, "_limit_may_be_reached", held_ledger)
+    outcomes, start_or_dispatch = [], ctx.presence_turns.start_or_dispatch
+
+    def recording(turn_id, **kwargs):
+        outcome = start_or_dispatch(turn_id, **kwargs)
+        outcomes.append((turn_id, *outcome))
+        return outcome
+
+    monkeypatch.setattr(ctx.presence_turns, "start_or_dispatch", recording)
+    quiet = {**_event("quiet", "room-3"), "thread_id": "", "facts": ["any_message"]}  # no wake, no follow-up
+
+    def held():  # both money questions still wait in their ledger read, each on a wake permit
+        return len(asked) == 2 and not ledger.is_set() and ctx._wake_capacity._value == 0
+
+    async def scenario():
+        requests = []
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+                                     headers={"x-skill-token": TOKEN}) as client:
+            def post(event):
+                requests.append(asyncio.ensure_future(
+                    client.post("/presence/turn", json={"binding_id": binding_id, "event": event})))
+                return requests[-1]
+
+            try:
+                live = post(_event("live", "room-0"))
+                await _until(lambda: started == ["live"])
+                holding.set()
+                wakes = [post(_event(f"wake-{n}", f"room-{n}")) for n in (1, 2)]
+                await _until(lambda: len(asked) == 2)
+                assert held() and ctx._auth_capacity._value == 2
+                began = time.monotonic()
+                heard = await asyncio.wait_for(post(quiet), 10)
+                heard_s = time.monotonic() - began
+                began = time.monotonic()
+                outbox = await asyncio.wait_for(client.get("/presence/place", params={
+                    "provider": "telegram", "account_id": "bot-1", "conversation_id": "room-3", "thread_id": ""}), 10)
+                outbox_s = time.monotonic() - began
+                # A permit returns only when its worker ends, so both were held while these two answered.
+                assert held() and not any(wake.done() for wake in wakes), "both money questions stayed held"
+                assert heard.status_code == 200 and heard.json()["outcome"] == "silent", heard.text
+                assert outbox.status_code == 200 and outbox.json()["state"] == "active", outbox.text
+                print(f"#5597 two money questions held: no-wake POST {heard_s:.3f} s, "
+                      f"GET /presence/place {outbox_s:.3f} s")
+                retry = post(_event("live", "room-0"))
+                await _until(lambda: len(outcomes) == 2)
+                (turn_id, execution, began_turn), joined = outcomes
+                assert joined == (turn_id, execution, False) and began_turn, "the retry joined its live turn"
+                finish.set()
+                for response in await asyncio.wait_for(asyncio.gather(live, retry), 10):
+                    assert response.status_code == 200 and response.json()["text"] == "answer live"
+                assert held() and not any(wake.done() for wake in wakes)
+                wakes[0].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await wakes[0]
+                await asyncio.sleep(0.1)
+                assert ctx._wake_capacity._value == 0, "a cancelled waiter's worker keeps its permit while it runs"
+                ledger.set()
+                answered = await asyncio.wait_for(wakes[1], 10)
+                assert answered.status_code == 200 and answered.json()["text"] == "answer wake-2", answered.text
+                await _until(lambda: len(started) == 3 and not ctx.presence_turns.live())
+                await _until(lambda: (ctx._wake_capacity._value, ctx._auth_capacity._value) == (2, 2))
+            finally:  # a failed step releases the held workers at once and settles its requests in this loop
+                ledger.set()
+                finish.set()
+                await asyncio.wait_for(asyncio.gather(*requests, return_exceptions=True), 15)
+
+    asyncio.run(scenario())
+    assert sorted(started) == ["live", "wake-1", "wake-2"] and len(asked) == 2, "each event started once"
+    assert not any(ctx._inflight.values())
+
+
+def test_only_a_strictly_empty_v2_envelope_answers_without_its_row_read(tmp_path, monkeypatch):
+    """#5597: a turn's body reads its row off the loop (``turn_response``). Only a version-2 author's strictly empty
+    early envelope skips that read and answers the read's own body (an empty text holds nothing); a word, work,
+    output, requested attention, another reference, an older version or a settled answer keeps the read."""
+    from dataclasses import replace
+
+    from ouroboros.gateway import host_service_places
+    from ouroboros.presence_continuation import turn_response
+    from ouroboros.presence_runner import PresenceTurnResult
+
+    reads = []
+
+    async def read(_ctx, operation):
+        reads.append(operation)
+        return operation()
+
+    monkeypatch.setattr(host_service, "_bounded_intake", read)
+    ctx = SimpleNamespace(data_dir=tmp_path)
+    early = PresenceTurnResult(outcome="deferred", text="", task_id="t1", status="continuing",
+                               continuation_ref="t1", continuation_version=2)
+    assert asyncio.run(host_service_places._turn_body(ctx, early, 2, 0)) == turn_response(early, 2, tmp_path)
+    assert reads == []
+    for result, continuing, attending in (
+            (early, 1, 0), (early, 2, 1), (replace(early, text="Hello"), 2, 0), (replace(early, work_ref="w1"), 2, 0),
+            (replace(early, output_ref="o1"), 2, 0), (replace(early, continuation_ref="t0"), 2, 0),
+            (replace(early, status="completed"), 2, 0), (replace(early, outcome="message"), 2, 0)):
+        reads.clear()
+        body = asyncio.run(host_service_places._turn_body(ctx, result, continuing, attending))
+        assert len(reads) == 1 and body == turn_response(result, continuing, tmp_path, attending), result
 
 
 def test_the_turn_body_runs_on_its_carrier_outside_the_requests_context(tmp_path):
@@ -572,10 +702,14 @@ def test_many_slow_auth_probes_do_not_fill_the_default_executor(tmp_path, monkey
     asyncio.run(scenario())
 
 
-def test_slow_presence_preparation_cannot_fill_the_default_executor(tmp_path, monkeypatch):
-    """Admission, staging and replay run before turn capacity; their workers still need a bound."""
+def test_slow_presence_preparation_cannot_block_the_outbox(tmp_path, monkeypatch):
+    """Two held incoming reads leave owner and live /presence/place checks on the same executor serviceable."""
+    import httpx
+
     app, binding, ctx = _presence_app(tmp_path, _answer)
     _resolve_preparation_once(monkeypatch, ctx, binding)
+    _seed_token(tmp_path, skill="without-presence", token="without-grant", permissions=["inject_chat"],
+                manifest_permissions=["inject_chat"])
     entered, release = threading.Event(), threading.Event()
     lock, active, peak = threading.Lock(), [0], [0]
     original = host_service._admit_presence
@@ -605,6 +739,24 @@ def test_slow_presence_preparation_cannot_fill_the_default_executor(tmp_path, mo
             await _until(entered.is_set)
             assert await asyncio.wait_for(asyncio.to_thread(lambda: "owner-free"), 2) == "owner-free"
             assert peak[0] == 2 and not any(request.done() for request in requests)
+            target = dict(provider="telegram", account_id="bot-1", conversation_id="room-1", thread_id="topic-1")
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://host.test",
+                                         trust_env=False, headers={"x-skill-token": TOKEN}) as client:
+                legacy = await asyncio.wait_for(client.get("/presence/place", params=target), 5)
+                assert legacy.status_code == 200 and legacy.json()["state"] == "active"
+                bound = await asyncio.wait_for(client.get("/presence/place", params={
+                    **target, "operation": "bind", "require_place": "true"}), 5)
+                assert bound.status_code == 200 and bound.json()["allowed"] is True
+                params = {**target, "operation": "check", "binding": json.dumps(bound.json()["binding"])}
+                checked = await asyncio.wait_for(client.get("/presence/place", params=params), 5)
+                assert checked.status_code == 200 and checked.json()["allowed"] is True
+                denied = await asyncio.wait_for(client.get("/presence/place", params=params,
+                                            headers={"x-skill-token": "without-grant"}), 5)
+                assert (denied.status_code, denied.json()["code"]) == (403, "presence_auth_blocked")
+                refused_dm = await asyncio.wait_for(client.post("/presence/place", json={
+                    "operation": "check_owner_dm", "binding": target}), 5)
+                assert refused_dm.status_code == 400 and refused_dm.json()["allowed"] is False
+                assert not release.is_set() and not any(request.done() for request in requests)
         finally:
             release.set()
         assert all(response.status_code == 200 for response in await asyncio.wait_for(asyncio.gather(*requests), 10))
@@ -612,6 +764,83 @@ def test_slow_presence_preparation_cannot_fill_the_default_executor(tmp_path, mo
         shared.shutdown(wait=True)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["unchanged", "paused", "off", "disconnected", "reconnected", "no_wake_match"])
+def test_a_late_author_hears_only_under_current_attention(tmp_path, monkeypatch, change):
+    from ouroboros import owner_mailbox, place_arrivals, places, presence_admission, usage_admission
+    from ouroboros.conversation_lease import PresenceTurnGate
+
+    app, binding, ctx = _presence_app(tmp_path, lambda **_kwargs: pytest.fail("late case must not start a focus"),
+                                      account_wide=True)
+    place, = places.load_places(tmp_path)
+    event = {**_event("late"), "thread_id": "", "facts": ["mention"]}
+    turn_id = presence_runner.presence_turn_task_id(binding, "late")
+    holder = "abcdef0123456789"
+    entered, release, enabled = threading.Event(), threading.Event(), threading.Event()
+    enabled.set()
+
+    def money(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(20)
+        return False
+
+    monkeypatch.setattr(usage_admission, "global_limit_refuses", money)
+    monkeypatch.setattr(presence_admission, "focus_enabled", lambda _root: enabled.is_set())
+    places.edit_place(tmp_path, place.place_id, "set_wakes", author="owner", wakes=["mention"])
+
+    async def scenario():
+        body = {"binding_id": binding, "event": event, "continuation_version": 2, "attention_version": 1}
+        post = asyncio.create_task(host_service._api_presence_turn(_request(app, body)))
+        lease = None
+        try:
+            await _until(entered.is_set)
+            assert not place_arrivals.arrival_recipient(tmp_path, turn_id)
+            lease = PresenceTurnGate(state_root=tmp_path / "state").acquire("telegram:bot-1:room-1:0")
+            lease.bind_author(holder)
+            lease.intake_agent = SimpleNamespace(_owner_message_admission_lock=threading.RLock(),
+                                                 _accepting_owner_messages=True, _busy=True, _current_task_id=holder)
+            if change == "paused":
+                places.edit_place(tmp_path, place.place_id, "set_state", author="owner", state="paused")
+            elif change == "off":
+                enabled.clear()
+            elif change in {"disconnected", "reconnected"}:
+                places.edit_place(tmp_path, place.place_id, "disconnect", author="owner")
+                if change == "reconnected":
+                    current = places.connect_place(tmp_path, connector=place.connector, provider=place.provider,
+                                                   account_id=place.account_id, conversation_id=place.conversation_id,
+                                                   place_id=place.place_id, scope=place.scope, wakes=["mention"])
+                    assert current.connected_revision != place.connected_revision
+            elif change == "no_wake_match":
+                places.edit_place(tmp_path, place.place_id, "set_wakes", author="owner", wakes=[])
+            release.set()
+            response = await asyncio.wait_for(post, 10)
+            assert response.status_code == 200 and json.loads(response.body)["outcome"] == "silent"
+            if change != "disconnected":
+                repeat = await host_service._api_presence_turn(_request(app, body))
+                assert repeat.status_code == 200 and repeat.body == response.body
+        finally:
+            release.set()
+            await asyncio.gather(post, return_exceptions=True)
+            if lease is not None:
+                lease.release()
+
+    asyncio.run(scenario())
+    mailbox = owner_mailbox._mailbox_path(tmp_path, holder)
+    replay = place_arrivals.heard_replay(tmp_path, turn_id)
+    assert not ctx.presence_turns.live()
+    if change == "unchanged":
+        assert replay.attention["reason"] == "current_author"
+        row, = [json.loads(line) for line in mailbox.read_text().splitlines()]
+        assert row["place_arrival"]["wake"] is True
+    elif change == "no_wake_match":
+        # Optional room chatter can still reach its live author, but cannot wake it or start a focus.
+        assert replay.attention["reason"] == "current_author"
+        row, = [json.loads(line) for line in mailbox.read_text().splitlines()]
+        assert row["place_arrival"]["wake"] is False
+    else:
+        assert replay.attention["reason"] == ("disconnected" if change == "reconnected" else change)
+        assert not mailbox.exists() and not place_arrivals.arrival_recipient(tmp_path, turn_id)
 
 
 @pytest.fixture(autouse=True)

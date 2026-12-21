@@ -411,11 +411,11 @@ from supervisor.worker_pool_lifecycle import handle_worker_quiescent  # noqa: E4
 from supervisor.conversation_lane import handle_direct_turn_bound, handle_direct_turn_phase, handle_task_named  # noqa: E402
 
 
-def handle_presence_turn_initial(evt: Dict[str, Any], ctx: Any) -> None:
+def handle_presence_turn_initial(evt: Dict[str, Any], ctx: Any, *, ready_hint: bool = False) -> bool:
     """A carrier published a continuing author's initial envelope (lazy: the dispatcher does not import Presence)."""
     from ouroboros.presence_carrier import handle_presence_turn_initial as handler
 
-    handler(evt, ctx)
+    return handler(evt, ctx, ready_hint=ready_hint)
 
 
 def handle_presence_turn_settled(evt: Dict[str, Any], ctx: Any) -> None:

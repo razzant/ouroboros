@@ -64,6 +64,7 @@ TELEMETRY_LANE = "telemetry"
 LANES: Tuple[str, ...] = (CONTROL_LANE, PROGRESS_LANE, TELEMETRY_LANE)
 TREE_BARRIER = "tree"
 PRESENCE_PARK_BARRIER_FIELD = "_presence_turn_park"
+PRESENCE_EARLY_ACK_FIELD = "_presence_early_ack"  # a carrier's optional in-memory notification, not another event
 
 
 @dataclass(frozen=True)
@@ -206,8 +207,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     # --- a Host-admitted Presence turn's body in a carrier: its envelope and its settlement --
     "presence_turn_initial": _handled(
         "supervisor.events", "ouroboros/presence_carrier.py", progress_barrier=TREE_BARRIER,
-        note="a continuing author's initial envelope resolves the Host's initial future (a lazy wrapper: the "
-             "dispatcher never imports Presence at module level)"),
+        note="a continuing author's initial envelope resolves the Host's future; the bus can mirror an empty "
+             "readiness ACK without moving its ordered original or returning capacity"),
     "presence_turn_settled": _handled(
         "supervisor.events", "ouroboros/presence_carrier.py", progress_barrier=TREE_BARRIER,
         note="the body's result or error by value resolves the Host's future and frees the row (lazy wrapper)"),

@@ -991,6 +991,7 @@ def _build_task(
     staged_files: Sequence[Path],
     physical_task_id: str = "",
     retained_manifest: list | None = None,
+    prompt_context: bool = True,
 ) -> dict[str, Any]:
     task_id = physical_task_id or _task_id(admission, event)
     chat_id = presence_chat_id(event.conversation_key)
@@ -1028,7 +1029,7 @@ def _build_task(
             presence_context["circle"] = dict(admission.circle)
         presence_context["event"]["facts"] = list(event.facts) if event.facts is not None else ["legacy_addressed"]
     previous_turn, open_turns = current_previous_turn(drive_root, event.conversation_key,
-                                                     exclude_task_id=physical_task_id)
+                                                     exclude_task_id=physical_task_id) if prompt_context else (None, [])
     if open_turns:
         presence_context["open_turns"] = open_turns
     if previous_turn:
@@ -1061,12 +1062,13 @@ def _build_task(
         from ouroboros.presence_context import focus_metadata
         from ouroboros.consciousness_authority import apply_consciousness_authority
         metadata.pop("inline_max_rounds", None)
-        metadata.update(focus_metadata(admission, event, task_id, chat_id, drive_root))
+        metadata.update(focus_metadata(admission, event, task_id, chat_id, drive_root, speakers=prompt_context))
         from ouroboros.presence_context import _own_work_section
         from ouroboros.place_intake import conversation_work_section
-        metadata["focus_work_here"] = "\n\n".join(part for part in (
-            _own_work_section(drive_root, metadata["presence"], task_id),
-            conversation_work_section(drive_root, metadata["presence"])) if part)
+        if prompt_context:
+            metadata["focus_work_here"] = "\n\n".join(part for part in (
+                _own_work_section(drive_root, metadata["presence"], task_id),
+                conversation_work_section(drive_root, metadata["presence"])) if part)
         apply_consciousness_authority(task)
     if admission.workspace_root:
         task.update(
@@ -1124,7 +1126,8 @@ def _build_task(
 
 def capture_presence_event(admission: PresenceAdmission, event: PresenceTurnEvent, *, drive_root: Path,
                            staged_files: Sequence[Path] = ()) -> dict:
-    """Retain source and attachments exactly once before every attention decision."""
+    """Retain source and attachments exactly once before every attention decision. Its task holds what hearing, the
+    money question and the room row read, never the prompt-only context its run builds again (#5597)."""
     task_id = _task_id(admission, event)
     identity = presence_event_identity(admission.binding_id, event)
     from ouroboros.place_arrivals import intake_lock
@@ -1133,7 +1136,7 @@ def capture_presence_event(admission: PresenceAdmission, event: PresenceTurnEven
         prior = next((row for row in rows if row.get("direction") == "in"), None)
         if prior is not None and prior.get("presence_event_identity") != identity:
             raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=task_id)
-        task = _build_task(admission, event, drive_root=drive_root, staged_files=staged_files,
+        task = _build_task(admission, event, drive_root=drive_root, staged_files=staged_files, prompt_context=False,
                            retained_manifest=resolve_attachment_manifest(drive_root, task_id, prior) if prior else None)
         if prior is None:
             _log_dialogue(drive_root, direction="in", chat_id=task["chat_id"],

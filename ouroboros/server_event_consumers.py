@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from typing import Any, Callable
 
 from ouroboros.process_logging import RecordHandoff
@@ -17,6 +18,8 @@ _STOP_LOG = RecordHandoff("supervisor-telemetry-stop")
 _TELEMETRY_LOCK = threading.Lock()  # process-local binding and stop intent; never held across a bus RPC or handler
 _TELEMETRY: _TelemetryConsumer | None = None
 _TELEMETRY_STOP_MAX_SEC = 1.0  # at most one extra second, inside the existing ordinary stop grace
+_READY_RETRY_SEC = 0.05
+_READY_RETRY_WINDOW_SEC = 2.0  # only brief contention; ordered control still owes the frame
 
 
 def rotate_worker_event_journals(drive_root: Any) -> None:
@@ -102,25 +105,55 @@ class _TelemetryConsumer:
         stop_by = self.stop_by
         return panic_termination_requested() or (stop_by is not None and time.monotonic() >= stop_by)
 
+    def _presence_retry_needed(self, frame: dict) -> bool:
+        from supervisor.events import handle_presence_turn_initial
+
+        try:
+            return handle_presence_turn_initial(frame, self.ctx, ready_hint=True)
+        except Exception:
+            log.warning("Presence readiness hint failed; the ordered frame remains", exc_info=True)
+            return False
+
     def _run(self) -> None:
         try:
             from ouroboros.store_bindings import one_read
             from supervisor import events, loop_load
+            from supervisor.event_observation import PresenceReadyHint
 
+            # At most one extra batch of hints, in retry order. A full buffer leaves the original
+            # on control. Service a due slice alongside every normal batch, even under steady traffic.
+            pending: deque[tuple[float, float, dict]] = deque()
             while not self._leaving():
-                batch = self.event_q.drain_telemetry(SUPERVISOR_EVENT_TAKE_MAX_EVENTS, timeout=None)
+                if self.stop_by is not None:
+                    pending.clear()
+                timeout = max(0.0, pending[0][0] - time.monotonic()) if pending else None
+                batch = self.event_q.drain_telemetry(SUPERVISOR_EVENT_TAKE_MAX_EVENTS, timeout=timeout)
                 taken_at = time.monotonic()
                 if self._leaving():
                     return
-                if not batch:
+                if not batch and timeout is None:  # a timed empty batch is not the Manager's shutdown cut
                     if self.stop_by is None:
                         raise RuntimeError("Telemetry wait returned empty without a shutdown request")
                     self.drained = not self.dispatch_incomplete
                     return
+                for _ in range(len(pending)):
+                    due, expires, frame = pending[0]
+                    now = time.monotonic()
+                    if now < due or self.stop_by is not None or self._leaving():
+                        break
+                    pending.popleft()
+                    if now < expires and self._presence_retry_needed(frame):
+                        pending.append((time.monotonic() + _READY_RETRY_SEC, expires, frame))
                 with one_read():
                     for index, (evt, _put_at, waited) in enumerate(batch):
                         if self._leaving():
                             return
+                        if isinstance(evt, PresenceReadyHint):
+                            if self.stop_by is None and self._presence_retry_needed(evt.frame):
+                                if len(pending) < SUPERVISOR_EVENT_TAKE_MAX_EVENTS:
+                                    now = time.monotonic()
+                                    pending.append((now + _READY_RETRY_SEC, now + _READY_RETRY_WINDOW_SEC, evt.frame))
+                            continue  # the one real event is measured when control handles it
                         handler_at = time.monotonic()
                         with loop_load.CONSUMER.telemetry_handler(str(evt.get("type") or ""), handler_at,
                                                                   waited + handler_at - taken_at,

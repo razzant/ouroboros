@@ -220,10 +220,13 @@ class HostServiceContext:
         self.rate_limiter = _RateLimiter(on_burst_end=self._ws_relay_burst_ended)
         self._inflight: Dict[str, int] = defaultdict(int)
         self._inflight_lock = threading.Lock()
-        # Auth and pre-turn Presence reads may both precede turn reservation.
-        # Bound their combined occupancy of the shared default executor; queued
-        # requests hold no thread, and physical completion returns the permit.
+        # Short Host reads, incoming turns and wake admission each bound their
+        # occupancy of the shared executor. Queued requests hold no thread.
         self._auth_capacity = threading.BoundedSemaphore(2)
+        self._intake_capacity = threading.BoundedSemaphore(2)
+        # A waking arrival's money question, late holder and dispatch take their
+        # own permits: a slow ledger never holds another event's hearing (#5597).
+        self._wake_capacity = threading.BoundedSemaphore(2)
         self._counter_lock = threading.Lock()
         self.presence_deliveries = PresenceDeliveryRecorder(self.data_dir)
         from ouroboros.presence_runner import PresenceTurnExecutions
@@ -379,21 +382,36 @@ class HostServiceContext:
 
 
 async def _bounded_host_read(ctx: HostServiceContext, operation: Callable[[], Any]) -> Any:
-    """Keep pre-reservation disk work off-loop without filling the shared executor."""
-    while not ctx._auth_capacity.acquire(blocking=False):
+    """Keep authentication and current outbox policy off-loop, clear of turn intake."""
+    return await _bounded(ctx._auth_capacity, operation)
+
+
+async def _bounded_intake(ctx: HostServiceContext, operation: Callable[[], Any]) -> Any:
+    """Bound turn preparation, capture, hearing and response reads apart from other Host requests."""
+    return await _bounded(ctx._intake_capacity, operation)
+
+
+async def _bounded_wake(ctx: HostServiceContext, operation: Callable[[], Any]) -> Any:
+    """A waking arrival's money question and dispatch, under permits of their own (#5597)."""
+    return await _bounded(ctx._wake_capacity, operation)
+
+
+async def _bounded(permits: Any, operation: Callable[[], Any]) -> Any:
+    while not permits.acquire(blocking=False):
         await asyncio.sleep(0.01)
     try:
         work = asyncio.get_running_loop().run_in_executor(None, operation)
     except BaseException:
-        ctx._auth_capacity.release()
+        permits.release()
         raise
     # A disconnected caller must not release a permit while its worker still runs.
-    work.add_done_callback(lambda _done: ctx._auth_capacity.release())
+    work.add_done_callback(lambda _done: permits.release())
     return await asyncio.shield(work)
 
 
 async def _authenticated(
     ctx: HostServiceContext, raw_token: str, permission: str = "", *, allow_watch_sign_in: bool = False,
+    intake: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     """Resolve the request's skill (and one grant) off the event loop.
 
@@ -418,7 +436,7 @@ async def _authenticated(
             ctx.require_permission(skill_name, token_payload, permission)
         return skill_name, token_payload
 
-    return await _bounded_host_read(ctx, resolve)
+    return await (_bounded_intake if intake else _bounded_host_read)(ctx, resolve)
 
 
 def _token_from_websocket(websocket: WebSocket) -> str:

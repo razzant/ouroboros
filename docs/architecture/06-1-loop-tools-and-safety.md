@@ -1,6 +1,6 @@
 # 6.1 Agent Core — Loop, Tools & Safety
 
-My `loop.py` runs tasks, direct turns and wakes. Admission, completion, satisfaction, verification, review and artifact finality each need their own facts. Here are my file-tool roots, nonresident calls (`call_tool`), background consciousness, Evolution, Safety and modes (Light, Advanced, Pro, Cyber Pro). Visible tools may refuse by root, profile or mode. Physical identity governs protected paths and credentials regardless of filename.
+`loop.py` runs tasks, turns and wakes. Admission, completion, satisfaction, verification, review and artifact finality require distinct facts. Root, profile or mode (Light, Advanced, Pro, Cyber Pro) can bar visible tools (`call_tool` includes nonresident ones). Physical identity governs protected paths and credentials.
 
 ### Task lifecycle
 
@@ -8,7 +8,9 @@ My `loop.py` runs tasks, direct turns and wakes. Admission, completion, satisfac
 
 `task_store`: stable terminal page plus uncertain rows; gateway applies global top N. `task_status` derives stability on body writes; `store_hot_facts` backfills legacy NULLs by CAS; GET never writes.
 
-The append-only transcript supports byte-prefix caching (§6 Prompt caching). `transcript_prefix.py` counts breaks by origin without blocking sends, against the last request the provider read: an empty or output-limited reply was read and charged too, and a repair measured from an older request would rewrite rows just paid for (`count_processed_send`). Before pricing it retires signed reasoning from the first change, or all on system/tools changes or missing baseline. `model_execution` records requested/routed/reported models of the last accepted ordinary solve; empty/forced/review/post-task replies never replace it. `loop_nudges.py` asks the successor once after tool use; real work or accepted text/hash settles it (DESIGN §5; CLIENT_CONTRACT §6).
+Presence `recent_tasks` reads facts and stamps by binding plus queued IDs (stored facts prevail); the running header needs only running IDs.
+
+For append-only prefix caching (§6), `transcript_prefix.py` counts breaks by origin without blocking sends. Compare to the last request read, even on empty or output-limited replies: an older baseline rewrites paid rows (`count_processed_send`). Before pricing it retires signed reasoning from the first change, or all on system/tools changes or missing baseline. `model_execution` records requested/routed/reported models of the last accepted ordinary solve; empty/forced/review/post-task replies never replace it. `loop_nudges.py` asks the successor once after tool use; real work or accepted text/hash settles it (DESIGN §5; CLIENT_CONTRACT §6).
 
 `loop_delivery.py` keeps exact `DeliveryCandidate` bytes through verification/review failures. `outcomes.py` separates execution/objective/review/artifacts/child-absorption/custody: receipts/exact references prove effects, tool errors alone never degrade answers, unevaluated objectives keep `residual_tool_errors_without_review`, `completed` can be unaccepted. `FINAL ANSWER:` always survives; only `task_contract.answer_protocol="final_answer_line"` prompts it. Armed/sticky selection rejects direct array-wrapped controls as malformed; ordinary JSON is unchanged. Reasons persist; owner wording projects on read (§3).
 

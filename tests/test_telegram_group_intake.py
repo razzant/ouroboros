@@ -142,7 +142,7 @@ def test_quiet_group_pending_arrival_keeps_the_exact_silent_binding(lib, tmp_pat
     from ouroboros import presence_events
     monkeypatch.setattr(presence_events, "settled_resend", lambda *_a: None)
     monkeypatch.setattr(presence_runner, "capture_presence_event", lambda admission, *_a, **_k: admission.place)
-    ctx = SimpleNamespace(data_dir=root, _auth_capacity=threading.BoundedSemaphore(2))
+    ctx = SimpleNamespace(data_dir=root, _intake_capacity=threading.BoundedSemaphore(2))
     event = SimpleNamespace(provider="telegram", account_id=A, conversation_id=CHAT, thread_id="")
     result = asyncio.run(_capture_with_group_membership(ctx, SimpleNamespace(place=place), event, (), "t", "i", 0))
     assert result == (place, None) and places.get_place(root, place.place_id).state == places.STATE_SILENT

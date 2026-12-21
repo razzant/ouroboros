@@ -14,6 +14,7 @@ import concurrent.futures
 import contextvars
 import logging
 import threading
+import uuid
 import weakref
 from typing import Any, Callable
 
@@ -40,11 +41,12 @@ class PresenceTurnExecution:
     at whichever comes first; the turn stays live until its terminal.
     """
 
-    __slots__ = ("turn_id", "identity", "result", "initial", "admission", "_capacity", "_returned", "_lock")
+    __slots__ = ("turn_id", "identity", "carrier_id", "result", "initial", "admission", "_capacity", "_returned", "_lock")
 
     def __init__(self, turn_id: str, identity: str = "") -> None:
         self.turn_id = turn_id
         self.identity = identity
+        self.carrier_id = ""
         self.result: concurrent.futures.Future = concurrent.futures.Future()
         self.initial: concurrent.futures.Future = concurrent.futures.Future()
         # RUNNING from birth: a cancelled waiter's wrapper calls Future.cancel(), which a running
@@ -55,6 +57,12 @@ class PresenceTurnExecution:
         self._capacity: Callable[[], None] | None = None
         self._returned = False
         self._lock = threading.Lock()
+
+    def bind_carrier(self) -> str:
+        """Address the frames of this Host registration, even if the event's turn id is reused."""
+        if not self.carrier_id:  # the one dispatcher assigns this before publishing its seed
+            self.carrier_id = uuid.uuid4().hex
+        return self.carrier_id
 
     def return_capacity(self, fallback: Callable[[], None] | None = None) -> None:
         with self._lock:
@@ -300,10 +308,12 @@ _EXECUTION_REGISTRIES: "weakref.WeakSet[PresenceTurnExecutions]" = weakref.WeakS
 PROACTIVE_TURNS = PresenceTurnExecutions()
 
 
-def _find_execution(turn_id: str) -> tuple[PresenceTurnExecutions | None, PresenceTurnExecution | None]:
+def _find_execution(
+    turn_id: str, carrier_id: str | None = None,
+) -> tuple[PresenceTurnExecutions | None, PresenceTurnExecution | None]:
     for registry in list(_EXECUTION_REGISTRIES):
         execution = registry.find(turn_id)
-        if execution is not None:
+        if execution is not None and (carrier_id is None or execution.carrier_id == carrier_id):
             return registry, execution
     return None, None
 
