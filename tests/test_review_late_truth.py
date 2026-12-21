@@ -79,7 +79,9 @@ def test_canonical_pending_settles_late_without_reparse_and_keeps_cost_and_recei
         "route": "api_chat", "model": "observed/model", "provider": "openai", "source": "reviewer_slot_last_execution"}
     assert [execution.get("model") for execution in card["executions"]] == ["observed/model"]
     assert (card["requested_model"], card["observed_model"], card["provider"]) == ("requested/model", "observed/model", "openai")
-    assert review_pause._seat_words(seats[0]) == "change PASS; coupling PASS"
+    from ouroboros.review_seat_outcome import room_seat_words
+
+    assert room_seat_words(seats[0]) == "change PASS; coupling PASS"
     live = ledger.build_commit_gate_record(_facts([_parsed(actor)]), record_id=record["record_id"]).to_dict()
     assert review_waiting.outcome_ids(live) == review_waiting.outcome_ids(settled)
     assert review_waiting.outcome_ids(settled)[0].endswith(":" + actor["outcome"]["outcome_id"])

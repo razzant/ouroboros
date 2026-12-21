@@ -18,6 +18,20 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ouroboros.utils import append_jsonl, truncate_review_artifact, utc_now_iso
 
+# The masked words a seat kept without voting, as its outcome's owner projects them (``review_seat_outcome.unvoted_output``).
+UNVOTED_OUTPUTS = ("partial_output", "paired_output")
+
+
+def unvoted_facts(usage: Any) -> Dict[str, Any]:
+    """The part of a seat's usage every parsed row carries: its ``UNVOTED_OUTPUTS`` and, where its engine stopped the
+    run, that typed state (``stopped_run_state``), so the parser's copy of the diagnostic never reads as an answer."""
+    from ouroboros.review_seat_outcome import stopped_run_state
+
+    usage = usage if isinstance(usage, dict) else {}
+    kept = {key: usage[key] for key in UNVOTED_OUTPUTS if isinstance(usage.get(key), dict)}
+    state = stopped_run_state(usage)
+    return {**kept, "review_run_state": state} if state else kept
+
 
 @dataclass
 class ReviewActorRecord:
@@ -59,6 +73,7 @@ class ReviewActorRecord:
     outcome: Dict[str, Any] = field(default_factory=dict)
     service_gap: str = ""  # the bare code of the seat's failed host preparation, as its envelope said it; "" = none
     error_event_unconfirmed: bool = False  # that append began writing, unconfirmed (#5691): never written again
+    unvoted: Dict[str, Any] = field(default_factory=dict)  # its ``unvoted_facts``, carried to its room, never counted
 
     def to_dict(self) -> Dict[str, Any]:
         # The durable id is the one the review substrate actually ran this row
@@ -106,6 +121,7 @@ class ReviewActorRecord:
             "error_event_logged": self.error_event_logged,
             **({"error_event_unconfirmed": True} if self.error_event_unconfirmed else {}),
             **({"review_wave_id": self.review_wave_id} if self.review_wave_id else {}),
+            **({"usage": dict(self.unvoted)} if self.unvoted else {}),
         }
 
 
@@ -176,6 +192,7 @@ def _actor_record(
         error_event_logged=actor.get("error_event_logged") is True,
         error_event_unconfirmed=actor.get("error_event_unconfirmed") is True,
         review_wave_id=str(actor.get("review_wave_id") or ""),
+        unvoted=unvoted_facts(actor.get("usage")),
     )
 
 
@@ -533,7 +550,7 @@ def parse_seat_answer(actor: Dict[str, Any], parts: Sequence[str], *, idx: int =
                                status=outcome["status"], raw_text=raw_text,
                                parsed_items=outcome.get("parsed_items") or [])
         record.parts = list(outcome["parts"])
-        record.answers = dict(outcome["answers"])
+        record.answers = dict(outcome.get("answers") or {})
         record.coverage = str(outcome.get("read_coverage") or "")
         record.context_manifest = dict(outcome.get("context_manifest") or {})
         record.additional = bool(outcome.get("additional"))

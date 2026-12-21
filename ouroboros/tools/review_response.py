@@ -32,8 +32,19 @@ def review_operation_fields(actor: dict) -> dict:
     }
 
 
+def unvoted_usage(usage: Any) -> dict:
+    """#3813: of a seat's usage only the masked words it kept without voting and its run's recorded stop
+    (``triad_review.unvoted_facts``) ride on to its parsed row, whatever branch parses it, so its room still receives
+    them."""
+    from ouroboros.triad_review import unvoted_facts
+
+    kept = unvoted_facts(usage)
+    return {"usage": kept} if kept else {}
+
+
 def parse_model_response(model: str, result: Any, headers_dict: Any) -> dict:
     usage = result.get("usage", {}) if isinstance(result, dict) else {}
+    usage = usage if isinstance(usage, dict) else {}
     resolved_model = str(usage.get("resolved_model") or model)
     provider = str(usage.get("provider") or "").strip() or "unknown"
     slot_id = str(result.get("slot_id") or "") if isinstance(result, dict) else ""
@@ -51,6 +62,7 @@ def parse_model_response(model: str, result: Any, headers_dict: Any) -> dict:
             **operation_fields,
             "prompt_ref": result.get("prompt_ref", {}) if isinstance(result, dict) else {},
             "response_ref": result.get("response_ref", {}) if isinstance(result, dict) else {},
+            **unvoted_usage(usage),
             **{
                 key: result.get(key)
                 for key in TYPED_FAILURE_FACT_KEYS
@@ -107,6 +119,7 @@ def parse_model_response(model: str, result: Any, headers_dict: Any) -> dict:
         **operation_fields,
         "prompt_ref": result.get("prompt_ref", {}) if isinstance(result, dict) else {},
         "response_ref": result.get("response_ref", {}) if isinstance(result, dict) else {},
+        **unvoted_usage(usage),
         # A retrieving seat's observed read coverage of its required-source
         # manifest rides with the answer (the coupling part's diagnostic).
         **({"native_read_coverage": usage["native_read_coverage"],

@@ -221,6 +221,11 @@ class CommitAttemptRecord:
     # outside the newest-50 ledger window (see _strip_attempt_heavy_payload).
     raw_stripped: bool = False
     compacted_non_send_sha256: str = ""
+    # A settled wave whose late publication is owed (pinned by ``review_owner_custody._owe_closed_waves`` for a dead
+    # owner, ``owe_with_roster`` for an author's or a derived duty, before the duty is written): its roster stays
+    # compaction-proof (``_strip_attempt_heavy_payload``) while an owed ``left_review`` duty names this row, which
+    # the end of any duty asks under the state lock (``release_owed_roster``); the duty keeps identifiers only.
+    owed_roster_publication: bool = False
     # Optional canonical author-finish stance for an advisory commit. Raw
     # reviewer evidence remains in the same attempt row beside this record.
     author_disposition: Dict[str, Any] = field(default_factory=dict)
@@ -361,11 +366,19 @@ def _merge_attempt(existing: CommitAttemptRecord, incoming: CommitAttemptRecord)
         raw_stripped=bool(
             getattr(incoming, "raw_stripped", False) or getattr(existing, "raw_stripped", False)
         ),
+        # The roster's owed-publication pin is sticky alike: a later terminal merge on
+        # the same row must not drop what an owed publication still needs.
+        owed_roster_publication=bool(
+            getattr(incoming, "owed_roster_publication", False)
+            or getattr(existing, "owed_roster_publication", False)
+        ),
     )
     merged = CommitAttemptRecord(**data)
     roster = _rs()._attempt_review_roster_rows(merged)
+    from ouroboros.review_state_custody import _stop_read_held
+
     if merged.late_result_pending and roster and roster != _rs()._attempt_review_roster_rows(incoming) and not any(
-            _rs()._review_roster_row_is_pending(row) for row in roster):
+            _rs()._review_roster_row_is_pending(row) for row in roster) and not _stop_read_held(merged):
         merged.late_result_pending = False  # only a late snapshot raised it: the rows it named stay settled
     if merged.raw_stripped:
         # A late terminal merging onto an already-compacted row (a stale

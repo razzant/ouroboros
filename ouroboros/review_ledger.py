@@ -17,12 +17,10 @@ snapshot never overwrites; ``PASS`` needs a usable answer and a gate that blocke
 One brief, two parts (PR-3 B): every seat is asked the ``change`` question; a seat that
 retrieves (a pool seat, a session, a native inspection episode) is asked the ``coupling``
 question in the same brief; a ``coupling_only`` seat answers only that. ``seat_parts``
-is the one place the vector is derived, ``reduce_verdict`` the one aggregate the gate and
-the record share (order: NOT_DISPATCHED, pending, QUORUM_FAILED, coupling NOT_PERFORMED,
-FAIL, PASS). A single-question wave (``SINGLE_QUESTION_PARTS``: a task result, a skill
-payload) asks its one part of every seat and reduces in the same order without the
-coupling step; a declared per-item severity policy (``apply_severity_policy``) decides
-which of its findings are critical before the verdict is read.
+is the one place the vector is derived, ``reduce_verdict`` the one aggregate (and its order)
+the gate and the record share. A single-question wave (``SINGLE_QUESTION_PARTS``: a task
+result, a skill payload) asks its one part of every seat; a declared per-item severity policy
+(``apply_severity_policy``) decides which of its findings are critical before the verdict is read.
 """
 from __future__ import annotations
 
@@ -388,16 +386,12 @@ def note_author_decision(drive_root: Any, record_id: str, decision: Dict[str, An
     Host facts on that decision are kept. Landing is not: a failed Git command
     has not landed, so only ``note_commit_landing`` writes it, after success.
     """
-    def _mutate(payload: Dict[str, Any]) -> Dict[str, Any]:
-        from ouroboros.review_doctrine import decision_for_ledger
-        from ouroboros.review_history import retain_author_decision
-
-        payload["author_decision"] = retain_author_decision(
-            drive_root, payload, decision_for_ledger(decision, record_id))
-        return payload
+    from ouroboros.review_doctrine import decision_for_ledger
+    from ouroboros.review_history import retain_author_decision
 
     try:
-        return revise_record(drive_root, record_id, _mutate)
+        return revise_record(drive_root, record_id, lambda payload: {
+            **payload, "author_decision": retain_author_decision(drive_root, payload, decision_for_ledger(decision, record_id))})
     except (OSError, ValueError):
         log.warning("review ledger author decision not recorded on %s", record_id, exc_info=True)
         return None
@@ -436,12 +430,7 @@ def attach_tests_evidence(drive_root: Any, record_id: str, *, tests: Dict[str, A
         log.warning("tests evidence for tree %s not attached to record %s of tree %s",
                     str(tree_sha)[:12], record_id, recorded[:12])
         return None
-
-    def _mutate(payload: Dict[str, Any]) -> Dict[str, Any]:
-        payload["tests"] = {**dict(tests), "tree_sha": str(tree_sha)}
-        return payload
-
-    return revise_record(drive_root, record_id, _mutate)
+    return revise_record(drive_root, record_id, lambda payload: {**payload, "tests": {**dict(tests), "tree_sha": str(tree_sha)}})
 
 
 def index_row(drive_root: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -721,19 +710,16 @@ def seat_parts(slot: Any, *, coupling_only: bool = False) -> tuple:
 
 
 def answer_keys(parts: Iterable[str]) -> tuple:
-    """The answer block a seat carries: a single-question seat (result, skill) its one
-    question alone, every other seat both change-wave questions (one it was not asked
-    stays ``not_asked``)."""
+    """The answer block a seat carries: a single-question seat (result, skill) its one question alone, every other
+    seat both change-wave questions (one it was not asked stays ``not_asked``)."""
     asked = tuple(parts)
     return next(((part,) for part in SINGLE_QUESTION_PARTS if part in asked), PARTS)
 
 
 def single_question_part(rows: Iterable[Dict[str, Any]]) -> str:
     """The one question a single-question wave asks (``result`` / ``skill``), "" for a change wave."""
-    for part in SINGLE_QUESTION_PARTS:
-        if any(part in (seat.get("parts") or []) for seat in rows):
-            return part
-    return ""
+    asked = {part for seat in rows for part in seat.get("parts") or []}
+    return next((part for part in SINGLE_QUESTION_PARTS if part in asked), "")
 
 
 def _answered(seat: Dict[str, Any]) -> bool:
@@ -766,17 +752,20 @@ def panel_not_reached(rows: List[Dict[str, Any]], *, lost_is_terminal: bool = Fa
             and not plan_unparseable_ledger_row(row) and not awaiting(row)]
 
 
-def _part_verdict(seat: Dict[str, Any], part: str) -> str:
-    answer = (seat.get("answers") or {}).get(part) or {}
-    if str(answer.get("status") or "") != ANSWER_RESPONDED:
+def _part_verdict(seat: Dict[str, Any], part: str) -> Optional[str]:
+    """The seat's usable verdict on ``part``, "" without one; None when its row keeps no answer block for it."""
+    answers = seat.get("answers")
+    answer = answers.get(part) if isinstance(answers, dict) else None
+    if not isinstance(answer, dict):  # a pre-``answers`` or malformed row
+        return None
+    if answer.get("status") != ANSWER_RESPONDED:
         return ""
     return str(answer.get("verdict") or "").upper()
 
 
 def row_verdict(seat: Dict[str, Any]) -> str:
-    """FAIL when any assigned part FAILed, PASS when every assigned part PASSed,
-    else the seat's own status word (``unanswered`` for a seat that spoke without
-    a usable answer to one of its parts)."""
+    """FAIL when any assigned part FAILed, PASS when every assigned part PASSed, else the seat's own status word
+    (``unanswered`` for a seat that spoke without a usable answer to one of its parts)."""
     if "not_dispatched" in (str(seat.get("status") or ""), str(seat.get("operation_state") or "")):
         return VERDICT_NOT_DISPATCHED
     if not _answered(seat):
@@ -800,14 +789,18 @@ def reusable_outcome(record: Dict[str, Any]) -> bool:
 def question_verdict(rows: List[Dict[str, Any]], part: str, *, required: int) -> str:
     """One part across the panel: ``not_performed`` when no seat was asked, FAIL
     when any usable answer FAILed, PASS when at least ``required`` usable answers
-    PASSed, else ``unanswered``."""
+    PASSed, else ``unanswered``. An answered seat whose row keeps no answer block
+    for the part is a gap: it neither votes nor lets the question PASS."""
     asked = [seat for seat in rows if part in (seat.get("parts") or [])]
     if not asked:
         return QUESTION_NOT_PERFORMED
-    verdicts = [v for v in (_part_verdict(seat, part) for seat in asked) if v]
+    verdicts = [_part_verdict(seat, part) for seat in asked]
     if VERDICT_FAIL in verdicts:
         return VERDICT_FAIL
-    return VERDICT_PASS if verdicts.count(VERDICT_PASS) >= max(1, int(required)) else QUESTION_UNANSWERED
+    gap = any(verdict is None and _answered(seat) for seat, verdict in zip(asked, verdicts))
+    if not gap and verdicts.count(VERDICT_PASS) >= max(1, int(required)):
+        return VERDICT_PASS
+    return QUESTION_UNANSWERED
 
 def _quorum_for(count: int) -> int:
     from ouroboros.review_model_routes import adaptive_quorum
@@ -816,77 +809,54 @@ def _quorum_for(count: int) -> int:
 
 def reduce_verdict(rows: List[Dict[str, Any]], *, gate_blocked: bool = False, gate_reason: str = "",
                    dispatch_refusal: Optional[Dict[str, Any]] = None, pending: bool = False,
-                   quorum_required: Optional[int] = None) -> Dict[str, Any]:
-    """Reduce assigned seats to the shared aggregate; additional seats remain in ``per_row`` only. Order is refusal,
-    adviser-only ``no_counted_reviewers``, open custody, quorum, unanswered coupling, FAIL, then PASS. ``reason`` names
-    the branch and the record preserves the open state."""
+                   quorum_required: Optional[int] = None,
+                   recorded: Optional[Dict[str, Dict[str, str]]] = None) -> Dict[str, Any]:
+    """Reduce assigned seats to the shared aggregate; additional seats remain in ``per_row`` only. A change wave asks
+    ``PARTS``; a single-question wave (a result, a skill) its one question, so no coupling can leave it unperformed.
+    Order is refusal, adviser-only ``no_counted_reviewers``, open custody, quorum, unanswered coupling, FAIL, gate
+    block, then PASS. ``reason`` names the branch and the record preserves the open state. ``recorded``
+    (``_recorded_decisions``) keeps an older body's recorded decisions for seats whose ``answers`` the rows no longer
+    carry, instead of re-deriving them."""
+    recorded = recorded or {}
     per_row = {str(seat.get("seat_id") or ""): row_verdict(seat) for seat in rows}
-    single = single_question_part(rows)
-    if (counted := [seat for seat in rows if not seat.get("additional")]) != rows:
-        verdict = {**reduce_verdict(counted, gate_blocked=gate_blocked, gate_reason=gate_reason, dispatch_refusal=dispatch_refusal,
-                                    pending=pending, quorum_required=quorum_required), "per_row": per_row}
-        alone = not counted and dispatch_refusal is None and set(per_row.values()) != {VERDICT_NOT_DISPATCHED}
-        return {**verdict, "aggregate": VERDICT_NOT_PERFORMED, "reason": "no_counted_reviewers", "per_question": dict.fromkeys(
-            (single,) if single else PARTS, QUESTION_NOT_PERFORMED)} if alone else verdict
-    if single:
-        return _reduce_single_question_wave(rows, per_row, single, gate_blocked=gate_blocked, gate_reason=gate_reason,
-                                            dispatch_refusal=dispatch_refusal, pending=pending,
-                                            quorum_required=quorum_required)
-    assigned_of = {part: sum(1 for s in rows if part in (s.get("parts") or [])) for part in PARTS}
-    parts = {PART_CHANGE: {"required": _quorum_for(assigned_of[PART_CHANGE]), "assigned": assigned_of[PART_CHANGE],
-                           "responded": sum(1 for s in rows if _part_verdict(s, PART_CHANGE))},
-             PART_COUPLING: {"required": COUPLING_QUORUM if assigned_of[PART_COUPLING] else 0,
-                             "assigned": assigned_of[PART_COUPLING],
-                             "responded": sum(1 for s in rows if _part_verdict(s, PART_COUPLING))}}
-    per_question = {part: question_verdict(rows, part, required=parts[part]["required"]) for part in PARTS}
-    responded = sum(1 for seat in rows if _answered(seat))
-    required = int(quorum_required) if quorum_required is not None else _quorum_for(len(rows))
-    quorum = {"required": required, "responded": responded, "assigned": len(rows), "parts": parts}
-    if dispatch_refusal is not None or not rows or all(v == VERDICT_NOT_DISPATCHED for v in per_row.values()):
-        aggregate, reason = VERDICT_NOT_DISPATCHED, "dispatch_refusal" if dispatch_refusal is not None else "nothing_dispatched"
+    per_row.update(recorded.get("per_row") or {})
+    counted = [seat for seat in rows if not seat.get("additional")]
+    single = single_question_part(counted)
+    asked_parts = (single,) if single else PARTS
+    parts = {}
+    for part in asked_parts:
+        assigned = sum(1 for seat in counted if part in (seat.get("parts") or []))
+        parts[part] = {"required": COUPLING_QUORUM if part == PART_COUPLING and assigned else _quorum_for(assigned),
+                       "assigned": assigned,
+                       "responded": sum(1 for seat in counted if _part_verdict(seat, part))}
+    per_question = {part: question_verdict(counted, part, required=parts[part]["required"]) for part in asked_parts}
+    per_question.update(recorded.get("per_question") or {})
+    responded = sum(1 for seat in counted if _answered(seat))
+    required = int(quorum_required) if quorum_required is not None else _quorum_for(len(counted))
+    quorum = {"required": required, "responded": responded, "assigned": len(counted), "parts": parts}
+    main_part = asked_parts[0]  # ``change``, or the single question: its PASS is the wave's
+    if dispatch_refusal is not None:
+        aggregate, reason = VERDICT_NOT_DISPATCHED, "dispatch_refusal"
+    elif all(row_verdict(seat) == VERDICT_NOT_DISPATCHED for seat in counted):  # an empty roster too
+        aggregate, reason = VERDICT_NOT_DISPATCHED, "nothing_dispatched"
     elif pending:
         aggregate, reason = VERDICT_NOT_PERFORMED, "review_late_result_pending"
     elif responded < max(1, required):
         aggregate, reason = VERDICT_QUORUM_FAILED, "review_quorum"
-    elif per_question[PART_COUPLING] not in (VERDICT_PASS, VERDICT_FAIL):
+    elif PART_COUPLING in asked_parts and per_question[PART_COUPLING] not in (VERDICT_PASS, VERDICT_FAIL):
         aggregate, reason = VERDICT_NOT_PERFORMED, "coupling_not_performed"
     elif VERDICT_FAIL in per_question.values():
         aggregate, reason = VERDICT_FAIL, "critical_findings"
     elif gate_blocked:
         aggregate, reason = VERDICT_NOT_PERFORMED, f"gate_block:{gate_reason}" if gate_reason else "gate_block"
-    elif per_question[PART_CHANGE] == VERDICT_PASS:
+    elif per_question[main_part] == VERDICT_PASS:
         aggregate, reason = VERDICT_PASS, "pass"
     else:
-        aggregate, reason = VERDICT_NOT_PERFORMED, "change_unanswered"
-    return {"aggregate": aggregate, "quorum": quorum, "per_row": per_row, "per_question": per_question, "reason": reason}
-def _reduce_single_question_wave(rows: List[Dict[str, Any]], per_row: Dict[str, str], part: str, *,
-                                 gate_blocked: bool, gate_reason: str, dispatch_refusal: Optional[Dict[str, Any]],
-                                 pending: bool, quorum_required: Optional[int]) -> Dict[str, Any]:
-    """A single-question wave (a result, a skill) in the same order as a change wave, with
-    its one question in place of the two: NOT_DISPATCHED → pending → QUORUM_FAILED → FAIL →
-    PASS. No coupling question is asked, so none can leave the wave unperformed."""
-    assigned = sum(1 for seat in rows if part in (seat.get("parts") or []))
-    required_part = _quorum_for(assigned)
-    parts = {part: {"required": required_part, "assigned": assigned,
-                    "responded": sum(1 for seat in rows if _part_verdict(seat, part))}}
-    per_question = {part: question_verdict(rows, part, required=required_part)}
-    responded = sum(1 for seat in rows if _answered(seat))
-    required = int(quorum_required) if quorum_required is not None else _quorum_for(len(rows))
-    quorum = {"required": required, "responded": responded, "assigned": len(rows), "parts": parts}
-    if dispatch_refusal is not None or not rows or all(v == VERDICT_NOT_DISPATCHED for v in per_row.values()):
-        aggregate, reason = VERDICT_NOT_DISPATCHED, "dispatch_refusal" if dispatch_refusal is not None else "nothing_dispatched"
-    elif pending:
-        aggregate, reason = VERDICT_NOT_PERFORMED, "review_late_result_pending"
-    elif responded < max(1, required):
-        aggregate, reason = VERDICT_QUORUM_FAILED, "review_quorum"
-    elif per_question[part] == VERDICT_FAIL:
-        aggregate, reason = VERDICT_FAIL, "critical_findings"
-    elif gate_blocked:
-        aggregate, reason = VERDICT_NOT_PERFORMED, f"gate_block:{gate_reason}" if gate_reason else "gate_block"
-    elif per_question[part] == VERDICT_PASS:
-        aggregate, reason = VERDICT_PASS, "pass"
-    else:
-        aggregate, reason = VERDICT_NOT_PERFORMED, f"{part}_unanswered"
+        aggregate, reason = VERDICT_NOT_PERFORMED, f"{main_part}_unanswered"
+    if not counted and dispatch_refusal is None and any(v != VERDICT_NOT_DISPATCHED for v in per_row.values()):
+        single = single_question_part(rows)
+        aggregate, reason = VERDICT_NOT_PERFORMED, "no_counted_reviewers"
+        per_question = dict.fromkeys((single,) if single else PARTS, QUESTION_NOT_PERFORMED)
     return {"aggregate": aggregate, "quorum": quorum, "per_row": per_row, "per_question": per_question, "reason": reason}
 
 
@@ -953,17 +923,20 @@ def _blank_answer(part: str, status: str) -> Dict[str, Any]:
                          else COVERAGE_NOT_ASKED if status == ANSWER_NOT_ASKED else COVERAGE_MISSING)}
 
 
-def _legacy_change_answer(raw: Dict[str, Any], answered: bool, status: str) -> Dict[str, Any]:
-    """A record without ``answers`` (a reserved roster row, an older stub) speaks
-    only to ``change``: a typed critical list outranks severity tags inside parsed
-    items, and only a FAILED critical item is a finding (the gate reads parsed items
-    the same way)."""
-    typed_critical = [i for i in (raw.get("critical_findings") or []) if isinstance(i, dict)]
-    failed = [i for i in (raw.get("parsed_items") or []) if isinstance(i, dict)
-              and str(i.get("verdict") or "").upper() == "FAIL"]
-    critical = len(typed_critical) or sum(str(i.get("severity") or "").lower() == "critical" for i in failed)
+def _legacy_change_answer(raw: Dict[str, Any], answered: bool, status: str,
+                          typed_critical: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """A record without ``answers`` (a reserved roster row, an older stub) speaks only to ``change``: a typed critical
+    list outranks severity tags inside parsed items, and only a FAILED critical item is a finding (as the gate reads)."""
+    findings = [{**i, "severity": "critical"} for i in typed_critical] or [
+        i for i in (raw.get("parsed_items") or []) if isinstance(i, dict) and str(i.get("verdict") or "").upper() == "FAIL"]
+    critical = sum(str(i.get("severity") or "").lower() == "critical" for i in findings)
     return {"status": ANSWER_RESPONDED if answered else status, "verdict": (VERDICT_FAIL if critical else VERDICT_PASS) if answered else "",
-            "findings": typed_critical or failed, "critical": critical, "coverage": "n/a"}
+            "findings": findings, "critical": critical, "coverage": "n/a"}
+
+
+def typed_critical_items(listed: Any) -> List[Dict[str, Any]]:
+    """The actual typed critical items of a record's list (``_apply_raw``); an empty, absent or malformed list names none."""
+    return [item for item in listed if isinstance(item, dict)] if isinstance(listed, list) else []
 
 
 def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
@@ -986,12 +959,19 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
             and (named := api_reply_model(usage))):
         seat.update(reported_model=named, observed_model=named)
     answers = outcome.get("answers") or (raw.get("answers") if isinstance(raw.get("answers"), dict) else {})
+    bare = not outcome and "answers" not in raw  # a record without ``answers``
+    typed_critical = typed_critical_items(raw.get("critical_findings") if bare else None)
+    # It speaks through actual typed critical items on any seat (they can only FAIL it; an empty or malformed list is
+    # no answer, never a PASS), and through its parsed items only on a seat that carries ``answers``.
+    legacy = bool(typed_critical) or (bare and isinstance(seat.get("answers"), dict) and "parsed_items" in raw)
+    if not isinstance(seat.get("answers"), dict):
+        seat["answers"] = {part: _blank_answer(part, ANSWER_NOT_ASKED) for part in answer_keys(seat["parts"])}
     for part in seat["parts"]:
         given = answers.get(part)
         if isinstance(given, dict):
             seat["answers"][part] = {**_blank_answer(part, ANSWER_UNANSWERED), **given}
-        elif part == PART_CHANGE and not answers:
-            seat["answers"][part] = _legacy_change_answer(raw, answered, status)
+        elif part == PART_CHANGE and not answers and legacy:
+            seat["answers"][part] = _legacy_change_answer(raw, answered, status, typed_critical)
         else:
             seat["answers"][part] = _blank_answer(part, status if not answered else ANSWER_UNANSWERED)
     seat.update({key: raw[key] for key in ("operation_id", "outcome_id", "usage_ref") if raw.get(key)})
@@ -1377,8 +1357,12 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
         # a different producer cannot replace this seat, and a seat an explicit continuation reopened takes only its own
         # successor's row. A closed seat naming its operation keeps its facts (its answer, its proved $0) against a row no producer collected this write.
         kept_op, row_op, kept_open = kept.get("operation_id"), row.get("operation_id"), seat_open(kept)
-        conflict = kept_op and row_op and kept_op != row_op or not row_op and (kept.get("superseded_operation_ids") or (kept_op and not kept_open))
-        if conflict or (not kept_open and seat_open(row)):
+        # The dispatching row stays when another producer answered it, an unnamed projection meets a superseded or closed
+        # named seat, an older body recorded the seat's decision without ``answers`` (never re-answered), or it would reopen.
+        other_producer = bool(kept_op and row_op and kept_op != row_op)
+        unnamed_meets_closed = not row_op and (bool(kept.get("superseded_operation_ids")) or (bool(kept_op) and not kept_open))
+        legacy_decision = not kept_open and _answered(kept) and not isinstance(kept.get("answers"), dict)
+        if other_producer or unnamed_meets_closed or legacy_decision or (not kept_open and seat_open(row)):
             rows.append(kept)
             continue
         from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS
@@ -1392,7 +1376,7 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
     counted_open = any(seat_open(r) for r in counted_roster(rows, surface) if not r.get("additional"))
     still_open = counted_open or (surface == "commit_gate" and prior.get("state") != STATE_SETTLED and any(map(seat_open, rows)))
     verdict = reduce_verdict(rows, gate_blocked=gate_reason.startswith("gate_block"), gate_reason=gate_reason.removeprefix("gate_block:"),
-                             pending=counted_open, dispatch_refusal=settled.get("dispatch_refusal"))
+                             pending=counted_open, dispatch_refusal=settled.get("dispatch_refusal"), recorded=_recorded_decisions(prior_verdict, rows))
     for name in (*HEAVY_VERDICT_FIELDS, "degraded_reasons", "wave_failures"):
         if name != "wave_failures" or name in prior_verdict or name in fresh_verdict:
             verdict[name] = _merge_evidence(prior_verdict.get(name) or [], fresh_verdict.get(name) or [])
@@ -1451,8 +1435,23 @@ def open_additional_seats(record: Optional[Dict[str, Any]]) -> bool:
     return (bool(record) and record.get("state") == STATE_SETTLED and not record.get("dispatch_refusal")
             and any(map(seat_open, rows)) and not any(seat_open(r) for r in counted_roster(rows, "") if not r.get("additional")))
 
+
+def _recorded_decisions(before: Dict[str, Any], rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
+    """An older body's recorded decisions for seats the roster counts as answered but whose ``answers`` block the
+    rows no longer carry (a pre-``answers`` ledger): the recorded per-row verdict is the only evidence left, so a
+    settlement keeps it, and a FAIL question a legacy FAIL fed stays FAIL — a missing answer never votes or PASSes."""
+    legacy = {str(row.get("seat_id") or "") for row in rows
+              if _answered(row) and not isinstance(row.get("answers"), dict)}
+    per_row = {sid: str(v) for sid, v in (before.get("per_row") or {}).items()
+               if sid in legacy and str(v) in (VERDICT_PASS, VERDICT_FAIL)}
+    per_question = {part: VERDICT_FAIL for part, v in (before.get("per_question") or {}).items()
+                    if str(v) == VERDICT_FAIL and VERDICT_FAIL in per_row.values()}
+    return {"per_row": per_row, "per_question": per_question}
+
+
 def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[str, Any]], *, writer=None,
-                          accept: Optional[Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], bool]] = None) -> Optional[Dict[str, Any]]:
+                          accept: Optional[Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], bool]] = None,
+                          matches: Optional[Callable[[Dict[str, Any]], bool]] = None) -> Optional[Dict[str, Any]]:
     """Settle a pending record from collected answers (``review_pause``), or close an open additional adviser on a
     settled mixed record with matching nonempty operation/wave identity (keeping counted answers, verdict, both
     questions, author decision and settled state). ``None`` when absent; unchanged records return as they are."""
@@ -1460,7 +1459,7 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
     by_slot = {str(raw.get("slot_id") or ""): raw for raw in raws if isinstance(raw, dict)}
     def _mutate(prior: Dict[str, Any], *, retain=True) -> Dict[str, Any]:
         settled_mixed = open_additional_seats(prior)
-        if prior.get("state") != STATE_PENDING and not settled_mixed:
+        if (matches is not None and not matches(prior)) or (prior.get("state") != STATE_PENDING and not settled_mixed):
             raise RecordUnchanged()
         surface, task_id, policy = prior.get("surface"), str(prior.get("task_id") or ""), ((prior.get("brief") or {}).get("checklist") or {}).get("severity_policy")
         wave = str(prior.get("review_wave_id") or (prior.get("fingerprints") or {}).get("retry_key") or "")
@@ -1483,22 +1482,25 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
                     seat["source_refs"] = []
                     _apply_raw(seat, raw)
                     _apply_execution(seat, collected_slot_execution(seat, raw, surface=str(prior.get("surface") or ""), record_id=record_id), "")
-                    applied.append({**raw, "answers": seat["answers"]} if out.get("answers") and not raw.get("answers") else raw)
+                    applied.append({**raw, "answers": seat["answers"]} if out.get("answers") or "critical_findings" in raw else raw)
                     closed_verdicts[sid] = row_verdict(seat)
                     _retain_seat_text(drive_root, task_id, record_id, seat, retain=retain)
                     seat.update(_settled_sources(row, seat))
-            seat.pop("raw_text", None)
+                    seat.pop("raw_text", None)
             rows.append(seat)
         still_open = any(seat_open(r) for r in counted_roster(rows, surface) if surface == "commit_gate" or not r.get("additional"))
         if not applied and (still_open or settled_mixed):
             raise RecordUnchanged()
         before = dict(prior.get("verdict") or {})
         found = dict(zip(HEAVY_VERDICT_FIELDS, seat_findings(applied, {str(s.get("seat_id") or "") for s in rows if s.get("additional")})))
-        if settled_mixed:
+        # A mixed record's decision is closed; a FAIL an older body recorded without a reason is not re-derived.
+        if settled_mixed or (before.get("aggregate") == VERDICT_FAIL and "reason" not in before):
+            merged = ("additional_findings",) if settled_mixed else HEAVY_VERDICT_FIELDS
             verdict = {**before, "per_row": {**dict(before.get("per_row") or {}), **closed_verdicts},
-                       "additional_findings": _merge_evidence(before.get("additional_findings") or [], found["additional_findings"])}
+                       **{key: _merge_evidence(before.get(key) or [], found[key]) for key in merged}}
         else:
-            verdict = reduce_verdict(rows, dispatch_refusal=prior.get("dispatch_refusal"), pending=any(seat_open(r) for r in counted_roster(rows, surface) if not r.get("additional")))
+            verdict = reduce_verdict(rows, dispatch_refusal=prior.get("dispatch_refusal"), pending=any(seat_open(r) for r in counted_roster(rows, surface) if not r.get("additional")),
+                                     recorded=_recorded_decisions(before, rows))
             verdict.update({key: _merge_evidence(before.get(key) or [], found[key]) for key in HEAVY_VERDICT_FIELDS}, **{key: list(before.get(key) or []) for key in ("degraded_reasons", "wave_failures")})
         return {**prior, "rows": rows, "verdict": verdict, "state": STATE_SETTLED if settled_mixed or not still_open else STATE_PENDING,
                 "cost": record_cost(rows), "panel": {**dict(prior.get("panel") or {}), "not_reached": panel_not_reached(rows, lost_is_terminal=not still_open)}}

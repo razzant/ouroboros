@@ -892,3 +892,469 @@ def test_an_interrupted_synchronous_caller_leaves_while_its_producer_lives(monke
         release.set()
         for future in observed:
             assert future.result(timeout=10) == "answer"
+
+
+_PAIRED_FINAL = "Tests: 14 passed. The fixture keeps auth_token = compute_digest(payload) for later."
+_PAIRS = {  # what the earlier look found, and the final read beside it
+    "both": ({"text": "The latch is missing."}, _PAIRED_FINAL),
+    "final_gap": ({"text": "The latch is missing.", "official_final_unavailable": "http_404: over the artifact limit"}, ""),
+    "earlier_gap": ({"unavailable": "artifact_unavailable"}, _PAIRED_FINAL),
+    "earlier_owed": ({"unknown": "catalog_unreadable", "retry": "transient"}, _PAIRED_FINAL),
+    "voted": ({"text": "The latch is missing."}, '{"findings": []}'),
+}
+
+
+@pytest.mark.parametrize("case", list(_PAIRS))
+def test_a_pair_read_without_a_combined_verdict_carries_both_masked_texts_to_its_room(case):
+    """#3813 R3 (b): a run whose final and earlier answer were both read (each whole, or as its named gap) and formed
+    no combined verdict carries both to its room, masked and voting nothing, whatever method left it without one, and
+    the room names them. A pair whose earlier answer is still owed shows nothing yet; a seat that voted keeps no such
+    copy (base: its receipt held both texts while the room said the seat gave no answer)."""
+    from ouroboros.review_seat_outcome import room_seat_words as _seat_words
+    from ouroboros.review_seat_outcome import unvoted_output
+
+    earlier, final = _PAIRS[case]
+    voted = case == "voted"
+    actor = ReviewActorRecord("seat", "opus", "ok" if voted else "empty", raw_text=final if voted else "",
+                              operation_state="late_settled",
+                              usage={"verdict_method": "strict" if voted else "paired_verdict_unavailable"})
+    message = {"content": actor.raw_text, "session_transcript": final, "earlier_assistant_output": earlier}
+    kept = unvoted_output(actor, message).usage.get("paired_output")
+    said = _seat_words(asdict(actor))
+    if case in ("earlier_owed", "voted"):
+        assert kept is None and "combined verdict" not in said
+        return
+    assert kept["votes"] is False and set(kept) == {"votes", "final", "earlier"} and "partial_output" not in actor.usage
+    masked = _PAIRED_FINAL.replace("compute_digest(payload)", "***REDACTED***")
+    assert kept["final"] == ({"gap": "http_404: over the artifact limit"} if case == "final_gap" else {"text": masked})
+    assert kept["earlier"] == ({"gap": "artifact_unavailable"} if case == "earlier_gap" else {"text": "The latch is missing."})
+    assert said.startswith("answered without a combined verdict; ") and "no answer" not in said, said
+    assert ("earlier report" in said) == (case != "earlier_gap") and ("could not be read whole" in said) == (case == "final_gap")
+
+
+def test_a_seats_unvoted_words_ride_its_parsed_record_and_nothing_else_of_its_usage():
+    """#3813 R3 (b): the parsed seat record a panel keeps (its attempt row) carries only the masked words its seat kept
+    without voting (``triad_review.UNVOTED_OUTPUTS``), never the rest of its usage; a seat with none keeps no usage
+    (base: the parsed record dropped them, so a live wave's room never saw them)."""
+    paired = {"votes": False, "final": {"text": "Tests: 14 passed."}, "earlier": {"gap": "artifact_unavailable"}}
+    partial = {"partial": True, "votes": False, "gap": "RuntimeError: the partial output could not be read"}
+    seats = [{"slot_id": "pair", "model": "opus", "status": "empty", "text": "", "parts": ["change"],
+              "usage": {"paired_output": paired, "verdict_method": "paired_verdict_unavailable", "cost": 0.4}},
+             {"slot_id": "stop", "model": "opus", "status": "error", "error": "ended cancelled", "text": "",
+              "failure_code": "review_run_cancelled", "usage": {"partial_output": partial, "cost": 0.1}},
+             {"slot_id": "plain", "model": "opus", "status": "error", "error": "boom", "text": "",
+              "usage": {"cost": 0.1, "paired_output": "not an object"}}]
+    pair, stop, plain = triad_review.parse_seat_answers(
+        {"results": seats}, {seat["slot_id"]: ("change",) for seat in seats}).actor_records
+    assert pair.to_dict()["usage"] == {"paired_output": paired}
+    assert stop.to_dict()["usage"] == {"partial_output": partial}
+    assert "usage" not in plain.to_dict()
+
+
+def test_a_checkpoint_that_kept_both_answers_whole_brings_both_to_its_room_voting_nothing(tmp_path, monkeypatch):
+    """#3813 K1: the process died after the live reader checkpointed a run's final AND its earlier report, before the
+    producer receipt; the engine is gone, so the checkpoint is the evidence. Its terminal observation shows both, each
+    masked under its own name and provenance, in one non-voting publication: the room's lines name the final and the
+    earlier report, and the source it links keeps both (base: only the final was read, the earlier report holding the
+    findings never reached the room, and the observation was marked published)."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import late_review_marks, review_pause
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_dispatch import review_reconciliation_identity
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_seat_outcome import read_terminal_answer, stage_terminal_answer_candidate
+    from tests.test_review_session_delivery import _CONTRACT, _MASKABLE, _RETRY, _TASK, _answered_wave, _no_send
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    final, earlier = "Tests: 14 passed.", _MASKABLE
+    _record, attempt, _ctx = _answered_wave(root, repo, text=final, checkpoint="paired", outcome="unknown", earlier=earlier)
+    _no_send(monkeypatch)
+    slot = ReviewSlot(slot_id="a", model="opus", route=ReviewRouteKind.AGENT_SESSION)
+    request = ReviewRequest(surface="multi_model_review", task_id=_TASK, goal="g", retry_key=_RETRY,
+                            call_type="multi_model_review")
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=_TASK, contract=_CONTRACT)
+    wait = {}
+    stage_terminal_answer_candidate(root, request, slot, attempt.triad_raw_results[0],
+                                    {**custody.invocation_record(root, "inv-answer"), "invocation_id": "inv-answer"}, wait)
+    text, words = read_terminal_answer(root, wait["candidate"])
+    masked = earlier.replace("compute_digest(payload)", "***REDACTED***")
+    assert text == final and words["answer"] == "final" and words["provenance"] == "redacted_copy"
+    kept = words["earlier_assistant_output"]
+    assert (kept["text"], kept["answer"], kept["provenance"]) == (masked, "earlier_assistant_output", "redacted_copy")
+
+    marks = []
+    monkeypatch.setattr(late_review_marks, "publish_late_review",
+                        lambda _root, mark: marks.append(mark) or SimpleNamespace(status="saved"))
+    duty = {"surface": "change", "task_id": _TASK, "retry_key": _RETRY, "record_id": "rec-k1", "drive_root": str(root)}
+    review_pause._publish_terminal_observations(root, duty, {"op-answer": wait}, None)
+    [mark] = marks
+    assert mark["outcome"] == {"verdict": "", "votes": False} and wait.get("terminal_observation")
+    lines = "\n".join(mark["lines"])
+    assert "Final answer: Tests: 14 passed." in lines and "Earlier report: The retry keeps" in lines
+    assert "compute_digest(payload)" not in lines
+    final_seat, earlier_seat = json.loads(read_actor_source_bytes(root, _TASK, mark["source_ref"]))["seats"]
+    assert (final_seat["raw_text"], final_seat["words"]["answer"]) == (final, "final")
+    assert "earlier_assistant_output" not in final_seat["words"]
+    assert (earlier_seat["raw_text"], earlier_seat["words"]["answer"]) == (masked, "earlier_assistant_output")
+    assert earlier_seat["words"]["masked"] == ["secret_literal_assignment"] and earlier_seat["run_id"] == "run-answer"
+
+
+def test_a_stopped_or_paired_seat_keeps_its_unvoted_words_through_the_response_parser_to_its_room():
+    """#3813 K2: the multi-model response parser keeps only a seat's ``UNVOTED_OUTPUTS`` in both of its branches, so the
+    parsed records (a stop the parser names ``interrupted`` with only its diagnostic as text; a pair it names
+    ``parse_failure`` of its empty text) still carry them, and the room's words name them as kept, never as an answer
+    in the source (base: the parser dropped them and the room said the stop answered, the pair gave nothing)."""
+    from ouroboros.review_seat_outcome import room_seat_words as _seat_words
+    from ouroboros.tools.review_response import parse_model_response
+
+    partial = {"partial": True, "votes": False, "text": "The latch fails on the second path."}
+    paired = {"votes": False, "final": {"text": "Tests: 14 passed."}, "earlier": {"text": "The latch is missing."}}
+    stop = {"error": "Error: ended cancelled", "failure_code": "review_run_cancelled", "slot_id": "stop",
+            "usage": {"partial_output": partial, "cost": 0.1, "delegated_run_id": "run-1"}}
+    pair = {"choices": [{"message": {"content": ""}}], "slot_id": "pair",
+            "usage": {"paired_output": paired, "verdict_method": "paired_verdict_unavailable", "cost": 0.4}}
+    plain = {"error": "Error: boom", "slot_id": "plain", "usage": {"cost": 0.1, "partial_output": "not an object"}}
+    rows = [parse_model_response("opus", result, {}) for result in (stop, pair, plain)]
+    assert [row.get("usage") for row in rows] == [{"partial_output": partial}, {"paired_output": paired}, None]
+    records = triad_review.parse_seat_answers({"results": rows}, {row["slot_id"]: ("change",) for row in rows}).actor_records
+    stopped, pair_row, plain_row = (record.to_dict() for record in records)
+    assert (stopped["status"], stopped["raw_text"]) == ("interrupted", "Error: ended cancelled")
+    assert (pair_row["status"], pair_row["raw_text"]) == ("parse_failure", "")
+    assert stopped["usage"] == {"partial_output": partial} and pair_row["usage"] == {"paired_output": paired}
+    said = _seat_words(stopped)
+    assert said.startswith("failed: Error: ended cancelled") and "partial output (no vote) is in the retained source" in said
+    said = _seat_words(pair_row)
+    assert said.startswith("answered without a combined verdict; its final answer and earlier report"), said
+    from ouroboros.review_seat_outcome import unvoted_shape
+
+    assert [unvoted_shape(row) for row in (stopped, pair_row, plain_row)] == ["stopped", "paired", ""]
+
+
+def test_a_legacy_stop_whose_row_kept_only_its_diagnostic_reads_its_words_from_its_receipt(monkeypatch):
+    """#3813 K2: an earlier version kept a stopped seat as the parser projected it (``interrupted``, the run's diagnostic
+    as its only text) and no masked copy of its words; the late mark reads them once from its own stop receipt. Stop is
+    asked before that read (K5) and a receipt that does not read now fails the pass (base: such a row was not
+    recognized as a stop, so its words never reached the room)."""
+    from ouroboros import review_owner_custody, review_pause
+
+    row = {"slot_id": "stop", "operation_id": "op-stop"}
+    monkeypatch.setattr(review_pause, "_left_rows", lambda _attempt: iter([("change", "stop", row)]))
+    reads, partial = [], {"partial": True, "votes": False, "text": "The latch fails."}
+
+    def receipt(_ledger, _attempt, asked, **_shared):  # the duty's wait and its Stop (K5)
+        reads.append(asked["operation_id"])
+        return {"failure_code": "review_run_cancelled", "usage": {"partial_output": partial}}, ""
+
+    monkeypatch.setattr(review_owner_custody, "read_seat_outcome", receipt)
+    seat = {"surface": "change", "slot_id": "stop", "operation_id": "op-stop", "status": "interrupted",
+            "raw_text": "Error: ended cancelled", "failure_code": "review_run_cancelled", "operation_state": "settled"}
+    [told] = review_owner_custody.recover_stop_words("ledger", object(), [seat])
+    assert told["usage"]["partial_output"] == partial and reads == ["op-stop"]
+    answered = {**seat, "status": "ok", "failure_code": "", "raw_text": "[]"}
+    assert review_owner_custody.recover_stop_words("ledger", object(), [answered]) == [answered] and reads == ["op-stop"]
+    with pytest.raises(review_pause._StopAsked):
+        review_owner_custody.recover_stop_words("ledger", object(), [seat], lambda: True)
+    assert reads == ["op-stop"]
+
+
+def test_a_stop_whose_output_did_not_read_in_time_is_read_again_until_it_reads(monkeypatch):
+    """#3813 C3: a live stop kept its output's gap as a read still owed (``retry: transient``). The late mark reads
+    the stop's receipt and then that same output again (``reread_stopped_output``, an engine read alone); one that
+    still does not read fails the pass with the seat as it was, one that reads shows the words, and the seat still
+    votes nothing (base: the live seat's timeout was a final gap)."""
+    from ouroboros import review_owner_custody, review_pause, review_session_custody
+
+    row, owed = {"slot_id": "stop", "operation_id": "op-stop"}, {"partial": True, "votes": False, "retry": "transient", "gap": "t/o"}
+    words, rereads = {"partial": True, "votes": False, "text": "The latch fails."}, []
+    monkeypatch.setattr(review_pause, "_left_rows", lambda _attempt: iter([("change", "stop", row)]))
+    monkeypatch.setattr(review_owner_custody, "read_seat_outcome", lambda *_a, **_k: (
+        {"failure_code": "review_run_cancelled", "usage": {"partial_output": owed}}, ""))
+
+    def reread(_root, outcome, **_shared):  # the seat's verified wait and its Stop
+        rereads.append(outcome["usage"]["partial_output"])
+        if len(rereads) == 1:
+            raise OSError("the output does not read whole now")
+        return words
+
+    monkeypatch.setattr(review_session_custody, "reread_stopped_output", reread)
+    seat = {"surface": "change", "slot_id": "stop", "operation_id": "op-stop", "status": "error", "raw_text": "",
+            "failure_code": "review_run_cancelled", "operation_state": "settled", "usage": {"partial_output": owed}}
+    with pytest.raises(OSError):
+        review_owner_custody.recover_stop_words("ledger", object(), [seat])
+    [told] = review_owner_custody.recover_stop_words("ledger", object(), [seat])
+    assert told["usage"]["partial_output"] == words and told["status"] == "error" and rereads == [owed, owed]
+
+
+def test_only_a_recorded_stop_makes_a_failed_seats_text_a_diagnostic():
+    """#3813: a failed seat is a stopped run's only by its recorded stop (its code, its engine state or the partial
+    output only a stop keeps), whatever text the parser put there; that state rides both parser projections. An
+    ordinary error, a blank one, a malformed copy and a seat that answered stay what they were (base: an engine-failed
+    run with its own code lost its state in the parser, and its diagnostic read as an answer kept in the source)."""
+    from ouroboros.review_seat_outcome import room_seat_words as _seat_words
+    from ouroboros.review_seat_outcome import unvoted_shape
+    from ouroboros.tools.review_response import parse_model_response
+
+    owed = {"partial": True, "votes": False, "retry": "transient", "gap": "the artifact did not answer"}
+    raw = [{"error": "Error: run failed", "failure_code": "quota_hit", "slot_id": "failed",
+            "usage": {"review_run_state": "failed", "partial_output": owed, "cost": 0.1}},
+           {"error": "Error: run failed", "failure_code": "quota_hit", "slot_id": "empty", "usage": {"review_run_state": "failed"}},
+           {"error": "Error: ended failed", "failure_code": "review_run_failed", "slot_id": "cold", "usage": {}},
+           {"error": "Error: boom", "failure_code": "quota_hit", "slot_id": "plain",
+            "usage": {"review_run_state": {"not": "a state"}, "partial_output": "not an object"}}]
+    rows = [parse_model_response("opus", result, {}) for result in raw]
+    records = triad_review.parse_seat_answers({"results": rows}, {row["slot_id"]: ("change",) for row in rows}).actor_records
+    failed, empty, cold, plain = (record.to_dict() for record in records)
+    assert failed["usage"] == {"partial_output": owed, "review_run_state": "failed"}
+    assert empty["usage"] == {"review_run_state": "failed"} and "usage" not in cold and "usage" not in plain
+    assert [unvoted_shape(row) for row in (failed, empty, cold, plain)] == ["stopped", "stopped", "stopped", ""]
+    assert all(row["status"] == "error" and row["raw_text"] and not row["parsed_items"] for row in (failed, empty, cold, plain))
+    assert _seat_words(failed) == f"failed: Error: run failed; its partial output could not be read ({owed['gap']})"
+    assert [_seat_words(row) for row in (empty, cold)] == ["failed: Error: run failed", "failed: Error: ended failed"]
+    assert _seat_words(plain).startswith("answered without a verdict read here")  # an ordinary error is read as before
+    admitted = {**plain, "usage": {"partial_output": owed}}  # what admitted the owed read is enough to recognize it
+    assert unvoted_shape(admitted) == "stopped"
+    assert [unvoted_shape({**failed, "status": status}) for status in ("ok", "responded", "partial")] == ["", "", ""]
+    assert unvoted_shape({**plain, "raw_text": "  "}) == ""
+    for state in ("succeeded", "working", "stopped", "", ["failed"]):  # only a typed unsuccessful terminal is a stop
+        row = parse_model_response("opus", {**raw[0], "usage": {"review_run_state": state}}, {})
+        assert "usage" not in row and unvoted_shape({**plain, "usage": {"review_run_state": state}}) == ""
+    assert unvoted_shape({**plain, "usage": {"partial_output": {"text": "unshaped"}}}) == ""
+
+
+# ---------------------------------------------------------------------------
+# #3813 R5: SQLite read gaps, a final blocker's pair, an older parser's stop
+# ---------------------------------------------------------------------------
+
+_KEPT_SECRET = "auth_token = compute_digest(payload) here"
+
+
+def test_sqlite_refusal_of_a_review_call_is_a_read_gap_never_absence_or_corruption():
+    """#3813 finding 2: SQLite refusing a retained review call (a disk I/O error, a lock) is saved bytes that did not
+    read now (``read_gap``); a missing file stays absence and SQLite's corruption verdict stays itself (base: the raw
+    ``OperationalError`` escaped the receipt reader and its caller took it for a lost outcome)."""
+    import sqlite3
+
+    from ouroboros.review_seat_outcome import call_read, read_gap
+    from tests.launcher_network_guard import deny_real_network
+
+    def raising(exc):
+        def read(_root, **_args):
+            raise exc
+        return read
+
+    with deny_real_network() as net:
+        with pytest.raises(OSError) as io:
+            call_read(raising(sqlite3.OperationalError("disk I/O error")), "root", task_id="t", call_id="op-t1_error")
+        assert read_gap(io.value) and not isinstance(io.value, FileNotFoundError) and "op-t1_error" in str(io.value)
+        assert getattr(io.value, "_evidence_read_contended") is False
+        with pytest.raises(OSError) as locked:
+            call_read(raising(sqlite3.OperationalError("database is locked")), "root", call_id="op-t1_error")
+        assert read_gap(locked.value) and locked.value._evidence_read_contended is True
+        with pytest.raises(sqlite3.DatabaseError) as corrupt:
+            call_read(raising(sqlite3.DatabaseError("database disk image is malformed")), "root", call_id="c")
+        assert type(corrupt.value) is sqlite3.DatabaseError and not read_gap(corrupt.value)
+        with pytest.raises(FileNotFoundError):
+            call_read(raising(FileNotFoundError("gone")), "root", call_id="c")
+        assert call_read(lambda root, **args: (root, args), "root", call_id="c") == ("root", {"call_id": "c"})
+    assert not net
+
+
+def test_the_actual_receipt_lookup_turns_a_sqlite_fault_into_a_gap_and_then_reads(monkeypatch, tmp_path):
+    """#3813 finding 2, the addressed lookup itself: one disk I/O fault on the error receipt raises a read gap (the
+    duty stays owed), the next read returns that same receipt; nothing is skipped to the other suffix."""
+    import sqlite3
+
+    from ouroboros import observability
+    from ouroboros.review_seat_outcome import read_gap, read_review_producer_receipt
+    from tests.launcher_network_guard import deny_real_network
+
+    calls, faults = [], []
+
+    def payload(root, *, task_id, call_id):
+        calls.append(call_id)
+        if call_id.endswith("_response"):
+            raise FileNotFoundError(call_id)
+        if not faults:
+            faults.append(call_id)
+            raise sqlite3.OperationalError("disk I/O error")
+        return {"call_id": call_id}, {"error": "stopped"}, {"manifest_ref": {"sha256": "m"}}
+
+    monkeypatch.setattr(observability, "read_call_payload", payload)
+    with deny_real_network() as net:
+        with pytest.raises(OSError) as gap:
+            read_review_producer_receipt(tmp_path, "task", "op-t1")
+        assert read_gap(gap.value) and calls == ["op-t1_response", "op-t1_error"]
+        suffix, (manifest, body, _refs) = read_review_producer_receipt(tmp_path, "task", "op-t1")
+    assert not net and suffix == "error" and manifest["call_id"] == "op-t1_error" and body == {"error": "stopped"}
+
+
+def _blocker_actor(**changes):
+    final = json.dumps([{"item": "code_quality", "severity": "critical", "verdict": "FAIL",
+                         "reason": "Independent blocker in artifact lookup"}])
+    actor = ReviewActorRecord(slot_id="t1", model="m", status="responded", raw_text=final, signal="FAIL",
+                              usage={"verdict_method": "paired_final_blocker"})
+    for key, value in changes.items():
+        setattr(actor, key, value)
+    message = {"content": final, "session_transcript": final,
+               "earlier_assistant_output": {"text": f"The initial report found a separate defect: {_KEPT_SECRET}."}}
+    return actor, message
+
+
+def test_a_final_blockers_pair_rides_beside_its_one_vote_masked_and_voting_nothing():
+    """#3813 finding 3: a pair whose final answer alone proves a blocker votes that blocker only; both texts it was read
+    from ride beside it masked, voting nothing, so the earlier report's separate finding reaches the room. The vote,
+    its text and status are unchanged (base: only an ``empty`` pair kept its texts; the earlier report was lost)."""
+    from ouroboros.review_seat_outcome import room_seat_words, unvoted_output, unvoted_shape
+
+    actor, message = _blocker_actor()
+    before = (actor.status, actor.raw_text, actor.signal)
+    unvoted_output(actor, message)
+    kept = actor.usage["paired_output"]
+    assert kept["votes"] is False and kept["final"]["text"] == message["session_transcript"]
+    assert kept["earlier"]["text"].startswith("The initial report found a separate defect")
+    assert "compute_digest(payload)" not in json.dumps(kept), "the earlier report is masked whole"
+    assert (actor.status, actor.raw_text, actor.signal) == before and actor.usage["verdict_method"] == "paired_final_blocker"
+    seat = {**asdict(actor), "outcome": {"answers": {"change": {"verdict": "FAIL", "critical": 1}}}}
+    assert unvoted_shape(seat) == "", "the blocker stays the seat's one vote, never an unvoted pair"
+    said = room_seat_words(seat)
+    assert said.startswith("change FAIL (1 critical)") and said.endswith(
+        "its final answer and earlier report (no vote) are in the retained source"), said
+
+
+@pytest.mark.parametrize("change", [{"status": "error"}, {"status": "not_dispatched"},
+                                    {"usage": {"verdict_method": "paired_final_blocker", "earlier_answer_read_pending": True}},
+                                    {"usage": {"verdict_method": "session_schema"}}],
+                         ids=["error", "unsent", "earlier-owed", "other-method"])
+def test_no_pair_text_is_added_where_no_final_blocker_was_read(change):
+    """#3813 finding 3 controls: a failed or unsent actor, a pair whose earlier answer is still owed and an ordinary
+    verdict carry no pair; nothing is added to any vote."""
+    from ouroboros.review_seat_outcome import unvoted_output
+
+    actor, message = _blocker_actor(**change)
+    unvoted_output(actor, message)
+    assert "paired_output" not in actor.usage
+
+
+_STOP_WORDS = {"partial": True, "votes": False, "text": "Partial: the stop's last words."}
+
+
+def _legacy_seat(op="op-t1", **changes):
+    """A seat an older response parser projected: a failed delegated run's engine code and diagnostic, no usage."""
+    return {"surface": "multi_model_review", "slot_id": "t1", "operation_id": op, "status": "error",
+            "failure_code": "run_failed", "raw_text": "The run failed", "error": "The run failed",
+            "operation_state": "settled", "usage": {}, **changes}
+
+
+def _receipt(op="op-t1", **changes):
+    return {"surface": "multi_model_review", "slot_id": "t1", "operation_id": op, "operation_state": "settled",
+            "status": "error", "failure_code": "run_failed",
+            "usage": {"review_run_state": "failed", "partial_output": dict(_STOP_WORDS)}, **changes}
+
+
+def _stop_lookup(monkeypatch, rows, receipt, *, unread=""):
+    """The attempt's current roster ``rows`` and the receipt ``read_seat_outcome`` verifies, every read recorded."""
+    from ouroboros import review_owner_custody, review_pause
+
+    reads = []
+
+    def read(_ledger, _attempt, row, *, wait=None, stop=None):
+        reads.append(row)
+        return (None if unread else receipt), unread
+
+    monkeypatch.setattr(review_pause, "_left_rows", lambda _attempt: list(rows))
+    monkeypatch.setattr(review_owner_custody, "read_seat_outcome", read)
+    return reads
+
+
+_ROW = ("multi_model_review", "t1", {"slot_id": "t1", "operation_id": "op-t1", "pending_invocation_id": "inv-1"})
+
+
+def test_an_older_parsers_stop_takes_its_words_only_from_its_own_receipt_of_that_stop(monkeypatch, tmp_path):
+    """#3813 finding 7: a failed row an older parser kept without usage takes the stop's masked words from its own
+    receipt, read once under its own row, only when that receipt is the same operation's stop of the same failure;
+    the seat's row, status and vote stay as they were (base: the row was taken for an ordinary error for good)."""
+    from ouroboros.review_owner_custody import recover_stop_words
+    from tests.launcher_network_guard import deny_real_network
+
+    reads = _stop_lookup(monkeypatch, [_ROW], _receipt())
+    seat = _legacy_seat()
+    with deny_real_network() as net:
+        [told] = recover_stop_words(tmp_path, object(), [seat])
+    assert not net and told["usage"]["partial_output"] == _STOP_WORDS
+    assert {**told, "usage": None} == {**seat, "usage": None} and seat["usage"] == {}
+    assert reads == [{**_ROW[2], "surface": "multi_model_review"}]
+    assert recover_stop_words(tmp_path, object(), [told]) == [told] and len(reads) == 1, "kept words are not reread"
+
+
+@pytest.mark.parametrize("receipt", [
+    _receipt(failure_code="run_timeout"),
+    _receipt(usage={"partial_output": dict(_STOP_WORDS)}),
+    _receipt(status="responded"),
+    None,
+], ids=["another-failure", "untyped-stop", "not-failed", "no-receipt"])
+def test_an_ordinary_error_keeps_its_old_meaning_without_its_receipts_proven_stop(monkeypatch, tmp_path, receipt):
+    """#3813 finding 7 controls: another failure, a receipt with words but no typed stop, an answered receipt or none
+    leave the seat exactly as it was: no words, no gap, no vote."""
+    from ouroboros.review_owner_custody import recover_stop_words
+
+    _stop_lookup(monkeypatch, [_ROW], receipt)
+    seat = _legacy_seat()
+    assert recover_stop_words(tmp_path, object(), [seat]) == [seat]
+
+
+@pytest.mark.parametrize("seat", [
+    _legacy_seat(op="op-other"), _legacy_seat(failure_code=""), _legacy_seat(failure_code="provider_outcome_unknown"),
+    _legacy_seat(operation_state="in_flight"), _legacy_seat(late_result_pending=True), _legacy_seat(status="responded"),
+], ids=["wrong-operation", "no-code", "unknown-outcome", "in-flight", "late-pending", "answered"])
+def test_a_seat_that_is_not_its_rows_settled_failure_is_never_looked_up(monkeypatch, tmp_path, seat):
+    """#3813 finding 7: only the full ``(surface, slot, operation)`` of a settled failure with an engine code is read."""
+    from ouroboros.review_owner_custody import recover_stop_words
+
+    reads = _stop_lookup(monkeypatch, [_ROW], _receipt())
+    assert recover_stop_words(tmp_path, object(), [seat]) == [seat] and reads == []
+
+
+def test_an_older_parsers_stop_whose_receipt_does_not_read_now_keeps_the_duty_owed(monkeypatch, tmp_path):
+    """#3813 findings 2 and 7: saved bytes that did not read now fail the pass (``OSError``): never absence."""
+    from ouroboros.review_owner_custody import recover_stop_words
+
+    _stop_lookup(monkeypatch, [_ROW], None, unread="OSError: The review call op-t1_error did not read now (disk I/O error)")
+    with pytest.raises(OSError, match="does not read now"):
+        recover_stop_words(tmp_path, object(), [_legacy_seat()])
+
+
+def test_frozen_rows_add_a_validated_history_and_never_replace_the_current_roster(monkeypatch, tmp_path):
+    """#3813 seam for an explicit continuation (P): ``frozen_rows`` adds exact historical rows, each matched by its full
+    ``(surface, slot, operation)`` and read under its own START; a shared key reads the current roster's row; a frozen
+    row of another operation is never read."""
+    from ouroboros.review_owner_custody import recover_stop_words
+
+    current = ("multi_model_review", "t1", {**_ROW[2], "pending_invocation_id": "current"})
+    old = ("multi_model_review", "t1", _legacy_seat(op="op-old", pending_invocation_id="old", frozen_by="op-t1"))
+    shadow = ("multi_model_review", "t1", _legacy_seat(pending_invocation_id="shadow", frozen_by="op-next"))
+    present = {"surface": "multi_model_review", "slot_id": "t1", "operation_id": "op-t1", "status": "responded"}
+    foreign = _legacy_seat(op="op-x")
+    reads = _stop_lookup(monkeypatch, [current], _receipt(op="op-old"))
+    kept, skipped, told = recover_stop_words(tmp_path, object(), [present, foreign], frozen_rows=[old])
+    assert (kept, skipped) == (present, foreign)
+    assert (told["operation_id"], told["frozen_by"], told["votes"]) == ("op-old", "op-t1", False)
+    assert told["usage"]["partial_output"] == _STOP_WORDS
+    assert [row["pending_invocation_id"] for row in reads] == ["old"]
+    reads = _stop_lookup(monkeypatch, [current], _receipt())
+    [kept] = recover_stop_words(tmp_path, object(), [_legacy_seat()], frozen_rows=[shadow])
+    assert kept["usage"]["partial_output"] == _STOP_WORDS and "frozen_by" not in kept
+    assert [row["pending_invocation_id"] for row in reads] == ["current"], "the current roster wins its own key"
+
+
+def test_this_passs_verified_outcome_is_the_receipt_and_any_other_is_read(monkeypatch, tmp_path):
+    """#3813 seam for the final collection (C): an outcome this same pass verified for exactly this seat is used as its
+    receipt without reading prompt and body again; one for another slot, operation or a running seat is not."""
+    from ouroboros.review_owner_custody import recover_stop_words
+
+    reads = _stop_lookup(monkeypatch, [_ROW], _receipt())
+    [told] = recover_stop_words(tmp_path, object(), [_legacy_seat()], collected={"op-t1": _receipt()})
+    assert told["usage"]["partial_output"] == _STOP_WORDS and reads == []
+    for other in (_receipt(slot_id="t2"), _receipt(operation_state="in_flight"), _receipt(op="op-x")):
+        recover_stop_words(tmp_path, object(), [_legacy_seat()], collected={"op-t1": other})
+    assert len(reads) == 3

@@ -368,3 +368,154 @@ def test_legacy_successor_does_not_bind_a_run_already_seen(tmp_path, monkeypatch
         _run(tmp_path, {"pending_invocation_id": checkpoints[0]}, checkpoints, [], reconcile=True)
     assert failure.value.code == "credential_pool_exhausted" and len(posts) == 1
     assert custody.invocation_record(tmp_path, token)["state"] == "pending"
+
+
+@pytest.mark.parametrize("successor", ["busy_once", "unrelated"])
+def test_a_pass_its_legacy_successor_answered_survives_one_busy_read_of_that_start(tmp_path, monkeypatch, fake_route,  # noqa: F811
+                                                                                  successor):
+    """A seat's retained PASS came from the successor an older host recorded: one busy read of that successor's START
+    body leaves the seat a gap to read again, never an unanswered seat; a run its lineage does not reach stays lost."""
+    from dataclasses import asdict
+
+    from ouroboros import delegate_pending
+    from ouroboros.observability import persist_call
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_operation import recover_review_producer
+    from ouroboros.review_records import ReviewRequest, ReviewRouteKind, ReviewSlot
+    from ouroboros.review_seat_outcome import read_gap
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    _engine(monkeypatch, stops=1)
+    checkpoints = []
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id="t-review", root_task_id="t-review")):
+        successor_start = legacy_successor(tmp_path, checkpoints, started=True)
+    request = ReviewRequest(surface="multi_model_review", task_id="t-review", goal="g", retry_key="wave-legacy",
+                            policy={"parts": ["change"]})  # one question, which a whole clean array answers
+    slot = ReviewSlot(slot_id="seat", model="opus", route=ReviewRouteKind.AGENT_SESSION)
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id="t-review")
+    binding = review_operation_binding(request, slot, "op-review")
+    bound = {**binding, "pending_invocation_id": checkpoints[0]}
+    persist_call(tmp_path, task_id="t-review", call_id="op-review_prompt", call_type="multi_model_review_prompt",
+                 payload={"request": asdict(request), "slot": asdict(slot)}, manifest={"review_operation_binding": binding})
+    outcome = {"slot_id": "seat", "model": "opus", "status": "ok", "operation_id": "op-review",
+               "operation_state": "settled", "recovery_binding": bound}
+    usage = {"delegated_run_id": "run-2" if successor == "busy_once" else "run-7"}  # a settled answer owes no start
+    persist_call(tmp_path, task_id="t-review", call_id="op-review_response", call_type="multi_model_review_response",
+                 payload={"message": {"content": "[]"}, "usage": usage, "producer_outcome": outcome},
+                 manifest={"producer_complete": True, "status": "ok", "review_operation_binding": bound})
+    row = {"slot_id": "seat", "operation_id": "op-review", "operation_state": "in_flight", "recovery_binding": bound,
+           "pending_invocation_id": checkpoints[0]}
+    read_body, successor_reads = delegate_pending.request_body, []
+
+    def once_busy(root, start, **kwargs):  # the successor's START body cannot be read the first time
+        if start.get("invocation_id") == successor_start:
+            successor_reads.append(start["invocation_id"])
+            if len(successor_reads) == 1:
+                return None
+        return read_body(root, start, **kwargs)
+
+    monkeypatch.setattr(delegate_pending, "request_body", once_busy)
+    if successor == "unrelated":  # its lineage never reaches run-7: no successor START is read, the run is no proof
+        actor = recover_review_producer(tmp_path, request, slot, row, raise_unread=True)
+        assert actor.operation_state == "custody_lost" and "delegated run mismatch" in actor.error
+        assert successor_reads == []
+        return
+    with pytest.raises(OSError) as busy:
+        recover_review_producer(tmp_path, request, slot, row, raise_unread=True)
+    assert read_gap(busy.value) and len(successor_reads) == 1  # an unread gap the next pass retries, never a loss
+    actor = recover_review_producer(tmp_path, request, slot, row, raise_unread=True)
+    assert actor.outcome["verdict"] == "PASS" and actor.operation_state not in {"custody_lost", "in_flight"}
+    assert len(successor_reads) == 2  # that START is read once per pass
+
+
+@pytest.mark.parametrize("ending", ["earlier_settles", "whole_final"])
+def test_an_owed_earlier_answer_is_looked_for_alone_until_its_seat_can_settle(tmp_path, monkeypatch, fake_route,  # noqa: F811
+                                                                              ending):
+    """A paired seat whose earlier answer is still owed: an unchanged pass only looks for that answer again, opening no
+    saved body (response, prompt, START, final checkpoint); a changed checkpoint, one kept before the look existed
+    included, is read whole beside one look. Once the look settles, the final is read beside that look, never a second;
+    a whole contract final is the verdict at once while the look still fails."""
+    from ouroboros import delegate_custody_current, delegate_pending, observability
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.review_seat_outcome import SESSION_ANSWER_CHECKPOINT
+    from ouroboros.review_session_custody import delivered_answer, full_session_answer
+    from ouroboros.review_substrate import run_review_request
+    from tests._review_session_route_shared import _agent_request, _agent_slot
+    from tests._terminal_answer_pair import SILENT, B, Light, transient
+
+    original = _terminal_detail(B)
+    original["lastSeq"] = 42
+    fake_route.detail, prior_get = original, FakeGateway.get_run
+    catalog, looks, opened = [transient("the catalog")], [], []
+
+    def named_detail(self, run_id, **kwargs):
+        returned = prior_get(self, run_id, **kwargs)
+        if "primaryOutput" not in returned:
+            return returned
+        original["summary"]["id"] = run_id
+        return {**returned, "summary": {**returned["summary"], "id": run_id}}
+
+    def operations(_self, *, timeout_sec=None):  # every look for the earlier answer starts at the catalog
+        looks.append(catalog[0])
+        if isinstance(catalog[0], Exception):
+            raise catalog[0]
+        return catalog[0]
+
+    def no_opt_in(*_args, **_kwargs):
+        pytest.fail("no catalog announced the earlier-output opt-in")
+
+    monkeypatch.setattr(FakeGateway, "get_run", named_detail)
+    monkeypatch.setattr(FakeGateway, "operations", operations, raising=False)
+    monkeypatch.setattr(FakeGateway, "get_run_with_earlier_output", no_opt_in, raising=False)
+    request, slot = _agent_request(surface="result_review", retry_key="wave-earlier"), _agent_slot()
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=request.task_id)
+    [row] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=Light("[]")).actors
+    assert row["operation_state"] == "in_flight" and row["usage"]["earlier_answer_read_pending"]
+    run_id, op = row["usage"]["delegated_run_id"], row["operation_id"]
+    binding, answer = review_operation_binding(request, slot, op), f"{op}_{SESSION_ANSWER_CHECKPOINT}"
+    kept = full_session_answer(FakeGateway(), run_id, named_detail(FakeGateway(), run_id),
+                               checkpoint=(tmp_path, delegate_custody_current.run(tmp_path, run_id), binding))
+    assert kept == (B, {"unknown": "catalog_unreadable", "retry": "transient"})  # the live reader's checkpoint
+    read_payload, read_body = observability.read_call_payload, delegate_pending.request_body
+
+    def counted_payload(root, **kwargs):
+        opened.append(kwargs["call_id"])
+        return read_payload(root, **kwargs)
+
+    def counted_start(root, start, **kwargs):
+        if start.get("request_ref") and not start.get("request"):  # a START kept by reference: its body is opened
+            opened.append("START")
+        return read_body(root, start, **kwargs)
+
+    def rewrite(text):  # as a host kept it before the look existed: the whole final and its identity, no look
+        _manifest, payload, _refs = read_payload(tmp_path, task_id=request.task_id, call_id=answer)
+        payload = {key: value for key, value in payload.items() if key != "earlier_assistant_output"}
+        identity = delivered_answer({"text": text, "truncated": False}, text)
+        observability.persist_call(tmp_path, task_id=request.task_id, call_id=answer, keep_raw=False,
+                                   call_type=SESSION_ANSWER_CHECKPOINT, payload={**payload, "text": text},
+                                   manifest={"review_operation_binding": binding, "verified_answer": identity})
+
+    monkeypatch.setattr(observability, "read_call_payload", counted_payload)
+    monkeypatch.setattr(delegate_pending, "request_body", counted_start)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_k: FakeGateway())
+    wait, actors = {}, []
+
+    def collect():
+        looks.clear()
+        opened.clear()
+        actor, fact = _collect_pending_row(tmp_path, request, slot, dict(row), None, None, wait=wait)
+        actors.append(actor)
+        return fact, list(opened), len(looks)
+
+    assert collect() == ("deferred", [f"{op}_response", f"{op}_prompt", "START", answer], 1), "each body once"
+    assert collect() == ("deferred", [], 1), "an unchanged pass only looks for the earlier answer"
+    rewrite(B)
+    assert collect() == ("deferred", [answer], 1), "a changed checkpoint is read whole, beside one look"
+    assert collect() == ("deferred", [], 1)
+    if ending == "earlier_settles":
+        catalog[0] = SILENT  # the look settles: there is no earlier answer ({}), and the final is judged alone
+        assert collect() == ("collected", [answer], 1)
+    else:
+        rewrite("[]")  # the seat's whole clean answer: a verdict that needs no earlier answer
+        assert collect() == ("collected", [answer], 1) and actors[-1].outcome["verdict"] == "PASS"

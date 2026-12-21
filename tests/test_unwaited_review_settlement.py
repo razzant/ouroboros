@@ -1310,6 +1310,9 @@ def test_a_duty_naming_only_its_attempt_number_reads_that_row_after_a_rejoin_bou
     [duty] = _owed_rows(world.data).values()
     assert (duty["left_review"]["attempt"], duty["left_review"]["record_id"]) == (1, "")
     _bind_attempt_record_id(world.ctx, world.record_id)  # the rejoin's record, on the same row
+    rl.settle_from_collected(world.data, world.record_id, [  # the one writer settles the record before the row takes seats
+        {**_raw("s1", "m1", parts=("change", "coupling")), "operation_id": "op-s1"},
+        {**_raw("s2", "m2", answers={"change": _answer("change", "FAIL", [CRITICAL])}), "operation_id": "op-s2"}])
     settle_collected_attempt(world.data, _saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)],
                              rl.load_record(world.data, world.record_id))
     _end(world)
@@ -1318,6 +1321,9 @@ def test_a_duty_naming_only_its_attempt_number_reads_that_row_after_a_rejoin_bou
     [mark] = _left_marks(world)
     source = json.loads(read_actor_source_bytes(world.data, TASK, mark["target_ref"]))
     assert source["gap"] == "" and source["record_id"] == "" and source["attempt_row"]["review_record_id"] == world.record_id
+    subject = mark["review"]["subject"]
+    assert subject["record_id"] == "" and subject["attempt"] == 1
+    assert source["settled_record_id"] == subject["settled_record_id"] == world.record_id
     assert [(seat["slot_id"], seat["raw_text"]) for seat in source["seats"]] == [("s1", _two_part_pass()), ("s2", FAIL_TEXT)]
     assert replay_owed_late_reviews(world.data)["settled"] == 0 and len(_left_marks(world)) == 1
 
@@ -1428,3 +1434,130 @@ def test_a_duty_written_for_a_held_wave_after_the_pass_started_leaves_it_one_mar
     [mark] = [mark for mark in ChronicleStore(root).active_marks(None) if is_late_review_mark(mark)]
     source = json.loads(read_actor_source_bytes(root, task, mark["target_ref"]))
     assert written and source["left"] == ("unwaited" if writer == "handback" else "uncollected")
+
+
+def test_a_checkout_repair_keeps_a_seat_whose_settled_receipt_does_not_read_now_held(tmp_path, monkeypatch):
+    """#3813 K3 (Astra, round 4): the ledger settled on s2's answer, then the process died before the attempt row and the
+    mark were written. The checkout pass repairs the held attempt while s2's delegated receipt does not read for now; its
+    start's own custody proves the run ended. Base: the unread read becomes plain "no outcome", the custody proof closes
+    s2 by the record's status alone, and the next pass skips the receipt and publishes the wave with s2 "failed, no
+    answer". The row stays held while its receipt does not read; once it reads, the repair closes s2 with its answer,
+    read once, and the owed wave's replay tells the room that answer."""
+    from ouroboros import review_owner_custody
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.review_state import load_state
+    from ouroboros.tools import review_change_custody as custody
+
+    world = _commit_world(tmp_path, monkeypatch)
+    rl.settle_from_collected(world.data, world.record_id, [
+        _raw("s1", "m1", parts=("change", "coupling"), operation_id="op-s1"),
+        _raw("s2", "m2", operation_id="op-s2", answers={"change": _answer("change", "FAIL", [CRITICAL])})])
+    assert rl.load_record(world.data, world.record_id)["state"] == "settled"
+    assert review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1", record_id=world.record_id,
+                                           attempt=1)  # the duty the crash left before its publication
+    reads, receipt = [], {"state": "unread"}
+
+    def read(ledger, attempt, row):
+        reads.append(row["slot_id"])
+        if row["slot_id"] == "s1":
+            return {**_seat("s1"), "surface": row["surface"]}, ""
+        if receipt["state"] == "unread":
+            return None, "OSError: synthetic: the delegated receipt does not read for now"
+        return {**_seat("s2", text=FAIL_TEXT), "surface": row["surface"]}, ""
+
+    monkeypatch.setattr(review_owner_custody, "read_seat_outcome", read)
+    monkeypatch.setattr(custody, "read_seat_outcome", read, raising=False)
+    monkeypatch.setattr(custody, "_invocation_closed", lambda root, attempt, row, surface: (
+        "late_settled", {"invocation_id": row["pending_invocation_id"], "run_id": "run-x", "run_state": "completed"}))
+
+    custody.repair_held_attempts(world.data, load_state(world.data))
+    s2 = next(row for row in _saved(world).triad_raw_results if row["slot_id"] == "s2")
+    assert s2["operation_state"] == "in_flight" and s2["pending_invocation_id"] == "inv-s2", s2
+    assert _saved(world).status == "reviewing"
+    assert reads.count("s2") == 1, reads  # read once in this pass, never again for the custody proof
+
+    receipt["state"] = "read"
+    custody.repair_held_attempts(world.data, load_state(world.data))
+    s2 = next(row for row in _saved(world).triad_raw_results if row["slot_id"] == "s2")
+    assert s2["operation_state"] != "in_flight" and s2["raw_text"] == FAIL_TEXT, s2
+
+    _end(world)
+    replay_owed_late_reviews(world.data)
+    [mark] = _left_marks(world)  # the owed wave's replay tells the room s2's own answer, never "failed, no answer"
+    assert mark["review"]["outcome"]["verdict"] == "FAIL" and "Its record now reads FAIL, 1 critical" in mark["text"]
+    assert "- m-s2 (seat s2): change FAIL (1 critical)" in mark["text"] and "no answer" not in mark["text"], mark["text"]
+
+
+@pytest.mark.parametrize("failure, checkpoints", [(OSError("the stop's artifact read did not answer"), True),
+                                                  (RuntimeError("not a read that may heal"), False)])
+def test_a_stop_read_that_may_heal_keeps_the_siblings_already_read_closed_on_the_row(tmp_path, monkeypatch, failure, checkpoints):
+    """#3813 finding 5: the seat s2 was stopped and still owes its run's words (``retry: transient``); its sibling s1
+    answered whole. The ledger settles on the collection, so the wave is no longer open and the open-wave checkpoint
+    never runs; the stop's late read then fails. The failed pass keeps the exact sibling closed on the attempt row (one
+    state write), the stop-owing seat holds the row (custody unchanged, status ``failed``, duty owed), and the retry
+    writes nothing more. Paired control: an error no retry can heal (``RuntimeError``) checkpoints nothing."""
+    from ouroboros import review_owner_custody
+    from ouroboros.review_custody import _row_is_pending
+
+    world = _commit_world(tmp_path, monkeypatch)
+    owing = {"partial_output": {"retry": "transient", "partial": True, "votes": False, "text": ""}}
+    seats = [_seat("s1"), _seat("s2", status="error", failure_code="review_run_cancelled", raw_text="", usage=owing)]
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
+    monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review", lambda root, mark: SimpleNamespace(status="saved"))
+    reads = []
+
+    def unreadable(*args, **kwargs):
+        reads.append(1)
+        raise failure
+    monkeypatch.setattr(review_owner_custody, "recover_stop_words", unreadable)
+    writes = _state_writes(monkeypatch)
+
+    statuses, per_pass = [], []
+    for _ in range(2):
+        before = len(writes)
+        statuses.append(review_pause.ended_left_review({**world.left, "left": "unwaited"}))
+        per_pass.append(len(writes) - before)
+
+    assert len(reads) == 2, "each pass reached the stop's late read (the wave was not held open by the ledger)"
+    assert statuses == ["failed", "failed"] and per_pass == ([1, 0] if checkpoints else [0, 0]), (statuses, per_pass)
+    rows = {row["slot_id"]: row for row in _saved(world).triad_raw_results}
+    assert _row_is_pending(rows["s2"]) and _held(world) and _left_marks(world) == []
+    assert (not _row_is_pending(rows["s1"])) is checkpoints, rows["s1"]
+
+
+@pytest.mark.parametrize("legacy_duty", [False, True], ids=["new-duty", "pre-pin-duty"])
+def test_packed_siblings_of_a_wave_with_a_stop_outage_are_not_opened_again_by_the_retry(tmp_path, monkeypatch, legacy_duty):
+    """#3813 finding 5 (the Astra witness, kept whole): a stopped session seat whose artifact read fails four times, a
+    FAIL sibling and a coupling seat, all packed. Once the siblings are read and the ledger settled, the failed retries
+    open none of their packed prompt or response bodies again; the wave still ends in its one mark and buys nothing."""
+    from ouroboros import claudexor_daemon, review_state
+    from tests import test_late_review_return as late
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+    from tests.launcher_network_guard import deny_real_network
+
+    stopped = late._seat("t1", session=True)
+    world = late._world(tmp_path, monkeypatch, [stopped, late._seat("s2", verdict="FAIL"), late._seat("cpl", "coupling")])
+    run = "run-t1"
+    late._started_runs(world.root, stopped, [run])
+    whole = "the bug in task.py is active " + "extra context " * 10
+    detail = {"summary": {"state": "cancelled", "failure": {"code": "run_cancelled", "safeMessage": "The run was cancelled"}},
+              "primaryOutput": meta(B_PATH, whole, preview=whole[:10])}
+    engine = late._StopEngine(detail, [transient() for _ in range(4)] + [whole.encode()])
+    late._stopped_seat_receipt(world.root, stopped, engine, run, {"delegated_run_started": True, "delegated_run_id": run})
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_: engine)
+    if legacy_duty:
+        ctx = SimpleNamespace(task_id=late.TASK, drive_root=world.root)
+        assert review_pause.owe_unwaited_review(ctx, surface="change", retry_key=late.WAVE, record_id=late.RECORD)
+        review_state.update_state(world.root, lambda state: setattr(state.attempts[-1], "owed_roster_publication", False))
+
+    with deny_real_network() as attempts:
+        reads = [late._pass(world)]
+        assert review_state.load_state(world.root).attempts[-1].owed_roster_publication
+        reads.extend(late._pass(world) for _ in range(4))
+
+    assert not attempts
+    assert reads[0].count("op-t1_prompt") == 1, reads
+    assert all(reads[0].count(f"op-{seat}_{suffix}") == 1 for seat in ("s2", "cpl")
+               for suffix in ("prompt", "response")), reads
+    assert not any(reads[1:3]), reads  # the retries while the stop's artifact still fails read none of them again
+    assert len(late._late_marks(world.root)) == 1 and late._purchases(world.root) == world.purchases
