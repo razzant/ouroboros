@@ -10,7 +10,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
 from ouroboros.manual_pricing import StreamTiers, stream_tier, tier_reports
@@ -908,6 +908,9 @@ _ANSWER_CODE_KEYS = ("code", "type", "provider_code", "provider_error_code", "er
 _ANSWER_WALK_LIMIT = 400  # nodes and JSON scans of one answer: a parser bound, never a judgment
 _SSE_FRAME = re.compile(r"(?:^|\n)[ \t]*(?:(?:data|event|id|retry)[ \t]*:|:)[^\n]*")
 _CITATION_MARKER = re.compile(r"previous (?:response|diagnostic)\s*:", re.I)
+_PYDANTIC_LOC = re.compile(
+    r"^\[\{['\"]type['\"]:\s*['\"](?:extra_forbidden|string_type)['\"],\s*['\"]loc['\"]:\s*\(([^()]{1,200})\)"
+    r"""(?:,\s*['"]msg['"]:\s*(['"])(?P<msg>(?:\\.|[^\\])*?)\2)?""")
 
 
 def _wire_envelope(prefix: str) -> bool:
@@ -941,6 +944,7 @@ class ProviderAnswer:
 
     objects: Tuple[AnswerObject, ...] = field(default=(), repr=False, compare=False)  # structural fields, read once with the sentences
     walk_complete: bool = field(default=True, repr=False, compare=False)  # the bounded walk did not exhaust its budget
+    validator_echo: bool = field(default=False, repr=False, compare=False)
 
     def own_codes(self) -> List[str]:
         return [code for _speaker, code, history in self.codes if not history]
@@ -997,23 +1001,28 @@ class ProviderAnswer:
 
 
 def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
-                    omit_field: Optional[Callable[[dict, str], bool]] = None) -> ProviderAnswer:
-    """Read one provider answer structurally; no gateway is named and no phrase matched.
+                    include_request_echoes: bool = False) -> ProviderAnswer:
+    """Read the body and its explicit causes, or one supplied reply, by structure rather than gateway name.
 
-    ``source`` is an exception (its received body, then its explicit causes') or a body. Every error object at
-    any depth is read. A sentence is any string with a space, under any key (a ``message`` also as one word); JSON
-    inside a string is opened (the string itself, SSE ``data:`` lines, an object with words around it, whose words
-    stay a sentence); an explicit citation tail after ``previous response:`` / ``previous diagnostic:`` (#3858) is
-    not part of this answer. Codes are ``code``/``type`` and a gateway's typed metadata fields, never ``param``.
-    ``provider_name`` names who speaks below it. A list holds earlier attempts (history) only where its own
-    document also states a sentence outside lists; otherwise the list is the answer. An engine-typed problem
-    (``problem``) keeps its typed attributes only (``typed_values``): its message is the engine's, its body private.
-    Explicit histories can be excluded even without current prose; ``omit_field`` skips fields before reading them.
+    Strings with spaces (and any nonempty ``message``) give sentences; bare, SSE and inline JSON give objects.
+    Prose around JSON stays a sentence; citation tails (#3858) and a validator's echoed input give no provider
+    evidence. ``provider_name`` names the speaker; typed error codes include metadata but never ``param``.
+    Lists are history only if their document states prose outside lists; callers can exclude explicit histories
+    even without it. Engine ``problem`` wrappers speak only via ``typed_values``. The raw quote conflict check
+    alone keeps the unfiltered walk for its conservative work/billing proof.
     """
-    said: List[Tuple[str, str, bool]] = []
-    codes: List[Tuple[str, str, bool]] = []
-    objects = []
-    left = [_ANSWER_WALK_LIMIT]
+    objects, left, validator_echo = [], [_ANSWER_WALK_LIMIT], False
+
+    def fields(node: dict):
+        nonlocal validator_echo
+        for key, value in node.items():
+            if not include_request_echoes and key == "input" and isinstance(node.get("loc"), list) and isinstance(node.get("msg"), str):
+                validator_echo = True
+                continue
+            if not include_request_echoes and key == "message" and isinstance(value, str) and (match := _PYDANTIC_LOC.match(value)):
+                validator_echo = True
+                value = match["msg"] or ""
+            yield key, value
 
     def opened(text: str) -> Tuple[List[Tuple[Any, bool]], str]:
         found, kept, index, decoder = [], [], 0, json.JSONDecoder()
@@ -1026,30 +1035,26 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
                 value, end = None, start + 1
             document = isinstance(value, dict) and bool(value)
             segment = text[index:start] if document else text[index:end]
-            if not cited and (marker := _CITATION_MARKER.search(segment)):
-                kept.append(segment[:marker.start()])
-                cited = True
-            elif not cited:
-                kept.append(segment)
-            if document:
-                inline = inline or not _wire_envelope(segment)
-                if not cited:
+            if not cited:
+                marker = _CITATION_MARKER.search(segment)
+                kept.append(segment[:marker.start()] if marker else segment)
+                cited = marker is not None
+                if document and not cited:
+                    inline = inline or not _wire_envelope(segment)
                     found.append((value, inline))
             index = end
-        tail = text[index:]
         if not cited:
-            marker = _CITATION_MARKER.search(tail)
-            kept.append(tail[:marker.start()] if marker else tail)
+            marker = _CITATION_MARKER.search(text, index)
+            kept.append(text[index:marker.start() if marker else None])
             cited = marker is not None
         raw_words = "".join(kept)
-        words = "" if (found and not inline and not cited and _wire_envelope(raw_words)) else " ".join(raw_words.split())
-        return found, words
+        return found, "" if found and not inline and not cited and _wire_envelope(raw_words) else " ".join(raw_words.split())
 
     def states(node: Any) -> bool:
         return isinstance(node, dict) and any(
             states(value) or (isinstance(value, str) and key not in _ANSWER_CODE_KEYS and key != "provider_name"
                               and " " in opened(value)[1])
-            for key, value in node.items() if omit_field is None or not omit_field(node, key))
+            for key, value in fields(node))
 
     def walk(node: Any, speaker: str, history: bool, lists_are_history: bool, parent: int = -1,
              inline: bool = False, via: str = "") -> None:
@@ -1060,21 +1065,18 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
             for item in node:
                 walk(item, speaker, history or lists_are_history, lists_are_history, parent, inline, "[]")
             return
-        if isinstance(node, str):
-            node = {"": node}
-        if not isinstance(node, dict):
+        if not isinstance(node, (dict, str)):
             return
-        index, said_start, code_start = len(objects), len(said), len(codes)
-        if isinstance(node.get("provider_name"), str) and node["provider_name"].strip():
-            speaker = node["provider_name"].strip()
-        inner, error_text, message = [], [], ""
-        for key, value in sorted(node.items(), key=lambda item: item[0] != "message"):  # its message leads
-            if ((exclude_attempt_history and key in ("previous_errors", "attempts", "history"))
-                    or (omit_field is not None and omit_field(node, key))):
+        node = {"": node} if isinstance(node, str) else node
+        name = node.get("provider_name")
+        speaker = (name.strip() or speaker) if isinstance(name, str) else speaker
+        index, inner, sentences, codes, error_text, message = len(objects), [], [], [], [], ""
+        for key, value in sorted(fields(node), key=lambda item: item[0] != "message"):  # its message leads
+            if exclude_attempt_history and key in ("previous_errors", "attempts", "history"):
                 continue
             if key in _ANSWER_CODE_KEYS:
                 if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
-                    codes.append((speaker, str(value).strip(), history))
+                    codes.append(str(value).strip())
             elif isinstance(value, str) and key != "provider_name":
                 documents, words = opened(value)
                 if key == "message":
@@ -1082,32 +1084,29 @@ def provider_answer(source: Any, *, exclude_attempt_history: bool = False,
                 elif words and key in ("", "detail", "raw"):
                     error_text.append((key, words))
                 if " " in words or (words and key == "message"):  # a ``message`` is a sentence even as one word
-                    said.append((speaker, words, history))
+                    sentences.append(words)
                 inner.extend((document, None, embedded, key) for document, embedded in documents)
             elif isinstance(value, (dict, list)):
                 inner.append((value, lists_are_history, inline, key))
-        objects.append(AnswerObject(node, parent, speaker, history,
-                                    tuple(row[1] for row in said[said_start:]),
-                                    tuple(row[1] for row in codes[code_start:]), message, inline, via, tuple(error_text)))
+        objects.append(AnswerObject(node, parent, speaker, history, tuple(sentences), tuple(codes),
+                                    message, inline, via, tuple(error_text)))
         for value, rule, embedded, key in inner:  # an opened document applies the history rule to itself
             walk(value, speaker, history, states(value) if rule is None else rule, index, inline or embedded, key)
 
-    def read(payload: Any) -> Optional[int]:
+    raised = isinstance(source, BaseException)
+    status = None
+    for item in ((source, source.__cause__, getattr(source.__cause__, "__cause__", None)) if raised else (source,)):
+        if raised and (item is None or isinstance(getattr(item, "problem", None), dict)):
+            continue
+        payload = provider_failure_payload(item) if raised else item
         top = payload["error"] if isinstance(payload, dict) and isinstance(payload.get("error"), (dict, str)) else payload
         walk(top, "", False, states(top))
-        code = top.get("code") if isinstance(top, dict) else None
-        return code if type(code) is int and 100 <= code <= 599 else None
-
-    status = None
-    if isinstance(source, BaseException):
-        for error in (source, source.__cause__, getattr(source.__cause__, "__cause__", None)):  # explicit causes only
-            if error is not None and not isinstance(getattr(error, "problem", None), dict):
-                read(provider_failure_payload(error))
-    else:
-        status = read(source)
-    for rows in (said, codes):
-        rows.sort(key=lambda row: row[2])  # the current path first, then earlier attempts
-    return ProviderAnswer(status, tuple(dict.fromkeys(said)), tuple(dict.fromkeys(codes)), tuple(objects), left[0] > 0)
+        if not raised and isinstance(top, dict) and type(code := top.get("code")) is int and 100 <= code <= 599:
+            status = code
+    ordered = sorted(objects, key=lambda obj: obj.history)  # the current path first, then earlier attempts
+    said = tuple(dict.fromkeys((o.speaker, text, o.history) for o in ordered for text in o.sentences))
+    codes = tuple(dict.fromkeys((o.speaker, code, o.history) for o in ordered for code in o.codes))
+    return ProviderAnswer(status, said, codes, tuple(objects), left[0] > 0, validator_echo)
 
 
 def refusal_failure_payload(error: BaseException) -> Any:
@@ -1372,7 +1371,8 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, provider:
         return bool(validate_rejection and not validate_rejection(status or body_status, error))
     # Read each quoted JSON/SSE reply, not just the recognizable objects in a diagnostic excerpt.
     try:
-        if not (replies := quoted_replies(quoted)) or not (answer := provider_answer({"raw": replies})).walk_complete:
+        if not (replies := quoted_replies(quoted)) or not (answer := provider_answer(
+                {"raw": replies}, include_request_echoes=True)).walk_complete:
             return True
     except (ValueError, RecursionError):
         return True

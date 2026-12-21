@@ -734,6 +734,8 @@ def _refuse_listed_tool_result(monkeypatch, case):
     pytest.param("detail", '  {"code":"invalid_api_key","records":[1,2]}\r\n', id="detail-echoes-code"),
     pytest.param("serialized", '  {"error_type":"invalid_api_key","records":[1,2]}\r\n',
                  id="serialized-echoes-error-type"),
+    pytest.param("detail", '  {"code":"context_length_exceeded"}\r\n', id="detail-echoes-size-code"),
+    pytest.param("serialized", "  The previous report mentioned a context window.\r\n", id="serialized-echoes-size-words"),
 ])
 def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, text, row, model, asynchronous):
     server, evidence = peer
@@ -758,6 +760,69 @@ def test_sealed_tool_result_returns_to_its_string(peer, monkeypatch, case, text,
         assert system.pop("cache_control") == tool.pop("cache_control") == HOUR
     assert first == second and not evidence.exists() and "request_wire" not in usage
     assert usage.get("prompt_cache_ttl") == (None if case == "prose" else "1h")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("case,provider_fields", [
+    pytest.param("detail", {"code": "context_length_exceeded"}, id="provider-size-code"),
+    pytest.param("serialized", {"detail": "This model's maximum context length is 128000 tokens."},
+                 id="provider-size-words"),
+])
+def test_a_provider_size_refusal_still_withholds_string_repair(peer, monkeypatch, asynchronous, case, provider_fields):
+    from ouroboros.llm_attempt import is_size_refusal
+
+    server, evidence = peer
+    row, model = FIXED[int(asynchronous)]
+    route = _route(row, model, monkeypatch, server)
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous)
+
+    def refuse():
+        status, body = _sealed_refusal(server.requests[-1][1], case)
+        return httpx.Response(status, json={**body, **provider_fields})
+
+    _install_response(monkeypatch, refuse)
+    with pytest.raises(openai.APIStatusError) as failure:
+        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    [(request, body)] = server.requests
+    _assert_binding(request, body, row, model)
+    assert body["messages"][3]["content"][0]["cache_control"] == HOUR
+    assert is_size_refusal(failure.value) and not evidence.exists()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("denied", [False, True], ids=["quoted-key-code", "provider-key-code"])
+def test_terminal_validator_diagnostic_uses_only_the_providers_key_refusal(peer, tmp_path, monkeypatch, asynchronous, denied):
+    from ouroboros.failure_classification import confirmed_api_key_refusal
+    from ouroboros.route_health import API_KEY_AUTH, active_connection_refusal
+
+    server, evidence = peer
+    row, model = FIXED[int(asynchronous)]
+    route = _route(row, model, monkeypatch, server)
+    text = '  {"error_type":"invalid_api_key"}\r\n'
+    transcript = _sealed_transcript(route, server, asynchronous=asynchronous, text=text)
+
+    def refuse():
+        status, body = _sealed_refusal(server.requests[-1][1], "serialized")
+        if denied:
+            body["metadata"] = {"error_type": "invalid_api_key"}
+        return httpx.Response(status, json=body)
+
+    _install_response(monkeypatch, refuse)
+    # Observe the failed attempt before a successful retry could clear its connection episode.
+    with single_physical_send(lambda _: None), pytest.raises(openai.BadRequestError) as failure:
+        _chat(route, transcript, asynchronous=asynchronous, tools=TOOLS)
+    [(request, body)] = server.requests
+    _assert_binding(request, body, row, model)
+    assert body["messages"][3]["content"] == [{"type": "text", "text": text, "cache_control": HOUR}]
+    rev = failure.value.physical_attempt_capture.connection_revision
+    assert rev and not evidence.exists()
+    episode = active_connection_refusal(tmp_path, row["kind"], row["name"], current_revision=rev)
+    assert confirmed_api_key_refusal(failure.value, model=route, use_local=False) == (API_KEY_AUTH if denied else "")
+    if denied:
+        assert (episode["status_code"], episode["code"], episode["words"]) == (
+            400, "invalid_api_key", "Input should be a valid string")
+    else:
+        assert episode is None
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

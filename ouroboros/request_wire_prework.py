@@ -23,13 +23,11 @@ _LITELLM_PATH = re.compile(
     rf"(?:unknown|unsupported) parameter:\s*['\"`]({FIELD_PATH})['\"`]")
 # Match the whole diagnostic: generic "invalid request" text alone names no field.
 _UNSUPPORTED_HINT = re.compile(r"^invalid request:\s*['\"`]?(cache_control)['\"`]? is not supported\.?$")
-_PYDANTIC_LOC = re.compile(
-    r"^\[\{['\"]type['\"]:\s*['\"](?:extra_forbidden|string_type)['\"],\s*['\"]loc['\"]:\s*\(([^()]{1,200})\)")
 
 
 def diagnostic_field_path(message: str) -> str:
     """Read the field of a leading diagnostic, including LiteLLM and serialized Pydantic errors."""
-    if match := _PYDANTIC_LOC.match(message):
+    if match := usage._PYDANTIC_LOC.match(message):
         parts = [part.strip().strip("'\"") for part in match[1].split(",")]
         if all(re.fullmatch(r"[a-z_]+|-?[0-9]{1,9}", part) for part in parts) and len(
                 re.findall(r"['\"]loc['\"]\s*:", message)) == 1:
@@ -47,7 +45,7 @@ def string_refusal_path(message: str, typed: str = "") -> str:
     if ("string_type" not in head and "input should be a valid string" not in head) or len(
             re.findall(r"['\"]loc['\"]", message)) > 1:
         return ""
-    stated = diagnostic_field_path(message) if _PYDANTIC_LOC.match(message) else ""
+    stated = diagnostic_field_path(message) if usage._PYDANTIC_LOC.match(message) else ""
     paths = {re.sub(r"\[(\d+)\]", r".\1", path).removeprefix("body.").removesuffix(".str")
              for path in (typed, stated) if path}
     return (typed or stated).removeprefix("body.") if len(paths) == 1 else ""

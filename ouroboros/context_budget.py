@@ -667,8 +667,8 @@ def size_refusal(answer: Any, status: Optional[int], typed: Any = (), printed: s
     evidence counts from the current path first, then earlier upstream attempts when no current cause excludes it:
     a typed size code (``typed``, also among the failure's own ``typed`` values), the documented Z.ai 1261 pair on
     one current object (``paired_size_refusal``, #3858), then the frozen list, which is the phrase markers and the
-    unit-guarded parser above, never extended (``frozen``; a failure whose body does not carry the words still
-    speaks through its ``printed`` form, which is never quoted); HTTP 413 alone (``status_413``). The basis says
+    unit-guarded parser above, never extended (``frozen``; the unquoted ``printed`` fallback cannot repeat a
+    validator's echoed input); HTTP 413 alone (``status_413``). The basis says
     what the answer may teach (``context_window.record_refusal``). A caller that types causes of another kind
     applies them first; Z.ai's 1214 parameter refusal citing an earlier response (``cited_size_refusal``) is none.
     """
@@ -703,7 +703,7 @@ def size_refusal(answer: Any, status: Optional[int], typed: Any = (), printed: s
         for speaker, text, history in answer.said:
             if history and context_overflow_message(text):
                 return "frozen", "", speaker, text
-    if printed and context_overflow_message(printed):
+    if printed and not answer.validator_echo and context_overflow_message(printed):
         return "frozen", "", "", ""
     return ("status_413", "", *answer.innermost()) if status == 413 else None
 
