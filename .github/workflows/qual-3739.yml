@@ -1,0 +1,220 @@
+name: Focused progress-delivery qualification
+run-name: Progress delivery qualification · ${{ github.sha }}
+'on':
+  push:
+    branches: ['qa/3739-progress-write-20261221-r3']
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    if: ${{ github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 270
+    env:
+      QA_REPOSITORY: razzant/ouroboros
+      QA_BRANCH: qa/3739-progress-write-20261221-r3
+      QUAL_5612: bee017b61fdad560ba0fa71c8b6e7c82f0ba528a
+      QUAL_PARENT: 164a7cfc85f1eeaeaf61adce7d6ea532fd7c2958
+      QUAL_CANDIDATE: 6ce5b2d03a38dfb01c3ccc46dc6865e598db8ece
+      QUAL_TREE: a0e82b018c6222256db123636de0b75d11548e97
+      QUAL_TOOL_SHA256: 04482693aa0bc7d66f0033531d0f597188cee605264477d59a51527d47b5bfa1
+      GIT_OPTIONAL_LOCKS: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Admit the first attempt on the new qualification branch
+        timeout-minutes: 1
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT" = "$QA_REPOSITORY:push:1"
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          [[ "$QA_BRANCH" =~ ^qa/3739-[a-z0-9-]+$ ]]
+          test "$GITHUB_REF" = "refs/heads/$QA_BRANCH"
+          test "$BEFORE:$AFTER:$GITHUB_WORKFLOW_SHA" = "0000000000000000000000000000000000000000:$GITHUB_SHA:$GITHUB_SHA"
+          for value in "$QUAL_5612" "$QUAL_PARENT" "$QUAL_CANDIDATE" "$QUAL_TREE"; do
+            [[ "$value" =~ ^[0-9a-f]{40}$ ]]
+          done
+          [[ "$QUAL_TOOL_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf 'QUAL_PUBLIC=%s/qual-3739-public\nQUAL_PRIVATE=%s/qual-3739-private\nPLAYWRIGHT_BROWSERS_PATH=%s/qual-3739-browsers\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 8
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind carrier, product tree and Development first-parent chain
+        id: subject
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $QUAL_CANDIDATE"
+          test "$(git rev-list --parents -n 1 "$QUAL_CANDIDATE")" = "$QUAL_CANDIDATE $QUAL_PARENT"
+          test "$(git rev-parse "$QUAL_CANDIDATE^{tree}")" = "$QUAL_TREE"
+          git rev-list --first-parent refs/remotes/origin/ouroboros | grep -Fx "$QUAL_PARENT" > /dev/null
+          git rev-list --first-parent "$QUAL_PARENT" | grep -Fx "$QUAL_5612" > /dev/null
+          expected=$(printf 'A\t.github/qual-3739.py\nA\t.github/workflows/qual-3739.yml')
+          observed=$(git diff --no-ext-diff --no-renames --name-status "$QUAL_CANDIDATE" "$GITHUB_SHA" -- | LC_ALL=C sort)
+          test "$observed" = "$expected"
+          for path in .github/qual-3739.py .github/workflows/qual-3739.yml; do
+            [[ "$(git ls-tree "$GITHUB_SHA" -- "$path")" == '100644 blob '* ]]
+          done
+          mkdir -m 700 "$QUAL_PUBLIC" "$QUAL_PRIVATE"
+          git show "$GITHUB_SHA:.github/qual-3739.py" > "$RUNNER_TEMP/qual-3739.py"
+          printf '%s  %s\n' "$QUAL_TOOL_SHA256" "$RUNNER_TEMP/qual-3739.py" | sha256sum --check --status
+          git checkout --detach "$QUAL_CANDIDATE"
+      - name: Resolve the static test scope and verify lane ownership
+        id: plan
+        timeout-minutes: 3
+        run: python3 -I -S "$RUNNER_TEMP/qual-3739.py" plan
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        if: ${{ steps.plan.outcome == 'success' }}
+        timeout-minutes: 18
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        timeout-minutes: 4
+        with:
+          node-version: '22'
+      - name: Check the locked interpreter, plugins and source-only imports
+        id: ready
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          .venv/bin/python -I - "$OUROBOROS_CI_INTERPRETER" <<'PY'
+          import importlib
+          import importlib.metadata as md
+          import importlib.util
+          import pathlib, sys
+          prefix = pathlib.Path(sys.argv[1]).resolve().parent.parent
+          if pathlib.Path(sys.base_prefix).resolve() != prefix or sys.base_prefix == sys.prefix:
+              raise SystemExit('unexpected base interpreter or missing venv')
+          if importlib.util.find_spec('ouroboros') is not None:
+              raise SystemExit('candidate must not be installed in this venv')
+          if int(md.version('pytest').split('.')[0]) < 9:
+              raise SystemExit('pytest must include the native subtests fixture')
+          for dist, module in (('pytest-timeout', 'pytest_timeout'), ('pytest-xdist', 'xdist.plugin'),
+                               ('anyio', 'anyio.pytest_plugin')):
+              entries = md.distribution(dist).entry_points
+              if not any(ep.group == 'pytest11' and ep.module == module for ep in entries):
+                  raise SystemExit(f'missing pytest entry point: {dist}')
+              importlib.import_module(module)
+          importlib.import_module('playwright.sync_api')
+          importlib.import_module('PIL.Image')
+          PY
+          env -i PATH="$PATH" .venv/bin/python -B - <<'PY'
+          from importlib.util import find_spec
+          from pathlib import Path
+          repo = Path.cwd()
+          for name, relative in (('ouroboros', 'ouroboros/__init__.py'), ('supervisor', 'supervisor/__init__.py'),
+                                 ('tests', 'tests/__init__.py'), ('server', 'server.py')):
+              spec = find_spec(name)
+              if spec is None or not spec.origin or Path(spec.origin).resolve() != (repo / relative).resolve():
+                  raise SystemExit(f'wrong source import: {name}')
+          PY
+          [[ "$(node --version)" == v22.* ]]
+      - name: Changed and adjacent delivery tests, Manager, SSE and process custody
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 44
+        run: .venv/bin/python -I -S "$RUNNER_TEMP/qual-3739.py" affected
+      - name: Contracts, documentation and inventories
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 16
+        run: .venv/bin/python -I -S "$RUNNER_TEMP/qual-3739.py" contracts
+      - name: Size and first-request growth against the exact parent
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 30
+        run: .venv/bin/python -I -S "$RUNNER_TEMP/qual-3739.py" size
+      - name: Keyless context-gate selection, single pass
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 39
+        run: .venv/bin/python -I -S "$RUNNER_TEMP/qual-3739.py" context
+      - name: History cost at k=30
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 10
+        run: .venv/bin/python -I -S "$RUNNER_TEMP/qual-3739.py" cost
+      - name: Live-set cost at k=1 and k=30
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 20
+        run: .venv/bin/python -I -S "$RUNNER_TEMP/qual-3739.py" cost-live
+      - name: Web progress consumers, Node
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 6
+        run: .venv/bin/python -I -S "$RUNNER_TEMP/qual-3739.py" node
+      - name: Install the locked Playwright browsers and pinned driver Node
+        id: browsers
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          registered=$(git ls-files -- node-standalone/)
+          test -z "$registered"
+          [[ ! -e node-standalone && ! -L node-standalone ]]
+          git check-ignore -q -- node-standalone/bin/node
+          .venv/bin/python -I -S scripts/ci_browser_install.py --attempt-seconds 180 --pinned-node chromium webkit \
+            > "$QUAL_PRIVATE/browser-install.out" 2>&1 || {
+              rc=$?
+              printf 'Browser install failed (exit %s).\n' "$rc" >&2
+              exit "$rc"
+            }
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+      - name: Browser reconnect and reload on both engines
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 12
+        run: .venv/bin/python -I "$RUNNER_TEMP/qual-3739.py" browser
+      - name: Reconcile receipts and mark unobserved lanes
+        id: summary
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          STATIC_SCOPE: ${{ steps.plan.outcome }}
+          LOCKED_ENVIRONMENT: ${{ steps.python.outcome }}
+          RUNTIME_CHECK: ${{ steps.ready.outcome }}
+          BROWSER_INSTALL: ${{ steps.browsers.outcome }}
+        run: |
+          printf '\nStatic scope: **%s**; locked environment: **%s**; runtime precheck: **%s**; browser install: **%s**.\n' \
+            "$STATIC_SCOPE" "$LOCKED_ENVIRONMENT" "$RUNTIME_CHECK" "$BROWSER_INSTALL" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I -S "$RUNNER_TEMP/qual-3739.py" summary
+      - name: Upload scoped receipts and qualified synthetic frames
+        id: upload
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        timeout-minutes: 5
+        with:
+          name: qual-3739-ubuntu-${{ env.QUAL_CANDIDATE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-3739-public/subject.json
+            ${{ runner.temp }}/qual-3739-public/receipts/plan.json
+            ${{ runner.temp }}/qual-3739-public/receipts/affected.json
+            ${{ runner.temp }}/qual-3739-public/receipts/contracts.json
+            ${{ runner.temp }}/qual-3739-public/receipts/size.json
+            ${{ runner.temp }}/qual-3739-public/receipts/context.json
+            ${{ runner.temp }}/qual-3739-public/receipts/cost.json
+            ${{ runner.temp }}/qual-3739-public/receipts/cost-live.json
+            ${{ runner.temp }}/qual-3739-public/receipts/node.json
+            ${{ runner.temp }}/qual-3739-public/receipts/browser.json
+            ${{ steps.summary.outputs.frame_paths }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record the artifact identity
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        timeout-minutes: 1
+        env:
+          UPLOAD: ${{ steps.upload.outcome }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          printf '\nArtifact upload: **%s**; ID `%s`; digest `%s`.\n' \
+            "$UPLOAD" "${ARTIFACT_ID:-unavailable}" "${ARTIFACT_DIGEST:-unavailable}" >> "$GITHUB_STEP_SUMMARY"
+          test "$UPLOAD" = success && test -n "$ARTIFACT_ID" && test -n "$ARTIFACT_DIGEST"
