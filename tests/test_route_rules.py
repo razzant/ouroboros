@@ -792,6 +792,14 @@ def test_both_money_gates_price_the_evaluator_without_the_leads_tier_or_search(w
                                                                   "reason": "here"}
 
 
+def _assert_changed_recipient_guidance(guidance):
+    assert "was not asked" in guidance
+    assert "recipient than the one confirmed" in guidance
+    assert "check any work already done" in guidance
+    assert "choose a model by name" in guidance
+    assert "start a separate task" in guidance
+
+
 def test_only_the_ruled_lead_send_passes_its_dispatch_guard(world, monkeypatch):
     from ouroboros import llm_attempt, loop_llm_call, routing_policy
     from ouroboros.llm_attempt import ProviderPolicyRefusal
@@ -825,7 +833,8 @@ def test_only_the_ruled_lead_send_passes_its_dispatch_guard(world, monkeypatch):
         with route_rules.lead_send(ctx, "acme/large", False, scope()):
             pytest.fail("a lead whose recipient moved sends nothing")
     assert isinstance(refused.value, llm_attempt.RoutingRefusal) and entered == ["scope"] * 3
-    assert refused.value.code == llm_attempt.ROUTING_WITHHELD and "another recipient" in refused.value.presend_guidance
+    assert refused.value.code == llm_attempt.ROUTING_WITHHELD
+    _assert_changed_recipient_guidance(refused.value.presend_guidance)
     assert loop_llm_call.classify_llm_exception(refused.value).kind == loop_llm_call.HOST_DISPATCH_WITHHELD
 
 
@@ -993,7 +1002,7 @@ def test_the_pinned_lead_that_meets_another_recipient_where_it_leaves_is_withhel
         with pytest.raises(llm_attempt.RoutingRefusal) as refused:
             meets(error)
         assert refused.value.code == llm_attempt.ROUTING_WITHHELD and refused.value.__cause__ is error
-        assert "another recipient" in refused.value.presend_guidance
+        _assert_changed_recipient_guidance(refused.value.presend_guidance)
     # An ordinary fault, a helper's own refusal inside the send, and an unpinned send's refusal stay their own.
     for error, model, role in ((ConnectionUnavailable("fiction", "missing"), "acme/large", ""),
                                (EngineRefused("vision"), "acme/large", ""),
