@@ -391,7 +391,8 @@ for (const attempt of [1, 2]) test(`R5: repeating a running scalar does not iden
         { task_attempt: attempt, ...(total === undefined ? {} : { tool_calls: total }) });
     const shown = () => [record.toolCalls, record.toolCallsAtLeast, record.items[0]?.headline, record.items[0]?.phase];
     read(settled(2), 3);
-    assert.deepEqual(shown(), [3, 3, '≥3 tool calls', 'result'], 'only c1 and c2 have identified settlements');
+    // Before c4, the first attempt can use the reported count. On retry an earlier attempt can add unseen work.
+    assert.deepEqual(shown(), attempt === 1 ? [3, null, '3 tool calls', 'result'] : [3, 3, '≥3 tool calls', 'result']);
     upsertToolFoldRow(record, live(record, 'start', 'c4', { attempt }), '12:00:00', TS);
     const liveStart = shown();
     read([...settled(2), start], 3);
