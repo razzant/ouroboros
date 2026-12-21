@@ -3,8 +3,7 @@
 Descent through my own tellings. Each relation is named as what it is, and no other is invented: a page
 *seals* rows and notes, a part *folds* members, an account *cites* source versions, a selection *replaces*
 records, a ``legacy`` section *retells* a positional range of its room, a telling *stands over* rows of any rooms
-and over record versions. No common parent and no containment
-tree is claimed; a room is no record, only the place its records and rows belong to.
+and over record versions. There is no common parent or containment tree; a room is the place of its records and rows.
 
 - **A room** (``room_id``): its acting tellings in publication order: its own records as
   ``ChronicleStore.room_records`` reads them, and every page recorded in another room that holds an acting seal
@@ -21,13 +20,10 @@ tree is claimed; a room is no record, only the place its records and rows belong
   section's range; a telling's rows as a page's, by room, then the records it holds and those it cites, each at the
   version it froze. A record with no such relation says so.
 
-A run is shown in reading order, but rows=true reads stored order, so each run's readers are its maximal
-stored-contiguous slices, a record's rows one apiece when its read names a gap: following them returns exactly the
-run's rows. A bound is a row's address when that reads the row back, else its copy address
-(``chat_chain.reader_address``). ``_read_sealed`` reads a record's exact digests in its room, within confirmed
-physical page bounds, its saved request's bounds or recorded ordinal bounds where available, takes one copy of
-each (``_taken``) and recovers when a recorded digest has none there. It names the other copies, missing rows
-and read gaps.
+A run follows reading order; rows=true reads stored order, so `_readers` names maximal stored-contiguous slices,
+one row apiece when a record's read has a gap. Following them returns exactly the run's rows. Bounds use
+``chat_chain.reader_address``. For exact saved digests, bounds, recovery and copy choice see ``_read_sealed``;
+``_sealed_facts`` names other copies, missing rows and read gaps.
 
 Each record line carries its kind and id, its status (a helper's draft, an accepted draft, a candidate, a
 withdrawn record), its author as the store records it (``memory_inventory.record_byline``), its period, its
@@ -36,18 +32,12 @@ counts, the corrections standing under it, its fold and teller, and its own firs
 records the instruction, otherwise labelled ``(record opening, no lead)``; then its exact readers.
 
 When the listed entries fit the tool's own page bound with room left, the next stored level is added whole, in
-stored order, labelled as context, and so on while a whole level fits; a level that does not fit is left to its
-readers, never cut to "the important" entries. The optional words filter (``dialogue_words``) keeps the records
-whose own text or one correction under them matches, each judged on its own, a cited source at the revision cited;
-it runs over the whole list before paging, so the page size never decides what matches. Runs of rows are not
-filtered, since this listing reads no row's words: each room's runs become one line naming a word search of that
-room over their period.
+stored order, labelled as context. A level that does not fit remains behind its readers, never reduced to
+"the important" entries. ``_filtered`` applies the words filter before paging, using a cited source's cited revision.
 
-Passive means: it never activates the chronicle and never runs the legacy import (``tools/chronicle._activated``
-is not called); before activation it reads nothing of the chronicle and names the gap, never "no untold rows".
-The store's own catch-up of its disposable index can still run on a read, as on every chronicle read. The
-chronicle's state is read once for the whole answer (``chronicle_store.capture``), the acting seals of a room in
-one more index statement.
+Passive: no activation or legacy import (``tools/chronicle._activated``); before activation the listing names that
+unknown, never "no untold rows". Normal disposable index catch-up may run. ``chronicle_store.capture`` reads one
+state per answer; a room's acting seals take one more index statement.
 """
 from __future__ import annotations
 
@@ -713,14 +703,16 @@ def _unseen(root: Path, entries: List[memory_inventory.Entry], matched: List[mem
 
 
 def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals: List[tuple], at: Mapping[int, int],
-            read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, open_tasks: set, earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
+            read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, open_tasks: set,
+            may_open: set, full_task: bool, earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
     """First selector wins. Unproved selectors share a default room; a conversation may hold other rooms.
     When different copies or a task's historical open-set fallback are uncertain, keep only a provable choice."""
     sha, room_taken = copies[0][0]["row_sha256"], False
     read, below, deferred, possible = read if sha in unseen else None, sha not in present, [], set()
     for (start, _end, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
         stream = conversation or tasks is not None
-        if (maybe_open := not (start or conversation or sha in opened)) and sha not in unseen and (tasks is None or tasks & open_tasks):
+        maybe_open = not (start or conversation or sha in opened or tasks is not None and full_task)
+        if maybe_open and sha not in may_open and (tasks is None or tasks & open_tasks):
             continue  # {to} requires openness; tasks fall back only if none were open
         floor = frontier if conversation else 0
         if (before := earlier.get(sha)) and (before[1] is None or before[1] >= floor) and low <= before[0] <= high:
@@ -764,13 +756,9 @@ _SEARCHED = {(False, False): "anywhere in the room", (True, True): "between the 
 
 def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], room: str, wanted: set,
                  whole: Dict[str, Any]) -> _Sealed:
-    """Find taken full digests in the logical room (``_taken``); keep intervening rows as reader separators.
-
-    A range page keeps confirmed coordinate fences after text revisions, or its resolved bounds when no hint is
-    contested (``_page_window``). Recover outside tentative bounds only up to proven edges; a span-chosen edge
-    can reach its requested bound (``_reaching``). Row addresses read the first identical copy still present;
-    ``_choose`` uses the original selectors for unpinned copies. For clipped or reversed legacy bounds, recover
-    by the saved ordinal span or search the room once per answer; a matching digest alone cannot prove its copy."""
+    """Read exact digests and intervening separators in the logical room. Range pages keep `_page_window`'s fences,
+    reaching only to proved requested edges. Recover clipped/reversed bounds by ordinal span or one room search per
+    answer. `_taken` pins an occurrence or reconstructs the saved selectors; digest equality alone cannot choose it."""
     first, last, named = _bounds(record, room)
     span, gaps, rooms = _recorded_span(record), set(), _rooms_of(record)
     if span and len(rooms) > 1 and whole.get("(shared)", (None,))[0] != record["id"]:
@@ -821,14 +809,26 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                 frontier = frontier if type(frontier) is int else 0
                 opened = {a["row_sha256"] for a, _, pos in entries if pos >= frontier and (not span or pos <= span[1])}
                 open_tasks = {str(row[field]) for _, row, pos in matched if pos >= frontier for field in chat_chain._LINEAGE_FIELDS if row.get(field)}
-                unseen.update(a["row_sha256"] for a, _, pos in entries if span and pos > span[1])
+                late = {a["row_sha256"] for a, _, pos in entries if span and pos > span[1]}
+                unseen.update(late)
+                end = (record.get("metadata") or {}).get("terminal_after_pos")  # the room's end at publication, not the selected span
+                end = end.get(room) if isinstance(end, Mapping) else end
+                full_task = type(end) is int and max(e[2] for e in matched) <= end < frontier
+                # A different message sharing the time is not evidence of an open copy. Check only disputed digests.
+                may_open = (unseen if gaps else late) if not full_task else set()
+                if not (full_task or gaps) and any(not start and not conv for start, _, conv, *_ in asked):
+                    probe_refs = unseen - opened - late - named_here.keys()
+                    probe = {e[0]["row_sha256"]: e for e in matched if e[0]["row_sha256"] in probe_refs}
+                    if probe:
+                        may_open |= chat_chain.held_from(root, room, probe.values(), 0, start_pos=frontier)
                 moved = {sha: seq for a, row, pos in matched if (sha := a["row_sha256"]) in unseen and sha not in named_here
                          and (seq := _earliest(root, whole, row, at[pos], kept)) < at[pos]}
                 positions = ({a["hint"].get("seq"): pos for a, _, pos in entries if span is None or span[0] <= pos <= span[1]}
                              if moved else {})
                 earlier = {sha: (seq, positions.get(seq)) for sha, seq in moved.items() if not settled or seq in positions}
                 choice = (asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
-                          {a["row_sha256"] for a, _, pos in matched if pos in firsts}, frontier, opened, open_tasks, earlier, unseen)
+                          {a["row_sha256"] for a, _, pos in matched if pos in firsts}, frontier,
+                          opened, open_tasks, may_open, full_task, earlier, unseen)
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
         return (*_taken(matched, firsts, named_here, settled, choice), firsts)
 

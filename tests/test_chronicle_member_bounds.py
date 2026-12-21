@@ -677,8 +677,8 @@ def test_a_released_telling_takes_the_copy_its_first_selector_to_hold_one_yielde
 
 
 @pytest.mark.parametrize(('frontier', 'legacy', 'taken'), [
-    (4, False, 3), (4, True, 3), (2, True, 2),
-], ids=['new-task-open', 'retained-task-open', 'retained-open-digest'])
+    (4, False, 3), (4, True, 3), (2, True, 2), (5, True, 2),
+], ids=['new-task-open', 'retained-task-open', 'retained-open-digest', 'retained-task-full-fallback'])
 def test_a_task_selector_before_a_range_respects_what_was_open(copied_room, tmp_path, monkeypatch,
                                                               frontier, legacy, taken):
     journal, (delayed, early, closing), opening = copied_room
@@ -695,7 +695,9 @@ def test_a_task_selector_before_a_range_respects_what_was_open(copied_room, tmp_
         _follow(writer, _ROOM, stop, end)  # only A2 had credit; legacy still chose it by stream position
     requested = [{'task_ids': [_WORK]}, {'from': start, 'to': stop}]
     node = _write(writer, 'telling', over=requested)['node_id']
-    saved = journal.get(node)['over']
+    record = journal.get(node)
+    saved = record['over']
+    assert record['metadata']['terminal_after_pos'][_ROOM] == 4
     assert saved['scope']['stream_span'] == [0, 4]
     assert Counter(saved['rooms'][_ROOM]) == Counter(map(chat_chain.source_row_id, (opening, delayed, early, closing)))
     before = journal.log_path.read_bytes()
@@ -1580,6 +1582,7 @@ def test_shared_digest_keeps_each_rooms_copy(tmp_path, monkeypatch, legacy):
     pytest.param(3, False, {0, 1, 2, 4}, id='open-copy'),
     pytest.param(4, False, {0, 2, 3, 4}, id='no-open-copy'),
     pytest.param(4, True, {0, 2, 4}, id='open-copy-without-provenance'),
+    pytest.param(4, 'other', {0, 2, 3, 4}, id='open-but-different-row'),
 ])
 def test_retained_open_to_considers_open_digest(tmp_path, frontier, append_copy, expected):
     o, x, b, t = (_row(minute, text) for minute, text in (
@@ -1597,7 +1600,8 @@ def test_retained_open_to_considers_open_digest(tmp_path, frontier, append_copy,
                                            'stream_span': [0, 4]})
     assert saved.ok, saved
     if append_copy:  # an open copy outside the saved span might be newer than the telling: it proves neither choice
-        dialogue_store.append(tmp_path, 'chat', dict(x))
+        appended = dict(x, text='Different words sent at the same time.') if append_copy == 'other' else dict(x)
+        dialogue_store.append(tmp_path, 'chat', appended)
     reader = _context(tmp_path, task='reader03')
     listing = _memory_read(reader, node_id=saved.record['id'], members=True)
     _, read = _follow_all(reader, listing)
