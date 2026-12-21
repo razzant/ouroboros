@@ -590,6 +590,8 @@ def test_l1_a_pass_longer_than_the_cadence_is_never_followed_at_once_by_another(
     with control._BOOK_LOCK:
         control._LOOK_OWED[0] = False
 
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))  # the 600 s cadences rest
+
     def tick():
         monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])  # the 20 s block is due
         started.clear()

@@ -841,7 +841,7 @@ def _work_delivery(ctx: Any, invocation_id: str, root: Optional[pathlib.Path], r
     """Managed (``work_domain``): this invocation's inputs materialized in the work domain, so the work engine reads
     their bytes there and nothing of the service. The folder is a session scratch its task's drive owns
     (``session_scratch_owners/inputs-<invocation>``, made by ``workspace_preflight._session_scratch`` apart from
-    ``execution``): the custody pass retires it once that task is over or its drive settles, a producer's retention
+    ``execution``): the scratch release retires it once that task is over, or its drive's settlement does, a producer's retention
     marker or an unlistable subtree holding it as any scratch's, and a plan-thread turn keeps naming it meanwhile.
     ``root``: the folderless scope the service staged, mirrored whole (``inputs.json`` included), whose folder made
     here is the run's own (``_folder_step``); else the selected rows' verified copies under ``inputs/selected`` with

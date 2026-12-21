@@ -216,6 +216,7 @@ def test_the_tick_starts_the_schedule_duty_only_when_a_pass_is_due(q, monkeypatc
     monkeypatch.setattr(sm, "_start_maintenance_thread", start)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [now])
     monkeypatch.setattr(sm, "_LAST_COLD_CUSTODY_SWEEP", [now])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(sm, "_stop_requested", lambda _stop=None: False)
     monkeypatch.setattr(q.queue, "BUDGET_ROOT_FENCES", {})

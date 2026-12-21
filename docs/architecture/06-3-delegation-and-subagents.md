@@ -110,7 +110,7 @@ The periodic custody pass reads candidate run and invocation identities before c
 
 **Measurements.** `subagent_metrics` folds a bounded live suffix off-lock from saved inode/offset; CAS commits cursor and totals. Cold coverage waits, unknown. Wakes never block appends: a busy store leaves `OWED` for the next publisher or repair (a pass claims `TAKEN`).
 
-`swarm_receipt`/`swarm_receipt_sources` record intervals, accounts and context pressure; `swarm_wait_facts` records selections. Boot refreshes once at adoption or file publication; later facts still revise it. Only within one usage commit can two task IDs share a root refresh, and only at the same complete tree/usage revision. Live actors keep receipts provisional. Never sum lifetimes for missing causal links or equate overlap with productivity. The mind decides `finish_task.swarm_comparison`, without thresholds.
+`swarm_receipt`/`swarm_receipt_sources` record intervals, accounts and context pressure; `swarm_wait_facts` records selections. Boot refreshes once at adoption or file publication; later facts still revise it. Only within one usage commit can two task IDs share a root refresh, and only at the same complete tree/usage revision. Live actors keep receipts provisional. A custody write that changes nothing publishes nothing, so a receipt whose last publication the store refused stands until the tree's next real publication; no scheduled reader waits on a provisional receipt. Never sum lifetimes for missing causal links or equate overlap with productivity. The mind decides `finish_task.swarm_comparison`, without thresholds.
 
 #### Run shape and mutation authority
 

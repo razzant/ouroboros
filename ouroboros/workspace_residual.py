@@ -746,7 +746,7 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
         return owner_keep.OWNER_KEEP
     try:
         if hold := worktree_removal.custody_hold(row, data, load_task_result(data, task_id, strict=True) or {},
-                                                 lambda root: held_runs(root).values()):
+                                                 lambda root, _open: held_runs(root).values()):
             return hold
     except Exception:
         return "record_unreadable"
