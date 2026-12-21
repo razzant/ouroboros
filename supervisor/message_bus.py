@@ -1330,7 +1330,7 @@ def _send_markdown(chat_id, text, *, role="", system_type="", **transport):
                                      **transport) if text else (False, "empty")
 
 
-def _live_message_meta(bridge, chat_id, task_id, meta, *, role, system_type, local_only, is_progress):
+def _live_message_meta(bridge_of, chat_id, task_id, meta, *, role, system_type, local_only, is_progress):
     from ouroboros.chat_references import live_transport, program_turn
 
     if not meta.get("reply_to"):
@@ -1343,7 +1343,7 @@ def _live_message_meta(bridge, chat_id, task_id, meta, *, role, system_type, loc
             DATA_DIR, task_id, live_only=is_progress and role == "system",
             root_task_id=meta.get("root_task_id") if meta.get("delegation_role") == "subagent" else "")
         if not local_only and "transport" not in meta and (carried := live_transport(
-                DATA_DIR, meta, lambda: bridge.chat_transport(chat_id), task_id,
+                DATA_DIR, meta, lambda: bridge_of().chat_transport(chat_id), task_id,
                 role=role, system_type=system_type, is_progress=is_progress)):
             meta["transport"] = carried  # live only: a room's binding stays its own
     return local_only
@@ -1369,7 +1369,7 @@ def _offer_progress(offer, withdraw, row, text, meta, *, local_only, role, linea
     row.pop("row_address", None)
     meta.pop("row_address", None)
     if live:
-        local_only = _live_message_meta(bridge, chat_id, task_id, meta, role=role, system_type=kind,
+        local_only = _live_message_meta(lambda: bridge, chat_id, task_id, meta, role=role, system_type=kind,
                                         local_only=local_only, is_progress=True)
     route = bridge.snapshot_progress_route(chat_id, task_id, meta, role, kind, local_only=local_only)
 
@@ -1485,9 +1485,20 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
 
         if not is_progress and task_id:
             display = {**meta, "chat_id": chat_id, "type": system_type, "direction": "system" if role == "system" else "out", "task_id": task_id}
-            answer_reference(DATA_DIR, meta, task_id, is_progress=is_progress, chat_id=chat_id, display_row=display)
-            if system_type == "project_completion_summary" and meta.get("reply_to"):
-                meta["reply_to"] = visible_source_reply(DATA_DIR, None, chat_id, reply=meta["reply_to"], display_row=display)
+            try:  # reads only: an answer whose source cannot be read now keeps its room and origin owed, unsent
+                with acquisition_budget(ACQUISITION_SLICE_SEC):
+                    answer_reference(DATA_DIR, meta, task_id, is_progress=is_progress, chat_id=chat_id,
+                                     display_row=display, strict_transport=require_write and not local_only)
+                if system_type == "project_completion_summary" and meta.get("reply_to"):
+                    meta["reply_to"] = visible_source_reply(DATA_DIR, None, chat_id, reply=meta["reply_to"], display_row=display)
+            except (OSError, StoreError, TypeError, ValueError) as exc:
+                from ouroboros.store import StoreBusy
+
+                detail = f"the answer source of task {task_id} cannot be read now"
+                refused = (StoreBusy(f"{detail}: {exc}", reason="contention") if isinstance(exc, StoreBusy)
+                           else StoreError(f"{detail} ({type(exc).__name__}: {exc})"))
+                refused.before_room_send = True  # no row, retry buffer or transport was touched
+                raise refused from exc
         if may_send is not None and not may_send():
             return False
         if is_progress and DATA_DIR:
@@ -1552,8 +1563,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             meta.update(projection_fields(stored), **rooms, **frame_project(DATA_DIR, stored, rooms.get("also_rooms", [])))
         if _text.strip() in ("", "\u200b"):
             return {"chat_id": chat_id}
-        bridge = get_bridge()
-        local_only = _live_message_meta(bridge, chat_id, task_id, meta, role=role, system_type=system_type,
+        # Read the bridge where the transport reads it: a missing one is that transport's refusal, after the row.
+        local_only = _live_message_meta(get_bridge, chat_id, task_id, meta, role=role, system_type=system_type,
                                         local_only=local_only, is_progress=is_progress)
         _live_notice(meta, _text, role, system_type)
 
@@ -1572,7 +1583,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             if fmt == "markdown":
                 receipt = _send_markdown(chat_id, _text, **transport, role=role, system_type=system_type, **local)
             else:
-                receipt = bridge.send_message(chat_id, _text, **transport, role=role, system_type=system_type, **local)
+                receipt = get_bridge().send_message(chat_id, _text, **transport, role=role, system_type=system_type, **local)
             if meta.get("delivery_id"):
                 ok, err = receipt
                 if not ok:

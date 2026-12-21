@@ -1103,17 +1103,17 @@ def turn_reply_transport(root, task_id: str, *, anchor: bool = True, strict: boo
     end's notice without the anchor, ``anchor`` False), when the owner's Telegram chat began it: an accepted exact
     Reply's address with its strict anchor, as the host accepted it and the turn carries it from its start
     (``TURN_ADDRESS``), so no read of the source row is needed; his late answer to a question there, the bot and
-    chat that answer came from (``late_answer_surface``). A helper inherits its root's surface without the root's
+    chat that answer came from (``late_telegram_surface``). A helper inherits its root's surface without the root's
     anchor. ``{}`` for every other turn: the room's binding, as before.
-    Ordinary host progress checks only live provenance (``live_only``). Unreadable answers ``{}``, or raises for ``strict``."""
+    Ordinary host progress checks only live provenance (``live_only``). If unreadable, return ``{}`` or raise in strict mode."""
     if not root or not task_id:
         return {}
     try:
         task = _turn_task(root, task_id, live_only=live_only)
-        address = reply_transport_from_metadata(root, _turn_metadata(task), anchor=anchor)
+        address = reply_transport_from_metadata(root, _turn_metadata(task), anchor=anchor, strict=strict)
         if not address and (root_id := _subagent_root(task)) and root_id != task_id:
             parent = _turn_task(root, root_id, live_only=live_only)
-            address = reply_transport_from_metadata(root, _turn_metadata(parent), anchor=False)
+            address = reply_transport_from_metadata(root, _turn_metadata(parent), anchor=False, strict=strict)
         return address
     except (OSError, ValueError, TypeError, StoreError):
         if strict:
@@ -1121,11 +1121,14 @@ def turn_reply_transport(root, task_id: str, *, anchor: bool = True, strict: boo
         return {}
 
 
-def reply_transport_from_metadata(root, metadata: dict, *, anchor: bool = True) -> dict:
+def reply_transport_from_metadata(root, metadata: dict, *, anchor: bool = True, strict: bool = False) -> dict:
     """Read the host's per-turn surface by value, separate from the room's binding."""
     carried = metadata.get(TURN_ADDRESS)
     if not (isinstance(carried, dict) and carried.get(ADDRESS) == REPLY_ADDRESS):
-        carried = late_answer_surface(root, metadata.get("late_answer"))
+        from ouroboros.owner_quiz import late_telegram_surface
+
+        surface = late_telegram_surface(root, metadata.get("late_answer"), strict=strict)
+        carried = {**surface, ADDRESS: REPLY_ADDRESS} if surface else {}
     if not (carried.get("kind") == "telegram" and str(carried.get("conversation_id") or "").lstrip("-").isdigit()
             and str(carried.get("bot_id") or "").isdigit()):
         return {}
@@ -1133,21 +1136,6 @@ def reply_transport_from_metadata(root, metadata: dict, *, anchor: bool = True) 
     if anchor and isinstance(carried.get("exact_reply"), dict):
         address["exact_reply"] = dict(carried["exact_reply"])
     return address
-
-
-def late_answer_surface(root, late) -> dict:
-    """The Telegram bot and chat the owner's late answer came from, as its question's record keeps it
-    (``answer_surface``, written with the answer the bundled bridge relayed), marked ``reply``, without an anchor;
-    ``{}`` for an answer from anywhere else, and for one recorded before the record kept its surface."""
-    from ouroboros.owner_quiz import accepted_telegram_surface, late_answer_ref, resolved_late_quiz
-
-    ref = late_answer_ref(late)
-    try:
-        block = resolved_late_quiz(root, ref) if ref else {}
-    except (OSError, ValueError, TypeError, StoreError):
-        return {}
-    surface = accepted_telegram_surface(block)
-    return {**surface, ADDRESS: REPLY_ADDRESS} if surface else {}
 
 
 def program_turn(root, task_id: str, *, live_only: bool = False, root_task_id: str = "") -> bool:
@@ -1174,18 +1162,20 @@ def delivery_transport(root, bound: dict, task_id) -> dict:
     return turn_reply_transport(root, str(task_id or "")) or bound
 
 
-def answer_reference(root, meta: dict, task_id: str, *, is_progress: bool, chat_id=1, display_row=None) -> None:
+def answer_reference(root, meta: dict, task_id: str, *, is_progress: bool, chat_id=1, display_row=None,
+                     strict_transport: bool = False) -> None:
     """The send seam's quote and address for one answer of ``task_id`` (``meta``, set only where absent): it quotes
     the owner message that began its turn (``origin_reply``, best effort), and answers where that turn's own address
     says (``turn_reply_transport``), its own row read or not. A row naming another source keeps the quote it names and
-    the room's binding; a host receipt names its address itself (``host_operation_reply_kwargs``). Progress gets
-    its address separately, without an anchor."""
+    the room's binding; a host receipt names its address itself (``host_operation_reply_kwargs``). A required
+    answer resolving its own address defers if the record is unreadable; progress gets its address separately."""
     if is_progress:
         return
     explicit = "reply_to" in meta
     if not explicit and (reply := origin_reply(root, task_id, meta, chat_id=chat_id, display_row=display_row)):
         meta.update(reply_to=reply, origin_reply=True)
-    if (not explicit or not meta["reply_to"]) and (exact := turn_reply_transport(root, task_id)):
+    if (not explicit or not meta["reply_to"]) and (exact := turn_reply_transport(
+            root, task_id, strict=strict_transport and "transport" not in meta)):
         meta.setdefault("transport", exact)
     elif ((row := _origin_row(root, task_id, meta if meta.get("origin_message_ref") else None))
           and telegram_chat_row(row.get("source"), row.get("chat_id"), row.get("client_message_id"))
