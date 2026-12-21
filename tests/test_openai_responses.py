@@ -1332,3 +1332,68 @@ def test_fallback_assistant_items_normalize_malformed_arguments_without_touching
     assert json.loads(args[1]) == {"raw": '{"cut": 1'}
     assert json.loads(args[2]) == {"raw": '{"x": NaN}'}
     assert json.loads(args[3]) == {"value": [1, 2]}
+
+
+class _EffortRefusal(Exception):
+    """SYNTHETIC: the same shape as the effort refusal above, a typed value refusal of ``reasoning.effort``."""
+    status_code, code, param = 400, "unsupported_value", "reasoning.effort"
+
+    def __init__(self):
+        message = ("Unsupported value: 'reasoning.effort' does not support 'xhigh' with this model. "
+                   "Supported values are: 'low', 'medium', and 'high'.")
+        super().__init__(message)
+        self.body = {"error": {"code": self.code, "param": self.param, "message": message,
+                               "type": "invalid_request_error"}}
+
+
+@pytest.mark.parametrize(("reply", "learned"), [
+    pytest.param(lambda: _body(_message('{"safe": true}', "final_answer")), True, id="final-answer"),
+    pytest.param(lambda: _body(_message('{"safe": true}', "commentary")), False, id="commentary"),
+    pytest.param(lambda: _body(_message('{"safe": true}', status="incomplete"), status="incomplete",
+                               reason="max_output_tokens"), False, id="output-cut"),
+])
+def test_a_repaired_tool_less_reply_teaches_its_tier_only_when_the_call_can_use_it(monkeypatch, tmp_path, reply,
+                                                                                    learned):
+    """The one-shot rule (``llm._one_shot_result``) also decides wire learning: a repaired send whose tool-less reply
+    is commentary or an output cut reaches the caller as ``UnusableReplyError`` and proves no compatibility, so the
+    next call asks for the requested tier again; a final answer teaches the repaired tier."""
+    from ouroboros import request_wire_contract
+
+    monkeypatch.setattr(request_wire_contract, "canonical_wire_evidence_root", lambda: tmp_path)
+    client = LLMClient(api_key="k")
+    captured = _install(monkeypatch, client, [_EffortRefusal(), reply(), _body(_message("Next.", "final_answer"))])
+    call = dict(messages=[{"role": "user", "content": "judge"}], model="openai::gpt-6.1-terra", reasoning_effort="xhigh")
+    if learned:
+        client.chat(**call)
+    else:
+        with pytest.raises(UnusableReplyError):
+            client.chat(**call)
+    client.chat(**call)
+    assert [request["reasoning"] for request in captured] == [
+        {"effort": "xhigh"}, {"effort": "high"}, {"effort": "high" if learned else "xhigh"}]
+
+
+@pytest.mark.parametrize(("reply", "learned"), [
+    pytest.param(lambda: _body(_message("Done.", "final_answer")), True, id="final-answer"),
+    pytest.param(lambda: _body(_call()), True, id="completed-tool-call"),
+    pytest.param(lambda: _body(_message("Reading.", "commentary")), True, id="commentary"),
+    pytest.param(lambda: _body(_message("Half", status="incomplete"), status="incomplete",
+                               reason="max_output_tokens"), False, id="output-cut"),
+    pytest.param(lambda: _body(_call(status="incomplete"), status="incomplete", reason="max_output_tokens"), False,
+                 id="output-cut-tool-call"),
+])
+def test_a_repaired_reply_with_tools_teaches_its_tier_only_when_finished(monkeypatch, tmp_path, reply, learned):
+    """With tools the caller (Main) continues commentary and resumes an output cut itself, so the call still returns,
+    but only a finished reply proves the repaired tier: an output cut, tool call or not, teaches nothing and the
+    next call asks for the requested tier again (``finalize_wire_response``)."""
+    from ouroboros import request_wire_contract
+
+    monkeypatch.setattr(request_wire_contract, "canonical_wire_evidence_root", lambda: tmp_path)
+    client = LLMClient(api_key="k")
+    captured = _install(monkeypatch, client, [_EffortRefusal(), reply(), _body(_message("Next.", "final_answer"))])
+    call = dict(messages=[{"role": "user", "content": "go"}], model="openai::gpt-6.1-terra", reasoning_effort="xhigh",
+                tools=[_tool()])
+    client.chat(**call)
+    client.chat(**call)
+    assert [request["reasoning"] for request in captured] == [
+        {"effort": "xhigh"}, {"effort": "high"}, {"effort": "high" if learned else "xhigh"}]

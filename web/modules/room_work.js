@@ -1168,7 +1168,7 @@ export function createRoomWork({
     }
 
     function scrollToNode(node) {
-        reading.cancel();
+        if (reading.claim) reading.claim(); else reading.cancel();
         // A row lands below the bar and its frosted edge (readBand), in Main below its error note too (the measured
         // reserve); a Project's in-flow status bar already clears the feed.
         const clear = readBand(messagesDiv, bar, null).top - messagesDiv.getBoundingClientRect().top;
