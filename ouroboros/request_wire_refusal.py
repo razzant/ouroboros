@@ -135,11 +135,16 @@ class WireRejection:
     enum_unread: bool = False
     # A complete, consistent bare "expected" statement (#5765); permits one call-local effort repair.
     bare_effort_enum: bool = False
+    # An access refusal can appear in either typed field, even beside a different code.
+    error_type: str = ""
 
     @property
     def non_compatibility(self) -> bool:
-        """A typed quota, billing, auth, context or policy code, whatever the wording says of a field."""
-        return any(token in self.code for token in _NON_COMPATIBILITY_TOKENS)
+        """A typed quota, billing, auth, context or policy refusal, whatever the wording says of a field."""
+        from ouroboros.route_health import _KEY_AUTH_CODES
+
+        return (self.code in _KEY_AUTH_CODES or self.error_type in _KEY_AUTH_CODES
+                or any(token in self.code for token in _NON_COMPATIBILITY_TOKENS))
 
 
 def _status_claims(transport: Tuple[Any, ...], *carriers: Any) -> set:
@@ -230,8 +235,9 @@ def read_wire_rejection(error: Any) -> WireRejection:
         if locs and len({loc.rsplit(".", 1)[-1] for loc in locs}) == 1:
             param = typed_param = locs[0]
     code = str(node.get("code") or getattr(error, "code", "") or "").strip().lower()
+    error_type = str(node.get("type") or getattr(error, "type", "") or "").strip().lower()
     if not code or code.isdecimal():  # a numeric status does not replace the typed reason for refusal
-        code = str(node.get("type") or getattr(error, "type", "") or code).strip().lower()
+        code = error_type or code
     metadata = node.get("metadata") if isinstance(node.get("metadata"), Mapping) else {}
     routing_step = str(metadata.get("failed_routing_step") or "").strip().lower()
     # Every list the refusal declares, read whole: ``allowed_values`` and ``enum`` together state one list of names
@@ -282,7 +288,7 @@ def read_wire_rejection(error: Any) -> WireRejection:
         enum_unread = True  # an empty, numeric or mixed list states no tier of the effort field it may bind
     return WireRejection(status, message, param, code, allowed, value_constraint,
                          str(rejected).lower() if rejected is not None else None, routing_step, numbers, typed_param,
-                         enum_unread or status_conflict, bare_effort_enum)
+                         enum_unread or status_conflict, bare_effort_enum, error_type=error_type)
 
 
 def _negated_before(message: str, start: int) -> bool:

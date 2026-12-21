@@ -32,6 +32,9 @@ KEY = {"message": "unknown field `prompt_cache_key`, expected one of `temperatur
 SERIALIZED_TTL = {"message": "[{'type': 'extra_forbidden', 'loc': ('body', 'messages', 0, 'content', 0, "
                              "'cache_control', 'ttl'), 'msg': 'Extra inputs are not permitted', 'input': '1h'}]",
                   "type": "BadRequestError", "code": 400}
+SERIALIZED_MARKER = {"message": '[{"type": "extra_forbidden", "loc": ("body", "messages", 0, "content", 0, '
+                                '"cache_control"), "msg": "Extra inputs are not permitted", '
+                                '"input": {"type": "ephemeral", "ttl": "1h"}}]'}
 LITELLM_TOOL = {"message": "litellm.BadRequestError: OpenAIException - Unknown parameter: 'tools[-1].cache_control'."}
 
 
@@ -155,11 +158,7 @@ def test_fixed_cache_retry_uses_the_rejected_field_not_suggested_or_echoed_ttl(p
     row, model = FIXED[int(asynchronous)]
     route = _route(row, model, monkeypatch, server)
     monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", setting)
-    refusal = MESSAGE_ALTERNATIVES
-    if echoed:
-        refusal = {"message": '[{"type": "extra_forbidden", "loc": ("body", "messages", 0, "content", 0, '
-                              '"cache_control"), "msg": "Extra inputs are not permitted", '
-                              '"input": {"type": "ephemeral", "ttl": "1h"}}]'}
+    refusal = {**(SERIALIZED_MARKER if echoed else MESSAGE_ALTERNATIVES), "type": "invalid_request_error"}
     _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": refusal}),
                       match=lambda body: "cache_control" in body["messages"][0]["content"][0])
 
@@ -391,19 +390,30 @@ def test_non_kimi_ordinary_route_keeps_its_own_reported_ttl_and_bins(stub, tmp_p
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("row,model", ADJUSTABLE, ids=["membership-k3", "platform-k3"])
-def test_adjustable_k3_keeps_the_bound_cache_repair_and_effort(peer, monkeypatch, row, model, asynchronous):
+@pytest.mark.parametrize("refusal,ttl_only", [(MESSAGE_ALTERNATIVES, False), (SERIALIZED_MARKER, False),
+                                            (SERIALIZED_TTL, True)],
+                         ids=["alternatives", "echoed-input", "explicit-ttl"])
+def test_adjustable_k3_keeps_the_bound_cache_repair_and_effort(peer, monkeypatch, row, model, asynchronous,
+                                                              refusal, ttl_only):
     server, evidence = peer
     route = _route(row, model, monkeypatch, server)
-    _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": MESSAGE_ALTERNATIVES}),
-                      match=lambda body: "cache_control" in body["messages"][0]["content"][0])
+
+    def carried(body):
+        hint = body["messages"][0]["content"][0].get("cache_control")
+        return hint is not None and (not ttl_only or "ttl" in hint)
+
+    _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": {**refusal, "type": "invalid_request_error"}}),
+                      match=carried)
     reply, usage = _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
-    assert reply["content"] == "OK" and "prompt_cache_ttl" not in usage
+    assert reply["content"] == "OK"
     [(req1, before), (req2, after)] = server.requests
     _assert_binding(req1, before, row, model)
     _assert_binding(req2, after, row, model)
     assert before["reasoning_effort"] == after["reasoning_effort"] == "high"
-    assert "cache_control" in before["messages"][0]["content"][0]
-    assert "cache_control" not in after["messages"][0]["content"][0]
+    assert before["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert after["messages"][0]["content"][0].get("cache_control") == ({"type": "ephemeral"} if ttl_only else None)
+    if not ttl_only:
+        assert "prompt_cache_ttl" not in usage
     assert evidence.exists() and usage["request_wire"]["applied_actions"]
 
 
@@ -517,31 +527,38 @@ def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypa
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("carrierless", [True, False], ids=["fixed", "bound"])
 @pytest.mark.parametrize("status,code,kind,usage", [
     pytest.param(400, None, "authentication_error", {}, id="auth-type-without-code"),
     pytest.param(400, 400, "authentication_error", {}, id="raised-auth-type-numeric-code"),
     pytest.param(200, 400, "authentication_error", {}, id="returned-auth-type-numeric-code"),
+    pytest.param(400, 400, "invalid_api_key", {}, id="raised-key-type-numeric-code"),
+    pytest.param(200, 400, "invalid_api_key", {}, id="returned-key-type-numeric-code"),
+    pytest.param(400, "invalid_request_error", "invalid_api_key", {}, id="key-type-beside-text-code"),
+    pytest.param(400, "invalid_api_key", "invalid_request_error", {}, id="key-code-beside-other-type"),
     pytest.param(400, 400, "invalid_request_error", {"prompt_tokens": 9}, id="raised-counted-input"),
     pytest.param(200, 400, "invalid_request_error", {"prompt_tokens": 9}, id="returned-counted-input"),
 ])
 def test_only_effort_repair_can_follow_counted_input_and_auth_type_never_drops_cache(
-        peer, monkeypatch, asynchronous, status, code, kind, usage):
+        peer, monkeypatch, asynchronous, carrierless, status, code, kind, usage):
     server, evidence = peer
-    row, model = FIXED[int(asynchronous)]
+    row, model = (FIXED if carrierless else ADJUSTABLE)[int(asynchronous)]
     route = _route(row, model, monkeypatch, server)
     error = {**MESSAGE, "type": kind, **({"code": code} if code is not None else {})}
     refusal = {**server.body, "choices": [], "usage": usage, "error": error}
     _install_response(monkeypatch, lambda: httpx.Response(status, json=refusal),
                       match=lambda body: "cache_control" in body["messages"][0]["content"][0])
+    options = {"asynchronous": asynchronous, "reasoning_effort": "medium"}
     if status == 400:
         with pytest.raises(openai.BadRequestError) as failure:
-            _chat(route, _messages(), asynchronous=asynchronous)
+            _chat(route, _messages(), **options)
         assert failure.value.response.json() == refusal
     else:
-        _, observed = _chat(route, _messages(), asynchronous=asynchronous)
+        _, observed = _chat(route, _messages(), **options)
         assert observed["provider_error"]["code"] == 400
     [(request, body)] = [(request, body) for request, body in server.requests if request.method == "POST"]
     _assert_binding(request, body, row, model)
+    assert body.get("reasoning_effort") == (None if carrierless else "high")
     assert body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
     assert not evidence.exists()
 

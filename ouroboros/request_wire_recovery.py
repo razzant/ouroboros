@@ -816,7 +816,7 @@ def _classify_action(
     candidate = registered.candidate
     profile = candidate.accepted_profile
     payload = candidate.physical_payload() if payload is None else payload
-    hint = (_named_cache_hint(payload, evidence, low)[0]
+    hint = (_named_cache_hint(payload, evidence, low, exact=registered.target.get("effort_is_contracted") is True)[0]
             or _named_message_reasoning_content(payload, evidence, low, provider=profile.provider))
     if hint:  # before every value guard: a refused part echoes its marker as the refused value
         return PendingWireAction(profile, _field_drop(hint))
@@ -1123,7 +1123,8 @@ def _plan_retry(evidence: WireRejection, error: Any, *, envelope: Any = None, re
         # unattributed Round-1 cache speculation to durable storage while keeping disclosure honest.
         speculative_cache = (
             pending.action.get("fields") == ("cache_control",)
-            and not _named_cache_hint(phys_cur, evidence, evidence.message)[0]
+            and not _named_cache_hint(phys_cur, evidence, evidence.message,
+                                      exact=registered.target.get("effort_is_contracted") is True)[0]
         )
         compound_blind = state.speculative_cache_drop
         applied = WireAppliedAction.reactive(pending, task_local=registered.candidate.task_local)
