@@ -5,14 +5,10 @@ Descent through my own tellings. Each relation is named as what it is, and no ot
 records, a ``legacy`` section *retells* a positional range of its room, a telling *stands over* rows of any rooms
 and over record versions. There is no common parent or containment tree; a room is the place of its records and rows.
 
-- **A room** (``room_id``): its acting tellings in publication order: its own records as
-  ``ChronicleStore.room_records`` reads them, and every page recorded in another room that holds an acting seal
-  here (the index's ``page_rows``), each saying where it is recorded; then, as paged entries, its withdrawn and
-  candidate pages and parts, named as what they are; then its untold rows. The untold rows are the store's one
-  open-row computation (``memory_inventory.open_room_rows``: a chat row of the room after the legacy frontier that
-  no acting page seals), collected from its own single read as the maximal runs of that set in the room's reading
-  order, each with its bounds, count, period and speakers. No calendar bucket. The room's line names its
-  situation name ``room:<id>``, the string a note's ``claims`` name; no pointer is built here.
+- **A room** (``room_id``): its acting tellings in publication order (``ChronicleStore.room_records`` and other
+  rooms' acting seals via ``page_rows``), each with its home; then its withdrawn and candidate pages and parts,
+  then untold rows. One ``memory_inventory.open_room_rows`` supplies maximal runs in reading order with bounds,
+  count, period and speakers, no calendar bucket. The heading names its ``claims`` key ``room:<id>`` without a pointer.
 - **A record** (``node_id``): what its own relation names, in its recorded order: a page's sealed rows as runs in
   each sealed room's reading order, recorded, found and missing counted per room, then its notes (a withdrawn page
   says it formerly sealed them); a part's members; an account's sources, each at the version it cites with what
@@ -25,11 +21,9 @@ one row apiece when a record's read has a gap. Following them returns exactly th
 ``chat_chain.reader_address``. For exact saved digests, bounds, recovery and copy choice see ``_read_sealed``;
 ``_sealed_facts`` names other copies, missing rows and read gaps.
 
-Each record line carries its kind and id, its status (a helper's draft, an accepted draft, a candidate, a
-withdrawn record), its author as the store records it (``memory_inventory.record_byline``), its period, its
-counts, the corrections standing under it, its fold and teller, and its own first sentence
-(``text_sentences.first_sentence``, as the view prints a lead): the delivered lead where its ``metadata.lead_rule``
-records the instruction, otherwise labelled ``(record opening, no lead)``; then its exact readers.
+A record line gives kind, id, status, author (``record_byline``), period, counts, corrections, fold and teller,
+then its first sentence: a lead if ``metadata.lead_rule`` records it, otherwise ``(record opening, no lead)``.
+Exact readers follow the line.
 
 When the listed entries fit the tool's own page bound with room left, the next stored level is added whole, in
 stored order, labelled as context. A level that does not fit remains behind its readers, never reduced to
@@ -704,14 +698,15 @@ def _unseen(root: Path, entries: List[memory_inventory.Entry], matched: List[mem
 
 def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals: List[tuple], at: Mapping[int, int],
             read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, open_tasks: set,
-            may_open: set, full_task: bool, earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
+            may_open: set, possible_open_tasks: Optional[set], earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
     """First selector wins. Unproved selectors share a default room; a conversation may hold other rooms.
     When different copies or a task's historical open-set fallback are uncertain, keep only a provable choice."""
     sha, room_taken = copies[0][0]["row_sha256"], False
     read, below, deferred, possible = read if sha in unseen else None, sha not in present, [], set()
     for (start, _end, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
         stream = conversation or tasks is not None
-        maybe_open = not (start or conversation or sha in opened or tasks is not None and full_task)
+        full_task = tasks is not None and possible_open_tasks is not None and not (tasks & possible_open_tasks)
+        maybe_open = not (start or conversation or sha in opened or full_task)
         if maybe_open and sha not in may_open and (tasks is None or tasks & open_tasks):
             continue  # {to} requires openness; tasks fall back only if none were open
         floor = frontier if conversation else 0
@@ -771,7 +766,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
     # The intervals whose coordinates a read keeps, as ``_intervals`` gives them.
     proof = [(-inf if edges[0] is None else edges[0], inf if edges[1] is None else edges[1])] if edges != (None, None) else []
 
-    def members(entries: List[memory_inventory.Entry], settled: bool, proven: Iterable[tuple] = ()) -> tuple:
+    def members(entries: List[memory_inventory.Entry], settled: bool, proven: Iterable[tuple] = (), *, ordinal_read=False) -> tuple:
         matched = [entry for entry in entries if entry[0]["row_sha256"] in wanted and (span is None or span[0] <= entry[2] <= span[1])]
         firsts, choice = _first(root, matched, whole), None
         named_here = {a["row_sha256"]: pos for a, _, pos in matched if span and pos in span
@@ -807,20 +802,25 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                               or not (seqs := slots.get(chat_chain.row_slot(row))) or not kept.issuperset(seqs)}
                 frontier = legacy_frontier(store).get("pos", 0) if any(not a[0] for a in asked) else 0
                 frontier = frontier if type(frontier) is int else 0
-                opened = {a["row_sha256"] for a, _, pos in entries if pos >= frontier and (not span or pos <= span[1])}
-                open_tasks = {str(row[field]) for _, row, pos in matched if pos >= frontier for field in chat_chain._LINEAGE_FIELDS if row.get(field)}
-                late = {a["row_sha256"] for a, _, pos in entries if span and pos > span[1]}
-                unseen.update(late)
-                end = (record.get("metadata") or {}).get("terminal_after_pos")  # the room's end at publication, not the selected span
+                end = (record.get("metadata") or {}).get("terminal_after_pos")
                 end = end.get(room) if isinstance(end, Mapping) else end
-                full_task = type(end) is int and max(e[2] for e in matched) <= end < frontier
-                # A different message sharing the time is not evidence of an open copy. Check only disputed digests.
-                may_open = (unseen if gaps else late) if not full_task else set()
-                if not (full_task or gaps) and any(not start and not conv for start, _, conv, *_ in asked):
+                end = end if type(end) is int and max(e[2] for e in matched) <= end else None
+                visible = [(a, row, pos) for a, row, pos in entries if pos >= frontier and (end is None or pos <= end)]
+                opened = {a["row_sha256"] for a, _, pos in visible if not span or pos <= span[1]}
+                late = {a["row_sha256"] for a, _, pos in visible if span and pos > span[1]}
+                unseen.update(late)
+                lineage = chat_chain._LINEAGE_FIELDS
+                open_tasks = {str(row[field]) for _, row, pos in matched if pos >= frontier for field in lineage if row.get(field)}
+                # Prove no open rows of *this task* only from the complete publication window. Inbound bindings can change.
+                complete = end is not None and (end < frontier or ordinal_read and span[0] <= frontier <= end <= span[1] and not gaps)
+                possible_open_tasks = ({str(row[field]) for _, row, _ in visible for field in lineage if row.get(field)}
+                                       if complete and all(row.get("direction") != "in" for _, row, _ in visible) else None)
+                may_open = unseen.copy() if gaps and not complete else late
+                if not (complete or gaps) and any(not start and not conv for start, _, conv, *_ in asked):
                     probe_refs = unseen - opened - late - named_here.keys()
                     probe = {e[0]["row_sha256"]: e for e in matched if e[0]["row_sha256"] in probe_refs}
-                    if probe:
-                        may_open |= chat_chain.held_from(root, room, probe.values(), 0, start_pos=frontier)
+                    if probe:  # ask for that digest, not just another row filed at its time
+                        may_open |= chat_chain.held_from(root, room, probe.values(), 0, start_pos=frontier, end_pos=end)
                 moved = {sha: seq for a, row, pos in matched if (sha := a["row_sha256"]) in unseen and sha not in named_here
                          and (seq := _earliest(root, whole, row, at[pos], kept)) < at[pos]}
                 positions = ({a["hint"].get("seq"): pos for a, _, pos in entries if span is None or span[0] <= pos <= span[1]}
@@ -828,7 +828,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                 earlier = {sha: (seq, positions.get(seq)) for sha, seq in moved.items() if not settled or seq in positions}
                 choice = (asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
                           {a["row_sha256"] for a, _, pos in matched if pos in firsts}, frontier,
-                          opened, open_tasks, may_open, full_task, earlier, unseen)
+                          opened, open_tasks, may_open, possible_open_tasks, earlier, unseen)
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
         return (*_taken(matched, firsts, named_here, settled, choice), firsts)
 
@@ -855,7 +855,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
         _span, stored, index, read_gaps = whole[key]
         gaps |= read_gaps
         where = f"at the record's positions {span[0]}–{span[1]}" if span else _SEARCHED[edges[0] is not None, edges[1] is not None]
-        held, copies, firsts = members(stored, True, proof)
+        held, copies, firsts = members(stored, True, proof, ordinal_read=span is not None)
         bounds = known.get("intervals") or _intervals(root, room, asked, known, whole)
         if bounds and any(all(abs(pair[n]) < inf for pair in bounds) for n in (0, 1)):
             where = "within the range its request names"

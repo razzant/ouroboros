@@ -676,11 +676,12 @@ def test_a_released_telling_takes_the_copy_its_first_selector_to_hold_one_yielde
     assert journal.log_path.read_bytes() == before
 
 
-@pytest.mark.parametrize(('frontier', 'legacy', 'taken'), [
-    (4, False, 3), (4, True, 3), (2, True, 2), (5, True, 2),
-], ids=['new-task-open', 'retained-task-open', 'retained-open-digest', 'retained-task-full-fallback'])
+@pytest.mark.parametrize(('frontier', 'legacy', 'taken', 'foreign_open'), [
+    (4, False, 3, False), (4, True, 3, False), (2, True, 2, False), (5, True, 2, False), (5, True, 2, True),
+], ids=['new-task-open', 'retained-task-open', 'retained-open-digest', 'retained-task-full-fallback',
+        'retained-fallback-with-another-task-open'])
 def test_a_task_selector_before_a_range_respects_what_was_open(copied_room, tmp_path, monkeypatch,
-                                                              frontier, legacy, taken):
+                                                              frontier, legacy, taken, foreign_open):
     journal, (delayed, early, closing), opening = copied_room
     assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': frontier}}).ok
     if legacy:
@@ -694,17 +695,26 @@ def test_a_task_selector_before_a_range_respects_what_was_open(copied_room, tmp_
         _credit(writer, row=opening)
         _follow(writer, _ROOM, stop, end)  # only A2 had credit; legacy still chose it by stream position
     requested = [{'task_ids': [_WORK]}, {'from': start, 'to': stop}]
+    told, expected = [opening, delayed, early, closing], {0, 1, 4, taken}
+    if foreign_open:
+        # The room was open at 5. The selected task had no open lines, so its first selector used the full selection.
+        other = _row(43, 'A different task remains open.', direction='out', task_id='other01', root_task_id='other01')
+        dialogue_store.append(tmp_path, 'chat', other)
+        _credit(writer, row=other)
+        requested.append({'from': _address(other), 'to': _address(other)})
+        told.append(other)
+        expected.add(5)
     node = _write(writer, 'telling', over=requested)['node_id']
     record = journal.get(node)
-    saved = record['over']
-    assert record['metadata']['terminal_after_pos'][_ROOM] == 4
-    assert saved['scope']['stream_span'] == [0, 4]
-    assert Counter(saved['rooms'][_ROOM]) == Counter(map(chat_chain.source_row_id, (opening, delayed, early, closing)))
+    saved, end_pos = record['over'], max(expected)
+    assert record['metadata']['terminal_after_pos'][_ROOM] == end_pos
+    assert saved['scope']['stream_span'] == [0, end_pos]
+    assert Counter(saved['rooms'][_ROOM]) == Counter(map(chat_chain.source_row_id, told))
     before = journal.log_path.read_bytes()
     listing = _memory_read(_context(tmp_path), node_id=node, members=True)
     _, reading = _follow_all(_context(tmp_path, task='reader03'), listing)
-    assert {pos for pos in range(5) if memory_reading.inside(reading, pos)} == {0, 1, 4, taken}, listing
-    assert f'room:{_ROOM} 4 recorded, 4 found, 0 missing' in listing, listing
+    assert {pos for pos in range(end_pos + 1) if memory_reading.inside(reading, pos)} == expected, listing
+    assert f'room:{_ROOM} {len(told)} recorded, {len(told)} found, 0 missing' in listing, listing
     assert saved['scope']['rooms'][_ROOM].get('copies', {}) == ({} if legacy else {chat_chain.source_row_id(delayed): 3})
     assert journal.log_path.read_bytes() == before
 
@@ -1582,6 +1592,7 @@ def test_shared_digest_keeps_each_rooms_copy(tmp_path, monkeypatch, legacy):
     pytest.param(3, False, {0, 1, 2, 4}, id='open-copy'),
     pytest.param(4, False, {0, 2, 3, 4}, id='no-open-copy'),
     pytest.param(4, True, {0, 2, 4}, id='open-copy-without-provenance'),
+    pytest.param(4, 'after-publication', {0, 2, 3, 4}, id='open-copy-after-publication'),
     pytest.param(4, 'other', {0, 2, 3, 4}, id='open-but-different-row'),
 ])
 def test_retained_open_to_considers_open_digest(tmp_path, frontier, append_copy, expected):
@@ -1597,9 +1608,10 @@ def test_retained_open_to_considers_open_digest(tmp_path, frontier, append_copy,
                                     author=_author('own'), request=[up_to, later, singleton],
                                     rooms={_ROOM: [chat_chain.source_row_id(row) for row in (t, x, b, o)]},
                                     scope={'rooms': {_ROOM: {'from': _address(o), 'to': _address(t)}},
-                                           'stream_span': [0, 4]})
+                                           'stream_span': [0, 4]},
+                                    metadata={'terminal_after_pos': {_ROOM: 4}} if append_copy == 'after-publication' else {})
     assert saved.ok, saved
-    if append_copy:  # an open copy outside the saved span might be newer than the telling: it proves neither choice
+    if append_copy:  # outside the span one needs the recorded end to prove the copy postdates the telling
         appended = dict(x, text='Different words sent at the same time.') if append_copy == 'other' else dict(x)
         dialogue_store.append(tmp_path, 'chat', appended)
     reader = _context(tmp_path, task='reader03')
