@@ -135,15 +135,15 @@ class WireRejection:
     enum_unread: bool = False
     # A complete, consistent bare "expected" statement (#5765); permits one call-local effort repair.
     bare_effort_enum: bool = False
-    # An access refusal can appear in either typed field, even beside a different code.
-    error_type: str = ""
+    # A current access denial may sit beside a field diagnostic or in its nested metadata.
+    current_codes: Tuple[str, ...] = ()
 
     @property
     def non_compatibility(self) -> bool:
         """A typed quota, billing, auth, context or policy refusal, whatever the wording says of a field."""
         from ouroboros.route_health import _KEY_AUTH_CODES
 
-        return (self.code in _KEY_AUTH_CODES or self.error_type in _KEY_AUTH_CODES
+        return (self.code in _KEY_AUTH_CODES or bool(_KEY_AUTH_CODES.intersection(self.current_codes))
                 or any(token in self.code for token in _NON_COMPATIBILITY_TOKENS))
 
 
@@ -207,13 +207,10 @@ def read_wire_rejection(error: Any) -> WireRejection:
     field every declaration of this attempt (each typed list, each positive clause, the bare statement) must be
     one complete list of the same names, or the refusal reads as ``enum_unread``.
     """
-    response = getattr(error, "response", None)
-    if isinstance(error, BaseException):
-        from ouroboros._usage_response import provider_failure_payload
+    from ouroboros._usage_response import provider_answer, provider_failure_payload, typed_values
 
-        received = provider_failure_payload(error)
-    else:
-        received = error
+    response = getattr(error, "response", None)
+    received = provider_failure_payload(error) if isinstance(error, BaseException) else error
     body = received if isinstance(received, Mapping) else {}
     node = body.get("error") if isinstance(body.get("error"), Mapping) else body
     transport = (getattr(error, "status_code", None), getattr(response, "status_code", None))
@@ -286,9 +283,13 @@ def read_wire_rejection(error: Any) -> WireRejection:
                 allowed = _clause_values(message, clauses[0].end())[0]
     if declared and not allowed and (not param or param in EFFORT_FIELDS):
         enum_unread = True  # an empty, numeric or mixed list states no tier of the effort field it may bind
+    # Use the same current-only answer reader as the effort resend gate, without importing its work or billing rules.
+    answer = provider_answer(received, exclude_attempt_history=True)
+    current = typed_values(error, answer) if isinstance(error, BaseException) else answer.own_codes()
     return WireRejection(status, message, param, code, allowed, value_constraint,
                          str(rejected).lower() if rejected is not None else None, routing_step, numbers, typed_param,
-                         enum_unread or status_conflict, bare_effort_enum, error_type=error_type)
+                         enum_unread or status_conflict, bare_effort_enum,
+                         current_codes=tuple(value.lower() for value in current))
 
 
 def _negated_before(message: str, start: int) -> bool:

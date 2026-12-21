@@ -564,6 +564,48 @@ def test_only_effort_repair_can_follow_counted_input_and_auth_type_never_drops_c
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("carrierless", [True, False], ids=["fixed", "bound"])
+@pytest.mark.parametrize("status", [400, 200], ids=["raised", "returned"])
+@pytest.mark.parametrize("metadata,denied", [
+    pytest.param({"error_type": "invalid_api_key"}, True, id="current-type"),
+    pytest.param({"cause": {"code": "invalid_api_key"}}, True, id="current-cause"),
+    pytest.param({"previous_errors": [{"error_type": "invalid_api_key"}]}, False, id="previous-only"),
+    pytest.param({}, False, id="field-only"),
+])
+def test_cache_repair_uses_current_key_denial_not_previous_errors(peer, monkeypatch, asynchronous, carrierless,
+                                                                status, metadata, denied):
+    server, evidence = peer
+    row, model = (FIXED if carrierless else ADJUSTABLE)[int(asynchronous)]
+    route = _route(row, model, monkeypatch, server)
+    error = {**MESSAGE, "type": "invalid_request_error", "code": 400, "metadata": metadata}
+    refusal = {**server.body, "choices": [], "usage": {}, "error": error}
+    _install_response(monkeypatch, lambda: httpx.Response(status, json=refusal),
+                      match=lambda body: "cache_control" in body["messages"][0]["content"][0])
+    options = {"asynchronous": asynchronous, "reasoning_effort": "medium"}
+    if denied and status == 400:
+        with pytest.raises(openai.BadRequestError) as failure:
+            _chat(route, _messages(), **options)
+        assert failure.value.response.json() == refusal
+    else:
+        reply, usage = _chat(route, _messages(), **options)
+        if denied:
+            assert usage["provider_error"]["code"] == 400
+        else:
+            assert reply["content"] == "OK" and "prompt_cache_ttl" not in usage
+
+    posts = [(request, body) for request, body in server.requests if request.method == "POST"]
+    assert len(posts) == (1 if denied else 2)
+    for request, body in posts:
+        _assert_binding(request, body, row, model)
+        assert body.get("reasoning_effort") == (None if carrierless else "high")
+    first = posts[0][1]
+    assert first["messages"][0]["content"][0].pop("cache_control") == {"type": "ephemeral", "ttl": "1h"}
+    if not denied:
+        assert first == posts[1][1]
+    assert evidence.exists() is (not denied and not carrierless)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("case", ["auth", "quota", "unrelated", "wrong-index", "spent", "body-spent", "cut-stream", "work-stream", "one-send"])
 def test_non_compatibility_or_already_working_refusals_do_not_repeat(peer, monkeypatch, asynchronous, case):
     server, evidence = peer
