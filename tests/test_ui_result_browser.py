@@ -225,7 +225,7 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
     log_chat("out", 1, 1, pointer["text"], task_id=task_id, message_meta=pointer, drive_root=root, require_write=True)
     for index in range(_DEFAULT_N_HUMAN + 12):
         log_chat("in", 1, 1, f"Later Main history row {index}", drive_root=root)
-    log_chat("out", 1, 1, "The newest standalone reply", drive_root=root, require_write=True)
+    log_chat("out", 1, 1, "The newest standalone reply", drive_root=root, require_write=True, feed=True)
 
     evidence = producer_evidence_dir(tmp_path / "screenshots", "ui-result",
                                      env="OUROBOROS_BROWSER_EVIDENCE_OUT")
@@ -252,9 +252,10 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                     # Keep both ordinary openings. On a third, let the shared read cursor arrive
                     # after the reader reached the question. It would open Main on the newest reply.
                     held = []
+                    holding = True
 
                     def hold_cursor(route):
-                        if route.request.method == "GET":
+                        if holding and route.request.method == "GET":
                             held.append(route)
                         else:
                             route.continue_()
@@ -280,10 +281,11 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                             before = pill_landing(page, quiz_id)
                             assert before["focused"] and before["below_header"] >= 0, before
                             prefs = _api(server.base_url, "GET", "/api/ui/preferences")
-                            page.unroute("**/api/ui/preferences", hold_cursor)
+                            holding = False
                             for route in held:
                                 with page.expect_event("requestfinished", lambda req, own=route.request: req == own):
                                     route.fulfill(json={**prefs, "main_seen_revision": 0, "read_ahead_revisions": {}})
+                            page.unroute("**/api/ui/preferences", hold_cursor)
                             page.evaluate(_FRAMES)
                         landing = {"visit": visit, **pill_landing(page, quiz_id)}
                         landings.append(landing)

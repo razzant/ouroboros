@@ -16,7 +16,7 @@ const MOVE_FRAMES = 3, HELD_FRAMES = 12;
 const NEAR_END = 48;
 
 export function createChatReadingPosition({ visible, alive, ready, feed, anchors, changed, afterWrite, activity, updateButton,
-    band = () => null, afterScroll = () => {}, wakeRow = () => {} }) {
+    band = () => null, afterScroll = () => {}, wakeRow = () => {}, onNavigate }) {
     let generation = 0, scheduled = false;
     let mutationDepth = 0, reply = null;
     // Where the feed is laid out in the page (its offsetTop up the offsetParent chain; a transform does not count): a
@@ -1071,6 +1071,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         /** One navigation (↓), including its later history load: the reader's
          * own gesture supersedes it, even one a bounded box absorbs. */
         claim(arrive = false) {
+            if (!arrive) onNavigate?.();  // The reader chose a place before the shared cursor arrived.
             state.cancel();
             state.ownMove = false;
             const token = claimed = generation;

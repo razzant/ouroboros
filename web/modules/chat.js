@@ -183,8 +183,7 @@ import {
 
 
 export function initChat(ctx) {
-    // Back-compat main-chat entry: one full-page instance bound to chat 1.
-    return createChatInstance(ctx);
+    return createChatInstance(ctx);  // Main: one full-page instance bound to chat 1.
 }
 
 const taskKey = (value) => String(value || '').trim();
@@ -198,7 +197,7 @@ export function createChatInstance({
     // defers its first hydration to it (bounded by an unconditional deadline).
     isProjectOpening = null,
     onHistoryRetry = null,
-    onReadingLatest, revealQuotedSource,
+    onNavigate, onReadingLatest, revealQuotedSource,
 }) {
     const container = mountEl || document.getElementById('content');
     const chatSessionId = getOrCreateChatSessionId(sessionStorage, globalThis.crypto);
@@ -629,7 +628,7 @@ export function createChatInstance({
     const reading = createChatReadingPosition({
         feed: messagesDiv, alive: () => !destroyed, band, wakeRow: node => rowSleep.wake(node),
         afterWrite: () => { rowSleep.flush(); updateRoomWork(); }, activity: () => { _hasNewActivity = true; },
-        updateButton: updateScrollButton,
+        updateButton: updateScrollButton, onNavigate,
         visible: () => !destroyed && isInstanceVisible(),
         ready: () => historyLoaded && anchorOwnersReady(reading.target?.historyAnchor, reviewHydrator.ready),
         anchors: { serialize: serializeTimelineAnchor, restore: restoreVisibleTimelineAnchor, capture: captureVisibleTimelineAnchor },

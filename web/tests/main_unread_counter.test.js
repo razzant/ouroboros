@@ -50,7 +50,9 @@ function harness({ revision = null, seen = null, loaded = true, page = 'files', 
         updateUnreadBadge: () => badges.push(context.mainUnreadCount()),
         refreshSharedProjectSeen: () => posts.push(['shared']),
         acknowledgeMainAfterPaint: () => acks.push(context.state.mainVisibleRevision),
-        mainChat: { page: { querySelector: control }, showLatest: (options) => landings.push(options?.arrive === true),
+        ctx: {}, ws: {}, roomSocket: ws => ws,
+        initChat({ onNavigate }) { moves.navigation = onNavigate; return context.mainChat; },
+        mainChat: { showLatest: (options) => landings.push(options?.arrive === true),
             resume: (arrive) => landings.push(['resume', arrive]) },
         document: { getElementById: control },
         fetchJson: async (url, init = {}) => {
@@ -59,7 +61,7 @@ function harness({ revision = null, seen = null, loaded = true, page = 'files', 
         },
     });
     vm.runInContext(liftLine('let mainBaselineRevision') + liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
-        'mergeMainSeenRevision', 'markMainViewed', 'seedMainCursor'].map(lift).join('\n') + '\n' + liftLine("mainChat.page.querySelector('.chat-question-nav')")
+        'mergeMainSeenRevision', 'markMainViewed', 'seedMainCursor'].map(lift).join('\n') + '\n' + liftLine('mainChat = initChat(')
         + liftLine("for (const id of ['chat-messages'")
         + '\nglobalThis.mainUnreadCount = mainUnreadCount;'
         + ' globalThis.api = { observeMainRevision, mergeMainSeenRevision, markMainViewed, mainUnreadCount };', context);
@@ -216,7 +218,7 @@ test("the reader's own first move in Main ends the start's opening; Main is stil
     const moves = Object.keys(harness().moves);
     const gestures = ['chat-messages', 'chat-scroll-bottom'].flatMap((id) => ['keydown', 'pointerdown',
         'touchstart', 'wheel'].map((type) => `${id} ${type}`));
-    assert.deepEqual(moves.sort(), ['.chat-question-nav click', ...gestures], 'question navigation, feed and ↓');
+    assert.deepEqual(moves.sort(), [...gestures, 'navigation'], 'feed, ↓ and explicit navigation');
     for (const move of moves) {
         const moved = harness({ revision: 3, seen: null, loaded: false, page: 'chat' });
         moved.api.observeMainRevision(5);  // a slow cursor read: the opening still waits
