@@ -788,20 +788,55 @@ def test_trial_claim_is_durable_before_the_engine_receives_it(main_call, monkeyp
     assert not observation.return_interrupted(frozen[0]["usage"], {})
 
 
-def test_ready_spare_round_cannot_become_a_return_after_restart(main_call, monkeypatch, clock):
-    from ouroboros import working_checkpoint
+@pytest.mark.parametrize("write_failure", [False, True, "switch", "wrap", "persistent"])
+def test_ready_spare_round_cannot_become_a_return_after_restart(main_call, monkeypatch, clock, write_failure):
+    from ouroboros import owner_model, working_checkpoint
+    from ouroboros.cancel_intents import STOP_POLICY_FINALIZE, request_cancel
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
+    from supervisor.owner_stop import owner_stop_control_id
 
     ctx, gateway, owner, events, *_ = main_call
     frozen = []
+    failed = []
+    write = working_checkpoint._write
+
+    def interrupt(tool_ctx, limit, boundary, **kwargs):
+        if write_failure and (not failed or write_failure == "persistent") and boundary == "ready" and limit.round_idx == 2:
+            prior = working_checkpoint.read_working(ctx.drive_root, "task-one", 1)[1]
+            failed.append((prior["working"]["boundary"], len(gateway.uploads)))
+            if write_failure == "switch":
+                monkeypatch.setattr(owner_model, "read_current", lambda _: {"owner_model": {"action": "set", "request_id": "new"},
+                    "metadata": {"lead": {"model": THIRD, "use_local": False, "source": "owner"}}})
+            elif write_failure == "wrap":
+                intent = request_cancel(ctx.drive_root, "task-one", requested_stop_policy=STOP_POLICY_FINALIZE)
+                write_owner_message(ctx.drive_root, REASON_OWNER_REQUESTED_FINALIZATION, "task-one",
+                                    msg_id=owner_stop_control_id(intent), kind=KIND_FINALIZE_NOW)
+            raise OSError("temporary write failure")
+        return write(tool_ctx, limit, boundary, **kwargs)
+
+    monkeypatch.setattr(working_checkpoint, "_write", interrupt)
 
     def in_flight():
         frozen.append(working_checkpoint.read_working(ctx.drive_root, "task-one", 1)[1])
         return _says("original")
 
-    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
-        A: [_overload(), _step(clock, 402), _says("home")],
-        B: [_step(clock, 100), in_flight, _step(clock, 401), _says("missed")]})
+    steps = {A: [_overload(), _step(clock, 402), _says("home")],
+             B: [_step(clock, 100), in_flight, _step(clock, 401), _says("missed")], C: [_step(clock, 200), _says("selected")]}
+    if write_failure == "persistent":
+        with pytest.raises(OSError, match="temporary write failure"):
+            _scripted_round(main_call, monkeypatch, [SIBLING], steps)
+        assert failed == [("post_batch", 2)] * 2 and len(gateway.uploads) == 2
+        return
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], steps, served={C: "account-c"})
+    if write_failure == "switch":
+        assert run.models == [A, B, C, C] and run.text == "selected"
+        return
+    if write_failure == "wrap":
+        assert run.usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION and len(run.models) <= 3
+        return
     assert run.models == [A, B, B] and clock[0] == 100
+    assert failed == ([("post_batch", 2)] if write_failure else [])
     saved, = frozen
     assert saved["working"]["boundary"] == "ready" and saved["round_idx"] == 2
     saved["_working_handoff"] = {"source_task_id": "task-one", "from_attempt": 1, "boundary": "ready", "cause": "worker_crash"}

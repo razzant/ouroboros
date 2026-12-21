@@ -1,7 +1,7 @@
 """One rolling working checkpoint per task attempt (#1563, consolidated #1543).
 
-The loop saves the same cognition as an owner wait at five boundaries. ``ready`` repeats only
-when the signature (including round) changes. If ``pre_effect`` cannot save, it visibly holds the tool batch
+The loop saves the same cognition as an owner wait at five boundaries. Ordinary ``ready`` saves skip
+unchanged signatures; reservations never skip. If ``pre_effect`` cannot save, it visibly holds the tool batch
 with a typed reason interruptible by Stop, Panic or deadline. ``post_batch`` records completed
 results or a continuing no-tool round. ``candidate`` precedes review or delivery. An exact
 Resume writes ``resumed`` with the budget tail before it consumes its grant.
@@ -94,7 +94,7 @@ def _signature(limit_ctx: Any) -> tuple:
             len(limit_ctx.owner_msg_seen or ()), getattr(getattr(ctx, "_delivery_candidate", None), "revision", None), recovery)
 
 
-def save_round(limit_ctx: Any, boundary: str) -> bool:
+def save_round(limit_ctx: Any, boundary: str, *, force: bool = False) -> bool:
     """Replace this attempt's checkpoint; return False for an unchanged ``ready``
     state or no durable root. Write failures propagate to the caller."""
     if boundary not in BOUNDARIES:
@@ -106,7 +106,7 @@ def save_round(limit_ctx: Any, boundary: str) -> bool:
         if getattr(ctx, "_working_checkpoint_seq", 0):
             raise FileNotFoundError(f"Working checkpoint root unavailable: {root}")
         return False  # no durable root was available and this attempt has never saved
-    if boundary == "ready" and getattr(ctx, "_working_checkpoint_signature", None) == _signature(limit_ctx):
+    if not force and boundary == "ready" and getattr(ctx, "_working_checkpoint_signature", None) == _signature(limit_ctx):
         return False
     _write(ctx, limit_ctx, boundary)
     return True
