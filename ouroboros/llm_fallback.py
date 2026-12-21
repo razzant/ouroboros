@@ -206,10 +206,10 @@ class _RecoveryLadderMixin:
             return None
         if param == "cache":
             import re
-            from ouroboros.request_wire_recovery import _UNKNOWN_FIELD, _wire_rejection
+            from ouroboros.request_wire_refusal import UNKNOWN_FIELD, read_wire_rejection
 
-            ev = _wire_rejection(exc)
-            unk = _UNKNOWN_FIELD.search(text)
+            ev = read_wire_rejection(exc)
+            unk = UNKNOWN_FIELD.search(text)
             if (ev.typed_param and ev.typed_param not in {"cache", "extra_body.cache"}) or (
                 unk and unk.group(1) != "cache"
             ):
@@ -646,7 +646,8 @@ class _RecoveryLadderMixin:
                     role_send, shed_send, standard = False, False, False
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
-                        retry_kwargs = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
+                        retry_kwargs = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target,
+                                                            envelope=current_response)
                         if retry_kwargs is None and shed_info is None:
                             if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
@@ -872,7 +873,8 @@ class _RecoveryLadderMixin:
                     role_send, shed_send, standard = False, False, False
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
-                        retry_kwargs = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
+                        retry_kwargs = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target,
+                                                            envelope=current_response)
                         if retry_kwargs is None and shed_info is None:
                             if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
