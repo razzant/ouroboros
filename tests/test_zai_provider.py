@@ -277,9 +277,14 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
         assert failure['stage'] == ('raised_exception' if streamed else 'response_body_error')
         assert failure['evidence_ref'] and caught.value.physical_attempt_capture.state == 'settled'
         if not streamed:
+            from ouroboros.lead_fact import PROCESSING_LAST_KEY
+            from ouroboros.llm_observability import NO_NEW_ANSWER, failed_call_last
             from ouroboros.loop_llm_call import _exception_provider_message
             from ouroboros.observability import read_blob_ref
 
+            previous = {PROCESSING_LAST_KEY: {'observed': 'old'}}
+            assert failed_call_last(caught.value, previous) is not NO_NEW_ANSWER
+            assert previous[PROCESSING_LAST_KEY] != {'observed': 'old'}
             assert failure['words'] == _exception_provider_message(caught.value) == str(caught.value)
             assert 'private' not in failure['words']
             retained = read_blob_ref(isolated, failure['evidence_ref'])['body']

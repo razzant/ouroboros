@@ -1332,7 +1332,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     if (getattr(exc, "response_body_error", False) and getattr(exc, "stream_rejected", False)
             and not tier_conflict and receipt is None and isinstance(payload, dict)):
         # A complete JSON reply rejected after generation: known terminal and counters, not a free refusal.
-        settle_attempt(reservation, {**usage, **named}, cost_usd=None, cost_final=False, token_source=exc)
+        settle_attempt(reservation, {**usage, **named}, token_source=exc)
         return "settled"
     if not tier_conflict and (reason := openrouter_free_rejection(reservation, request, exc, payload)):
         _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason,
