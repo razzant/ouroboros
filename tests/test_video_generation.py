@@ -639,6 +639,23 @@ def test_a_terminal_poll_alone_recovers_the_file_when_the_create_receipt_was_los
     assert provider.requests == [("POST", "/api/v1/videos"), ("GET", "/api/v1/videos/job_1"), content, content]
 
 
+def test_download_connect_failure_does_not_make_the_order_unsent(world, monkeypatch):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch, create=_done(cost=0.41))
+    content = ("GET", "/api/v1/videos/job_1/content?index=0")
+
+    def disconnected(request):
+        raise httpx.ConnectError("fixture: offline", request=request)
+
+    provider.script[content] = [disconnected, MP4]
+    result = registry.execute_result("generate_video", _ARGS)
+    attempt = _facts(result)["request_id"]
+    assert result.code == "VIDEO_DOWNLOAD_FAILED" and _row(ctx.drive_root, attempt)["cost_usd"] == 0.41
+    recovered = registry.execute_result("recover_video", {"request_id": attempt})
+    assert recovered.code == "OK" and _facts(recovered)["actual_cost_usd"] == 0.41
+    assert provider.requests == [("POST", "/api/v1/videos"), content, content]
+
+
 def test_a_price_receipt_also_identifies_the_terminal_reply_if_its_first_pointer_failed(world, monkeypatch):
     registry, ctx = world
     provider = _openrouter(monkeypatch, _job(status="completed"), _done(cost=0.42))

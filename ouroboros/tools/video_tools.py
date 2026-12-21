@@ -665,7 +665,8 @@ def _finish(ctx, route, attempt, observed, clock, notes, *, origin="", clip=None
         return _unproven(ctx, attempt, route.model, row, notes, job_status=status)
     except video_api.VideoAPIError as exc:
         _keep_error(ctx, attempt, route.model, exc, notes)
-        code = exc.code if exc.code in TOOL_CODE_SPECS else "VIDEO_DOWNLOAD_FAILED"
+        # A GET that never connected cannot turn the paid create into an unsent order.
+        code = exc.code if exc.code in {"VIDEO_RATE_LIMITED", "VIDEO_PROVIDER_REJECTED"} else "VIDEO_DOWNLOAD_FAILED"
         return _result(ctx, code, f"{code}: the take completed, but its file could not be downloaded now ({exc}). Its bill "
                        f"is kept. recover_video(request_id=\"{attempt}\") tries the download again while the provider "
                        "still holds the file; nothing is generated again." + _bill(row),
