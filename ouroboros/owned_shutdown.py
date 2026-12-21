@@ -134,9 +134,10 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
     file -> entry, every registration before every removal, as a read applies them and a fold unlinks them. Removals
     are READ first: a reader that still reads one applies it, and one that finds it unlinked reads after that fold
     unlinked its registrations and wrote the document, so none meets a registration without the removal that followed
-    it. ``strict`` raises on what it cannot read, a file named for one of the ``only`` record ids when given: another
-    launch's damaged copy says nothing about these. ``damaged`` collects the record ids of every file that cannot be
-    read. A file a concurrent fold just deleted is in the document, read after this."""
+    it. ``strict`` raises on a registration it cannot read, a file named for one of the ``only`` record ids when
+    given: another launch's damaged copy says nothing about these. ``damaged`` collects the record ids of every
+    registration that cannot be read. A removal that cannot be read names no process: it removes nothing, makes nothing
+    unknown and stays. A file a concurrent fold just deleted is in the document, read after this."""
     found: Dict[pathlib.Path, Dict[str, Any]] = {}
     removals: Dict[pathlib.Path, Dict[str, Any]] = {}
     try:
@@ -158,11 +159,11 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
         except (OSError, ValueError):
             entry = None  # a torn write never names a process or a removal; its writer reported the failure
         forget = entry.get("forget") if isinstance(entry, dict) else None
-        if path.suffix == ".json" and isinstance(entry, dict) and entry.get("record_id"):
+        if path.suffix == ".forget":
+            if isinstance(forget, dict) and all(rows is None or isinstance(rows, list) for rows in forget.values()):
+                removals[path] = entry
+        elif isinstance(entry, dict) and entry.get("record_id"):
             found[path] = entry
-        elif path.suffix == ".forget" and isinstance(forget, dict) and all(
-                rows is None or isinstance(rows, list) for rows in forget.values()):
-            removals[path] = entry
         elif must:
             raise ValueError(f"unreadable pending owned-process record: {path}")
         elif damaged is not None:
@@ -212,7 +213,7 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
     document["records"] = records
     for path, entry in pending.items():  # every registration, then every removal (``_pending_files``)
         if path.suffix == ".forget":
-            _remove(document, entry)
+            _remove(document, entry, pid_versions)
             continue
         if pid_versions is not None and str(key := entry["record_id"]).startswith("pid-"):
             pid_versions.extend(item for item in (records.get(key), entry) if isinstance(item, dict))
@@ -388,17 +389,24 @@ def _fold_launch(stored: Dict[str, Any], copy: Dict[str, Any]) -> Dict[str, Any]
             "ledger_entry": row if known == list(row.get("known_members") or []) else {**row, "known_members": known}}
 
 
-def _remove(document: Dict[str, Any], removal: Dict[str, Any]) -> bool:
+def _remove(document: Dict[str, Any], removal: Dict[str, Any], versions: Optional[list] = None) -> bool:
     """Take the records ``removal`` names out of ``document``, each only under its guards: the removal's ``drive_root``
     when it names one, and for an id that names rows only while the stored ``ledger_entry`` is one of them (a
     ``pid-<n>`` id is reused when the PID is: a newer registration under it stays). The one judge of a removal, under
-    the lock and for one that waits as a pending file."""
-    records, drive_root = document.get("records", {}), removal.get("drive_root")
-    gone = [rid for rid, rows in removal["forget"].items() if rid in records
-            and (not drive_root or records[rid].get("drive_root") == drive_root)
-            and (rows is None or records[rid].get("ledger_entry") in rows)]
+    the lock and for one that waits as a pending file; a read also takes them out of ``versions``, the copies of one
+    PID it collected (``_read_document``), so a record whose removal waits is no version of its PID either."""
+    forget, drive_root = removal["forget"], removal.get("drive_root")
+
+    def taken(record_id: Any, entry: Dict[str, Any]) -> bool:
+        return (record_id in forget and (not drive_root or entry.get("drive_root") == drive_root)
+                and (forget[record_id] is None or entry.get("ledger_entry") in forget[record_id]))
+
+    records = document.get("records", {})
+    gone = [rid for rid in forget if rid in records and taken(rid, records[rid])]
     for rid in gone:
         records.pop(rid)
+    if versions:
+        versions[:] = [entry for entry in versions if not taken(entry.get("record_id"), entry)]
     return bool(gone)
 
 

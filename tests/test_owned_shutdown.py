@@ -668,29 +668,30 @@ def test_no_reader_meets_a_pending_registration_without_the_removal_that_followe
 
 
 @pytest.mark.parametrize("damage", ["torn bytes", "no map of records", "a guard that is no list of rows"])
-def test_a_damaged_pending_removal_removes_nothing_and_reads_as_a_damaged_registration_does(tmp_path, damage):
-    """A removal file that cannot be read, or that has no removal's shape, is a damaged pending file like any other:
-    it removes nothing, the strict reader of its record raises, ``damaged`` names it, a strict reader of another
-    record is not disturbed, and no fold deletes it."""
+def test_a_pending_removal_that_cannot_be_read_removes_nothing_and_makes_nothing_unknown(tmp_path, damage):
+    """A removal file that cannot be read, or that has no removal's shape, names no process: it removes nothing, no
+    strict reader raises over it, ``damaged`` does not name it, and no fold deletes it (it may read again). The same
+    bytes under a registration's name are an unknown registration, as before."""
     from ouroboros import owned_shutdown
 
     data = tmp_path / "data"
     path = _docker_service(data)
     content = {"torn bytes": "{torn", "no map of records": json.dumps({"forget": [path.stem]}),
                "a guard that is no list of rows": json.dumps({"forget": {path.stem: 7}})}[damage]
-    damaged_file = data / "state" / owned_shutdown.PENDING_DIRNAME / f"{path.stem}.damaged.forget"
-    damaged_file.parent.mkdir(parents=True, exist_ok=True)
-    damaged_file.write_text(content, encoding="utf-8")
+    unread = data / "state" / owned_shutdown.PENDING_DIRNAME / f"{path.stem}.unread.forget"
+    unread.parent.mkdir(parents=True, exist_ok=True)
+    unread.write_text(content, encoding="utf-8")
 
     assert set(_by_id(data)) == {path.stem}
-    for only in (None, {path.stem}):
-        with pytest.raises(ValueError):
-            owned_shutdown.owned_records(data, strict=True, only=only)
     named: set = set()
-    records = owned_shutdown.owned_records(data, strict=True, only={"another-record"}, damaged=named)
-    assert [entry["record_id"] for entry in records] == [path.stem] and named == {path.stem}
+    records = owned_shutdown.owned_records(data, strict=True, damaged=named)
+    assert [entry["record_id"] for entry in records] == [path.stem] and named == set()
     assert owned_shutdown._update(data, lambda document: False)
-    assert set(_stored(data)) == {path.stem} and _waiting(data) == [damaged_file]
+    assert set(_stored(data)) == {path.stem} and _waiting(data) == [unread]
+    unread.rename(unread.with_suffix(".json"))
+    with pytest.raises(ValueError):
+        owned_shutdown.owned_records(data, strict=True)
+    assert owned_shutdown.owned_records(data, strict=True, only=set(), damaged=named) and named == {path.stem}
 
 
 @pytest.mark.parametrize("door", ["the next start", "the exit"])
