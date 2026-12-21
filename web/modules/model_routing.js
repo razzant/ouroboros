@@ -12,7 +12,7 @@
  * never the model that answered: the card's other facts say that.
  */
 import { APP_SETTINGS_ORIGIN, jsonPost } from './api_client.js';
-import { describeRoute, normalizeRoute, shortName } from './chat_model_routes.js';
+import { describeRoute, normalizeRoute, routeKey, shortName } from './chat_model_routes.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, tr, tx } from './i18n.js';
 import { CONFIRMATION_FIELD, PICK_ORIGINAL_MODEL, confirmRecipients, withRecipients } from './recipient_disclosure.js';
@@ -58,6 +58,22 @@ export const defaultRoute = (policy) => normalizeRoute((policy?.options || []).f
 export const leadsHere = (policy) => Boolean(policy?.options?.length && policy.options.every((row) => row.use_local));
 /** Whether every model the rules use does, the one that applies them included. */
 export const staysHere = (policy) => Boolean(policy?.evaluator?.use_local && leadsHere(policy));
+
+export const LEAD_WITHDRAWAL = 'Work still using a lead that loses approval stops before its next model call. To continue that work, choose its model in the chat.';
+
+/** The approval belongs to the route, so another option on that same route can keep it. */
+export const dropsLeadRoute = (saved, draft) => Boolean(saved?.options.some((old) =>
+    !draft?.options.some((option) => routeKey(option) === routeKey(old))));
+
+/** The preview names grants that would change, not which approvals any work still uses. Tell only about a lead on
+ *  a retained option and route; confirmation of a router or of a new lead grant says nothing about an old lead. */
+function revisitsLeadGrant(saved, draft, { recipients }) {
+    if (!saved || !Array.isArray(recipients)) return false;
+    const retained = new Set(draft.options.filter((option) => saved.options.some((old) =>
+        old.id === option.id && routeKey(old) === routeKey(option))).map((option) => option.id));
+    return recipients.some((row) => Array.isArray(row?.sends) && row.sends.some((send) =>
+        send?.scope === 'lead' && retained.has(send.option)));
+}
 
 /**
  * Whether the saved rules can choose now. `state` is the first thing in their way: `unset` (none are saved or readable),
@@ -210,14 +226,20 @@ export function optionOf(route, options, index = null) {
 /**
  * The one write of the rules and of skills' models: `changes` is `{ policy }` (null removes them) or `{ toolModels }`
  * (the whole map), `revision` the state it was made on. Where a model would newly receive something, the server says what
- * and the owner answers on the same write (recipient_disclosure.js); declining saves nothing. Resolves the server's
- * `model_routing` after the save.
+ * and the owner answers on the same write (recipient_disclosure.js); declining saves nothing. `savedPolicy` is the
+ * rules at `revision`; it tells the effect on old leads without treating a new grant as a withdrawal. Resolves the
+ * server's `model_routing` after the save.
  */
-export async function saveRouting(changes, { revision = '', post = postRouting, dialog = openConfirmDialog, doc = globalThis.document } = {}) {
+export async function saveRouting(changes, { revision = '', savedPolicy = null, post = postRouting, dialog = openConfirmDialog,
+    doc = globalThis.document } = {}) {
     const body = { if_unchanged: revision, ...(Object.hasOwn(changes, 'policy') ? { policy: changes.policy } : {}),
         ...(Object.hasOwn(changes, 'toolModels') ? { tool_models: changes.toolModels } : {}) };
     const reply = await withRecipients((answer) => post(answer ? { ...body, [CONFIRMATION_FIELD]: answer } : body), {
-        ask: (preview) => confirmRecipients({ preview, dialog, doc, title: 'What each model will receive' }) });
+        ask: (preview) => {
+            const warn = changes.policy && (dropsLeadRoute(savedPolicy, changes.policy) || revisitsLeadGrant(savedPolicy, changes.policy, preview));
+            const ask = warn ? (question) => dialog(question.alert ? question : { ...question, body: LEAD_WITHDRAWAL }) : dialog;
+            return confirmRecipients({ preview, dialog: ask, doc, title: 'What each model will receive' });
+        } });
     const routing = routingOf(reply);
     if (!routing) throw new Error('The server did not confirm the change.');
     return routing;

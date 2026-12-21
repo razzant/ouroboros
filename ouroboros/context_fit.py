@@ -1313,9 +1313,8 @@ def build_context_fit_plan(
     """Capture route facts, choose the frame and fit one start view, measured in the shape the route's provider and the
     first send's ``reasoning_effort`` give the request (``context_measurement._request_shapes``); ``nano_base``: a live call's own Nano
     tools (``_view_projections``)."""
-    preferred = str(preferred_mode or "max").strip().lower()
-    if preferred not in {"low", "max", "nano"}:
-        preferred = "max"
+    requested = str(preferred_mode or "").strip().lower()
+    preferred = requested if requested in {"low", "max", "nano"} else "max"
 
     meta = task.get("task_metadata") if isinstance(task.get("task_metadata"), dict) else {}
     user_content = json.loads(core.user_content_json)
@@ -1338,7 +1337,8 @@ def build_context_fit_plan(
         tool_schemas = restore_text_schema_source(tool_schemas, saved_schemas)
         nano_base = tuple(schema["function"]["name"] for schema in tool_schemas)
     rows, memory_chars = _whole_request(core, governance, preferred, current_messages)
-    forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort,  # a cold count's too
+    forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort,
+                            task_metadata=task.get("task_metadata", task.get("metadata")),
                             rows=lambda mode, texts: _whole_request(core, governance, mode, current_messages, texts)[0],
                             schemas=lambda mode: list(select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=nano_base, standing=nano_base is None).schemas))
     schemas = forms.schemas(preferred)
@@ -1366,8 +1366,8 @@ def build_context_fit_plan(
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
         if (tokenizer := density_identity.route_scope(route, evidence)) != getattr(forms, "density_scope", tokenizer):
             forms.cold_sample = forms.cold_parts = None
-        forms.density_scope = tokenizer
-        forms.model_role = served_work_role(task.get("task_metadata", task.get("metadata")), route.get("model_role") or "main")
+        forms.density_scope, forms.count_model = tokenizer, route["model"]
+        forms.model_role = served_work_role(forms.task_metadata, route.get("model_role") or "main")
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
         api = resolved_api_surface(route)
         priced = {}

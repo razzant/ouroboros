@@ -21,8 +21,8 @@ import { patchMarkupRows, writeText } from './kept_rows.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { routeFacts } from './model_list.js';
-import { READS, isStale, leadsHere, optionOf, readWords, refusedWords, routingOf, rulesFacts, rulesState, saveRouting,
-    staysHere, takeAsked, toolFacts, waits } from './model_routing.js';
+import { LEAD_WITHDRAWAL, READS, dropsLeadRoute, isStale, leadsHere, optionOf, readWords, refusedWords, routingOf,
+    rulesFacts, rulesState, saveRouting, staysHere, takeAsked, toolFacts, waits } from './model_routing.js';
 import { openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
 import { PICK_ORIGINAL_MODEL } from './recipient_disclosure.js';
@@ -48,7 +48,6 @@ const REMOVE_CONFLICT = { text: 'Not removed. It changed on another device. Revi
 const UNSURE = { text: 'Save not confirmed. Nothing here was lost; press again to retry.', tone: 'warn' };
 const WAITING = { text: 'Saved, but a model here could not be checked, so this does not apply yet. Press Confirm once it answers.', tone: 'warn' };
 const READY_TO_USE = { text: 'The rules are saved. Press Save and use to apply them to the chat.', tone: 'ok' };
-const LEAD_WITHDRAWAL = 'If a model loses permission, work using it waits before its next model call until you choose a model for it.';
 // Where a result stands: beside Save, or under what waits for the owner's answer (Confirm).
 const SAVE_LINE = '[data-editor-result]';
 const CONFIRM_LINE = '[data-confirm-result]';
@@ -177,10 +176,8 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
      *  draft's text, '' to remove the part, and `stood` what was saved of it when it was pressed. */
     async function send(sent, again = true) {
         const { routing } = form.seen, change = changes(sent.wanted ? JSON.parse(sent.wanted) : null, routing);
-        // When the server asks about new recipients for a saved policy, say what losing the old approval does.
-        const ask = routing.policy && change.policy ? (question) => dialog({ ...question, body: `${question.body} ${LEAD_WITHDRAWAL}` }) : dialog;
         try {
-            return { landed: await saveRouting(change, { revision: routing.revision, dialog: ask }) };
+            return { landed: await saveRouting(change, { revision: routing.revision, savedPolicy: routing.policy, dialog }) };
         } catch (error) {
             if (error?.declined) return { words: { text: 'Nothing was saved.' } };
             const receipt = error?.body?.saved, status = Number(error?.status) || 0, stale = isStale(error);
@@ -479,9 +476,7 @@ function mountRules(container, { path, ctx }) {
         if (choice && choice.value !== draft.router) choice.value = draft.router;
         writeText($('[data-rules-fallback]'), `${NO_PICK} ${leadsHere(draft) ? FAILURE_HERE : FAILURE} ${UNCONFIRMED}`);
         $('[data-rules-here]').hidden = !staysHere(draft);
-        const policy = seen.routing.policy;
-        $('[data-lead-withdrawal]').hidden = !policy || (!waits(seen.routing) && policy.router === draft.router
-            && policy.options.every((old) => draft.options.some((option) => routeKey(option) === routeKey(old))));
+        $('[data-lead-withdrawal]').hidden = !dropsLeadRoute(seen.routing.policy, draft);
         $('[data-form-remove]').hidden = !seen.routing.policy;
         // The Save's own words: a chat that waits for the rules is named on it.
         const save = $('[data-editor-save]'), { asked } = form;
@@ -519,7 +514,7 @@ function mountRules(container, { path, ctx }) {
         else if (pick) picker.pick(pick, 'Router model', () => normalizeRoute(form.draft?.evaluator), (route) => form.edit((now) => { now.evaluator = routeOf(route); }));
         else if (hit('[data-form-remove]')) {
             void form.remove({ title: 'Remove your model rules?', confirmLabel: 'Remove rules',
-                body: `Chats set to “By my rules” start new tasks on the model they had before. ${PICK_ORIGINAL_MODEL} Work whose model was chosen by these rules waits before its next model call until you choose a model for it.` });
+                body: `Chats set to “By my rules” start new tasks on the model they had before. Work still using a lead chosen by these rules stops before its next model call. To continue that work, choose its model in the chat. ${PICK_ORIGINAL_MODEL}` });
         }
     };
     const onInput = (event) => { if (event.target === field) form.edit((now) => { now.rules = field.value; }, { words: true }); };

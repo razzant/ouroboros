@@ -146,3 +146,38 @@ test('a chat\'s request to use the rules is given up to the page once', () => {
     askForRules(null);
     assert.equal(takeAsked(), null);
 });
+
+test('the recipient dialog distinguishes a retained lead from the router and new lead grants', async () => {
+    const lead = { id: 'cedar', name: 'Cedar', model: 'openrouter::mock-cedar', use_local: false };
+    const newLead = { id: 'birch', name: 'Birch', model: 'openrouter::mock-birch', use_local: false };
+    const savedPolicy = { ...POLICY, rules: 'Use Cedar.', evaluator: { model: 'openrouter::mock-elm', use_local: false },
+        options: [lead], default: lead.id };
+    const draft = { ...savedPolicy, evaluator: { model: lead.model, use_local: false } };
+    // Even when the model name also appears as a lead, a router-only preview is a different grant.
+    const router = { scope: 'router', model: lead.model, skill: draft.router };
+    for (const [policy, send, warns] of [
+        [draft, router, false],
+        [{ ...savedPolicy, options: [lead, newLead] }, { scope: 'lead', model: newLead.model, option: newLead.id }, false],
+        [savedPolicy, { scope: 'lead', model: lead.model, option: lead.id }, true],
+    ]) {
+        const preview = { fingerprint: 'test-preview', recipients: [{ label: 'Mock', sends: [send] }] };
+        const posts = [], asked = [];
+        await saveRouting({ policy }, { revision: 'r5', savedPolicy, doc,
+            post: async (request) => {
+                posts.push(request);
+                if (posts.length === 1) throw Object.assign(new Error('Confirm the recipients.'), { status: 409,
+                    body: { code: 'remote_recipient_unconfirmed', saved: false, recipients: preview } });
+                return wire({ policy, revision: 'r6' });
+            },
+            dialog: async (question) => {
+                asked.push(question.body);
+                question.content.mount(new ElementStub('section', doc));
+                return true;
+            } });
+        assert.deepEqual(asked, [warns
+            ? 'Work still using a lead that loses approval stops before its next model call. To continue that work, choose its model in the chat.'
+            : 'Confirm to allow these requests.']);
+        assert.deepEqual(posts, [{ if_unchanged: 'r5', policy },
+            { if_unchanged: 'r5', policy, recipient_confirmation: { fingerprint: preview.fingerprint } }]);
+    }
+});

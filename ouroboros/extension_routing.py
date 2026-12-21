@@ -191,14 +191,16 @@ def _require_continue(binding: Dict[str, Any], *, settling_router: bool = False)
 
     record, source = binding["record"], binding["source"]
     answer = _call_stop(record, source)
-    if settling_router and answer["reason"] == "operation_already_returned" and record.get("unloaded"):
-        # Unload closes host calls immediately. Settlement still needs the work's own Stop, without reopening them.
+    if settling_router and answer["reason"] == "operation_already_returned":
+        # Handler exit ends only the binding. An unexplained host closure ends the invocation too.
         with record["phase_lock"]:
+            expected_close = record.get("unloaded") or (record.get("stop_binding_closed") and not record["closed"])
             latched = record.get(STEP_STOP)
-        reason = latched["reason"] if latched else _read_call_stop(source)
-        if reason in ("", "no_task"):
-            return  # _decided reports unload after checking consent.
-        answer = _stop_answer("stop", reason)
+        if expected_close:
+            reason = latched["reason"] if latched else _read_call_stop(source)
+            if reason in ("", "no_task"):
+                return  # _decided still checks the policy, publication and consent.
+            answer = _stop_answer("stop", reason)
     if answer["status"] == "continue":
         if answer["reason"] == "no_task" and binding["kind"] != "router":
             raise HostCallError("unbound", answer["note"])
@@ -731,8 +733,10 @@ def _stopped(binding: Dict[str, Any]) -> bool:
 
 def _run_router_in_process(spec: Dict[str, Any], request: Dict[str, Any], binding: Dict[str, Any]) -> Any:
     """The router on its own thread, with this binding in its context; the dispatch waits, rereading the Stop."""
+    from ouroboros.extension_plugin_api import close_stop_binding
     from ouroboros.extension_process_runner import disclose_inprocess_extension_dispatch
 
+    record = binding["record"]
     ctx, done, outcome = binding["source"], threading.Event(), {}
 
     def run() -> None:
@@ -742,6 +746,7 @@ def _run_router_in_process(spec: Dict[str, Any], request: Dict[str, Any], bindin
         except BaseException as exc:  # the router's own failure; the host answers ``failed``
             outcome["error"] = exc
         finally:
+            close_stop_binding(ctx, record)
             done.set()
 
     disclose_inprocess_extension_dispatch(spec, drive_root=getattr(ctx, "drive_root", "."),
@@ -752,7 +757,10 @@ def _run_router_in_process(spec: Dict[str, Any], request: Dict[str, Any], bindin
         if time.monotonic() >= binding["deadline"]:
             raise HostCallError("deadline", f"router {spec['id']!r} did not answer in time")
         if _stopped(binding):
-            raise HostCallError("stopped", "the work's Stop ended its routing")
+            with record["phase_lock"]:
+                # The worker can close host calls just before signalling done. Let settlement read Stop then.
+                if record["closed"] or not record.get("stop_binding_closed"):
+                    raise HostCallError("stopped", "the work's Stop ended its routing")
     if "error" in outcome:
         log.info("Model router %s failed", spec["id"], exc_info=outcome["error"])
         raise HostCallError("failed", f"router {spec['id']!r} failed")

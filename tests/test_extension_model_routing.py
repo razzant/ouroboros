@@ -499,6 +499,74 @@ def test_the_routers_answer_is_checked_against_its_request(tmp_path, monkeypatch
 
 # --- Stop, deadline and unload ---------------------------------------------------------------------------------------
 
+@pytest.mark.parametrize("settlement, refusal", [
+    pytest.param("accept", None, id="accept"),
+    pytest.param("poll_after_close", None, id="poll-after-close"),
+    pytest.param("raise", "failed", id="handler-raises"),
+    pytest.param("stop", "stopped", id="stop"),
+    pytest.param("host_closed", "stopped", id="host-closed"),
+    pytest.param("policy", "not_permitted", id="policy"),
+    pytest.param("publication", "not_permitted", id="publication"),
+    pytest.param("consent", "recipient_unconfirmed", id="consent"),
+])
+def test_in_process_router_closes_host_calls_before_completion(monkeypatch, policy, settlement, refusal):
+    from ouroboros import extension_plugin_api, extension_process_runner, extension_registry_state
+
+    answer = {"option": "fast", "reason": "short work"}
+    sources, completion = Sources(), []
+
+    class CompletionEvent(threading.Event):
+        def wait(self, timeout=None):
+            if settlement == "poll_after_close" and not getattr(self, "polled", False):
+                self.polled = True
+                # A timed-out wait can resume on the dispatch thread just after the worker closes the binding.
+                assert super().wait(5), "fixture handler did not finish"
+                return False
+            return super().wait(timeout)
+
+        def set(self):
+            completion.append(routing.router_stop_state(SKILL)["reason"])
+            if settlement == "policy":
+                policy.revision = "rev-2"
+            elif settlement == "consent":
+                policy.bindings.clear()
+            super().set()
+
+    def publication(_binding, **_kwargs):
+        if completion and settlement == "publication":
+            raise HostCallError("not_permitted", "fixture publication withdrawn")
+
+    def handler(_request):
+        routing.serve_host_call(SKILL, ALL, *READ_WORK)
+        if settlement == "raise":
+            raise RuntimeError("fixture handler failed")
+        if settlement == "host_closed":
+            record = routing._ROUTER_CALL.get()["record"]
+            with record["phase_lock"]:
+                record["closed"] = True  # the worker's later exit must not override host invalidation
+        return answer
+
+    monkeypatch.setattr(routing, "threading", SimpleNamespace(Event=CompletionEvent, Lock=threading.Lock,
+                                                              Thread=threading.Thread))
+    monkeypatch.setattr(routing, "_STOP_READ_SEC", 0.0 if settlement == "poll_after_close" else 0.1)
+    monkeypatch.setattr(routing, "_require_publication", publication)
+    monkeypatch.setattr(extension_registry_state, "extension_work_scope", lambda *_args: contextlib.nullcontext())
+    monkeypatch.setattr(extension_process_runner, "disclose_inprocess_extension_dispatch", lambda *_args, **_kw: None)
+    monkeypatch.setattr(extension_plugin_api, "_read_call_stop",
+                        lambda _source: "cancelled" if completion and settlement == "stop" else "")
+    spec = {"id": ROUTER, "skill": SKILL, "timeout_sec": 30, "permissions": ALL, "handler": handler,
+            "extension_generation": "fixture", "skills_repo_path": ""}
+    ctx = SimpleNamespace(task_metadata={"routing_revision": policy.revision})
+    args = (ctx, ROUTER, _request({}))
+    kwargs = dict(sources=sources, deadline=time.monotonic() + 30, publication=spec)
+    if refusal is None:
+        assert routing.dispatch_model_router(*args, **kwargs) == answer
+    else:
+        _refused(refusal, routing.dispatch_model_router, *args, **kwargs)
+    assert sources.reads == [["work", 0, None]]
+    assert completion == ["operation_already_returned"]
+
+
 @pytest.mark.parametrize("isolated", [False, True], ids=["in_process", "out_of_process"])
 def test_a_stop_refuses_the_routers_next_call_and_its_answer(tmp_path, monkeypatch, model, isolated):
     monkeypatch.setattr(routing, "_STOP_READ_SEC", 60.0)  # the host-call path decides, not the dispatch's poll
