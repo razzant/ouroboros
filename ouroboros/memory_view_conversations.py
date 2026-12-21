@@ -156,6 +156,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     warm_lineage(lineage, ((meta, pos) for room in rooms for _address, meta, pos in sealed.get(room, ())))
     groups: Dict[str, Dict[str, Any]] = {}
     shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]] = []  # (room, row, author, earlier copy or None)
+    retained_finishes = []  # (projection of the fold's finish, selected entry with its room)
     for room in rooms:
         held = by_room.get(room, [])
         entries = [entry for entry in held if entry[0]["row_sha256"] not in linked]
@@ -200,14 +201,15 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
             mark = finished[task][1] if task in finished else stored.get(task)
             acts.add(pos, mark)
             debt.add(pos, mark) if mark is not None else None
-        stamped = {e[0]["row_sha256"]: e for e in [*quiet.get(room, ()), *held]
+        open_folds = [e for e in held if e[1].get("fold_read") is True and e[1].get("wake_summary")]
+        stamped = {e[0]["row_sha256"]: e for e in [*quiet.get(room, ()), *open_folds]
                    if e[1].get("fold_read") is True and e[1].get("wake_summary") and _mark(e[1]) is not None}
-        legacy = max((e for e in held if e[1].get("fold_read") is True and e[1].get("wake_summary")
-                      and _mark(e[1]) is None), key=lambda e: e[2], default=None)  # the last one tells, as before
+        legacy = max((e for e in open_folds if _mark(e[1]) is None),
+                     key=lambda e: e[2], default=None)  # the last one tells, as before
         folds = [e for e in sorted([*stamped.values(), *([legacy] if legacy else [])], key=lambda e: e[2])
                  if lowest is not None and e[2] >= lowest]
-        for _address, meta, pos in (e for e in [*quiet_finishes(quiet.get(room, ()), lineage), *(
-                e for e in held if e[1].get("fold_read") is True and e[1].get("wake_summary"))] if lowest is not None and e[2] >= lowest):
+        for _address, meta, pos in (e for e in [*quiet_finishes(quiet.get(room, ()), lineage), *open_folds]
+                                    if lowest is not None and e[2] >= lowest):
             acts.add(pos, _mark(meta))
             debt.add(pos, _mark(meta)) if _mark(meta) is not None else None
         for _address, meta, pos in folds:
@@ -278,20 +280,34 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                 noted is not None and (_instant(entry[1].get("ts")) or noted) <= noted) else 2
             shown.append((item, entry, {**author, "rank": rank, "counted": counted, **in_room},
                           None if owner else again.get(entry[0]["row_sha256"])))
+        open_finish_positions = {entry[2] for entry in open_folds}
+        names = readers.of(room)
         for k, rows in sorted(folded_rows.items()):
             fold = folds[k]
+            finish = {"address": chat_chain.format_address(fold[0]), "pos": fold[2]}
+            if fold[2] in open_finish_positions:
+                finish.update(reader_field(fold, names))
+            else:
+                retained_finishes.append((finish, (*fold, room)))
             item["folds"].append({"sentence": str(fold[1]["wake_summary"]), "ts": str(fold[1].get("ts") or ""),
-                                  "task": str(fold[1].get("task_id") or ""), "finish_address": chat_chain.format_address(fold[0]),
+                                  "task": str(fold[1].get("task_id") or ""), "finish_source": finish,
                                   "count": len(rows), "owing": sum(1 for e in rows if not overheard or debt.considers(e)), "chars": sum(int(e[1].get("text_chars") or 0) for e in rows),
                                   "from": chat_chain.format_address(rows[0][0]), "to": chat_chain.format_address(rows[-1][0]),
-                                  **stored_row_fields(rows, readers.of(room)), "stream_span": [min(e[2] for e in rows), max(e[2] for e in rows)]})
+                                  **stored_row_fields(rows, names), "stream_span": [min(e[2] for e in rows), max(e[2] for e in rows)]})
         tasks: Dict[str, List[Tuple[Entry, Dict[str, Any]]]] = {}
         for entry, cls in classed:
             task = str(entry[1].get("root_task_id") or entry[1].get("task_id") or "")
             if cls["lane"] == 2 and task:
                 tasks.setdefault(task, []).append((entry, cls))
-        item["tasks"] = sorted((_task_line(task, rows, summaries, readers.of(room)) for task, rows in tasks.items()),
+        item["tasks"] = sorted((_task_line(task, rows, summaries, names) for task, rows in tasks.items()),
                                key=lambda line: line["pos"])
+    # A quiet finish can still tell open words after the finish itself was sealed. Name just the chosen
+    # sources, in one batch and with the same occurrence proof as ordinary retained gists.
+    finish_names = readers.retained_names([entry for _finish, entry in retained_finishes])
+    for finish, (_address, _meta, pos, room) in retained_finishes:
+        name = finish_names.get((pos, room), "")
+        if name != finish["address"]:
+            finish["reader"] = name
     focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
     for group in groups.values():
         group["running"] = [f"get_task_result(task_id='{task}')" + (f": {focus[task]}" if task in focus else "")

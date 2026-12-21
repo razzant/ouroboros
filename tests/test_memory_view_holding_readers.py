@@ -295,8 +295,14 @@ def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path, case
     if across:
         assert list(open_rows) == [room_id, '1'] and list(finishes) == ['1', room_id]
     if case == 'quiet-sealed':
+        from ouroboros.memory_view_work import Readers, gists
+
         assert all(a['row_sha256'] != sha for a, _meta, _pos in open_rows['1'])
         assert [p for a, _meta, p in finishes['1'] if a['row_sha256'] == sha] == [earlier, later]
+        # Exercise the retained-only naming path even when another projection can name the finish from its open lane.
+        readers = Readers(store, tmp_path, open_rows)
+        captured, _proof = gists(open_rows, chat_chain.format_address, finishes, readers=readers)
+        assert captured['speaker01']['reader'] == copy
     snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
                                   replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
     group, room = next((g, r) for g in snap.conversations for r in g['rooms'] if r['room_id'] == '1')
@@ -325,6 +331,48 @@ def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path, case
         _, args = _read_unit(tmp_path, description)
         assert args == {'room_id': '1', 'from': copy, 'to': copy}, description
         assert _read_positions(tmp_path, args['from'], args['to']) == [later]
+
+
+@pytest.mark.parametrize('seal_finish', [False, True], ids=['open', 'sealed'])
+def test_fold_composition_keeps_the_finish_occurrence(tmp_path, seal_finish):
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_form_facts import memory_composition
+    from ouroboros.tools.chronicle import page_covers
+    from tests._dialogue import import_all
+
+    words = shared.msg('2026-11-29T00:01:00Z', 'This reply stays in the fold.', direction='out', task_id='speaker01',
+                       root_task_id='speaker01', delegation_role='root')
+    finish = shared.msg('2026-11-29T00:02:00Z', 'This fact supplied the fold.', direction='system', type='task_summary',
+                        task_id='speaker01', root_task_id='speaker01', status='completed', quiet_effective=True,
+                        wake_silent=True, wake_summary='I have kept this reply.', fold_read=True,
+                        summary_kind='terminal_root_projection',
+                        read_spans={'room': '1', 'spans': [[0, 0]], 'events': [], 'messages': []})
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_ONE, words, finish)
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_TWO, finish)
+    import_all(tmp_path)
+    store = ChronicleStore(tmp_path)
+    assert store.ensure_activated()['kind'] == 'activation'
+    identity = chat_chain.format_address(chat_chain.row_address(finish))
+    sha = chat_chain.source_row_id(finish)
+    earlier, later = [p for a, _row, p in chat_chain.iter_room_rows(tmp_path, '1') if a['row_sha256'] == sha]
+    copy = f'copy:{later}#{sha}'
+    if seal_finish:
+        covers = page_covers(tmp_path, '1', from_addr=copy, to_addr=copy)['covers']
+        assert store.publish_page(room_id='1', text='The earlier work ended.', author=shared.MIND, covers=covers).ok
+        from ouroboros.memory_inventory import open_rows_by_room
+
+        assert all(a['row_sha256'] != sha for a, _m, _p in open_rows_by_room(tmp_path)['1'])
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
+    snap = mv.snapshot_from_json(mv.snapshot_json(snap))
+    parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
+    [fold] = [source for part in parts if part['kind'] == 'conversation_fold' for source in part['sources']
+              if source.get('room_id') == '1']
+    assert fold['count'] == 1 and _positions(tmp_path, fold['range_read']) == [0]
+    gist = fold['gist_source']
+    assert gist['address'] == identity and _read_positions(tmp_path, identity, identity) == [earlier]
+    assert _positions(tmp_path, gist['read']) == [later], gist
+    assert gist['pos'] == later
 
 
 def test_f7_names_the_native_copy_after_the_legacy_frontier(tmp_path):

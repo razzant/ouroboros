@@ -31,8 +31,9 @@ def _aggregate_source(source, room_id):
                             "linked rows and rows also shown in this focus's room." if fold else
                             "Captured open lane-2 rows grouped by root_task_id or, if absent, task_id.")}
     if fold:
-        result["gist_source"] = (_composition_source({"address": source["finish_address"]}, room_id)
-                                 if source.get("finish_address") else {"read_gap": "Finish row address was not captured."})
+        finish = source.get("finish_source") or {"address": source.get("finish_address")}  # older captures
+        result["gist_source"] = (_composition_source(finish, room_id) if finish.get("address") else
+                                 {"read_gap": "Finish row address was not captured."})
     stored = source.get("stored_bounds")
     bounds = _room_bounds(source, stored) if stored else None
     if room_id is not None and bounds:

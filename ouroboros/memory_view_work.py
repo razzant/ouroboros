@@ -158,8 +158,8 @@ class Readers:
         return lambda entry: "" if (entry[2], room) in self.dropped else reader_address(entry, self.first)
 
     def retained_names(self, picked):
-        """Names for selected quiet or sealed sources not already in the room's open rows. Reuse the capture's slot
-        memo and prove admission in the selected room; an absent key means no reader for that copy."""
+        """Names keyed by (position, room) for selected quiet or sealed sources outside the open rows. Reuse the
+        capture's slot memo and prove admission in that room; an absent key means no reader for the copy."""
         from ouroboros import chat_chain, memory_inventory
         from ouroboros.chronicle_store import capture_memo
         from ouroboros.tools.chronicle_coverage import _held_copies
@@ -169,7 +169,8 @@ class Readers:
         root = self._root
         first = chat_chain.first_copies(root, (item[:3] for item in picked), capture_memo(root, "first_copies", dict))
         held = _held_copies(root, picked, memory_inventory.membership_facts(root), first)[0]
-        return {item[2:]: chat_chain.reader_address(item[:3], first) for item in held}
+        return {(pos, room): chat_chain.reader_address((address, meta, pos), first)
+                for address, meta, pos, room in held}
 
     def newest(self, room, entries):
         """How ``room``'s reader names the newest of ``entries`` it holds, "" when it holds none."""
