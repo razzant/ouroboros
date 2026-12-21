@@ -78,6 +78,36 @@ test('layout.js reads the painted attribute, falls back to the facts, and hears 
     assert.equal(w.listeners.size, 0, 'the subscription has a disposer');
 });
 
+test('only the transition to an active page signals a return, once per batch', async () => {
+    const { onPageActivated } = await import('../modules/layout.js');
+    const names = new Set(['page', 'active']);
+    const page = { classList: { contains: (name) => names.has(name) } };
+    let deliver, returns = 0;
+    const w = { MutationObserver: class {
+        constructor(callback) { deliver = callback; }
+        observe(node, options) {
+            assert.equal(node, page);
+            assert.deepEqual(options, { attributes: true, attributeFilter: ['class'] });
+        }
+        disconnect() { deliver = null; }
+    } };
+    const off = onPageActivated(page, () => { returns += 1; }, { w });
+    for (let count = 0; count < 2; count++) {
+        names.delete('active'); deliver();
+        names.add('chat-idle'); deliver();
+        assert.equal(returns, count, 'leaving or another class');
+        names.add('active'); deliver();
+        names.delete('active'); names.add('active'); deliver(); // commitPage on the page already shown
+        assert.equal(returns, count + 1);
+    }
+    off();
+    assert.equal(deliver, null);
+    names.delete('page');
+    onPageActivated(page, assert.fail, { w })();
+    assert.equal(deliver, null, 'no observer on a panel');
+    onPageActivated(null, assert.fail)();
+});
+
 test('the Project panel has no fill rule: it keeps its own width beside Main', async () => {
     const mod = await import('../modules/layout.js');
     assert.equal('projectPanelFillsContent' in mod, false);
