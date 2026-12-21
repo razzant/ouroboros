@@ -4536,6 +4536,7 @@ test('a reflow before the backward focus scroll keeps the revealed control and r
 test('a wheel landing on the old end before its scroll event follows a same-turn reply', t => {
     for (const [how, expected] of [
         ['scroll event after reply', [true, 0]], ['scroll read before reply', [true, 0]],
+        ['next wheel lands before its frame', [true, 0]], ['next wheel stops short', [false, 400]],
         ['glide stops short', [false, 400]], ['resize reaches end', [false, 300]],
         ['navigation reaches end', [false, 300]], ['wheel reversed', [false, 420]],
     ]) {
@@ -4544,9 +4545,10 @@ test('a wheel landing on the old end before its scroll event follows a same-turn
         wheel(20); frame();
         feed.scrollTop += 100; reading.observe(); frame();
         assert.deepEqual([reading.stick, gap()], [false, 100], how);
+        if (how.startsWith('next wheel')) wheel(100);  // supersedes the old glide; still no frame or scroll event
         if (how === 'resize reaches end') feed.clientHeight += 100;
         else if (how === 'wheel reversed') { wheel(-20); feed.scrollTop -= 20; }
-        else if (how !== 'glide stops short') {
+        else if (!how.endsWith('stops short')) {
             if (how === 'navigation reaches end') reading.claim();
             feed.scrollTop += 100;
             if (how === 'scroll read before reply') { reading.observe(); frame(); }

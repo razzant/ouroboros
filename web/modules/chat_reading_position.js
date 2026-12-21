@@ -1154,7 +1154,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 for (let box = node; box && box !== feed; box = box.parentElement) {
                     if (!(box.scrollHeight > box.clientHeight + 1)
                         || !/auto|scroll|overlay/.test(doc.defaultView?.getComputedStyle?.(box)?.overflowY || '')) continue;
-                    if (direction < 0 ? box.scrollTop > 0 : box.scrollTop + box.clientHeight < box.scrollHeight - 1) return box;
+                    if (!direction || (direction < 0 ? box.scrollTop > 0 : box.scrollTop + box.clientHeight < box.scrollHeight - 1)) return box;
                 }
                 return false;
             };
@@ -1273,6 +1273,12 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 const stood = direction > 0 && standing === `${generation} ${feedBox()}`;
                 // cancel clears the old glide. Its forward travel before the scroll event still belongs to that gesture.
                 const continuingGlide = direction > 0 && dragging === 'owed' && owedDir > 0 && !spent();
+                // Another wheel toward newer can reach the old end before its own frame. Carry the confirmed limit
+                // across cancellation only on unchanged geometry, outside any box whose own scroll may still be reported.
+                const wheelLimit = !sticking && continuingGlide && by === 'wheel' && owedBy === 'wheel'
+                    && owedLimit > 0 && !unplaced && !relayout && focusFrom === null
+                    && settledBox === feedBox() && owedLimit === end() && reached() >= Math.max(edge, state.top) - 1
+                    && !nestedScroller(origin, 0) ? owedLimit : null;
                 state.cancel(by !== 'home');
                 // A gesture toward an end already followed never leaves it. A reply can move that end
                 // before the gesture's frame, even when the feed was too short to scroll at all.
@@ -1287,7 +1293,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     && (sticking || (end() > 0 && (kept || state.nearBottom()))) ? feedBox() : null;
                 standing = atEnd ? `${generation} ${atEnd}` : '';
                 state.ownMove = true;
-                if (owes(event.type, direction)) { dragging = 'owed'; owedBy = by; owedDir = direction; }
+                if (owes(event.type, direction)) {
+                    dragging = 'owed'; owedBy = by; owedDir = direction; owedLimit = wheelLimit;
+                }
                 const token = generation, own = ++gestures, since = event.timeStamp;
                 requestAnimationFrame(() => {
                     if (token !== generation || own !== gestures) return;

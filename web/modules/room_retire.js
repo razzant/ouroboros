@@ -495,6 +495,12 @@ const CUSTODY = {
 const HOLD_FRAMES = 500, HOLD_CHARS = 4_000_000;
 const AT_ONCE = new Set(['outbound_sent', 'outbound_dropped', 'close']);
 const LIFECYCLE = new Set(['open', 'connection_profile']);
+const DROPPED_TOOL_EVIDENCE = Symbol('dropped room tool evidence');
+const TOOL_INVOCATION_LOG = new Set(['tool_call_started', 'tool_call_finished', 'tool_call', 'tool_call_timeout', 'tool_timeout']);
+const toolEvidenceLog = evt => Boolean(evt?.task_id || evt?.subagent_task_id || evt?.task?.id)
+    && !isChatProgressCompanion(evt)
+    && (TOOL_INVOCATION_LOG.has(evt.type || evt.event) || evt.tool_evidence || Number.isInteger(evt.tool_calls));
+
 const weigh = (msg) => { try { return JSON.stringify(msg)?.length || 0; } catch { return Infinity; } };
 const frameRow = (event, msg) => event === 'log' ? msg?.data : msg;
 const flood = (event, msg) => event === 'typing' && !msg?.client_message_id
@@ -527,7 +533,11 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
     const takeOwed = () => { const was = owed; owed = false; return was; };
     const question = (msg) => JSON.stringify([String(msg?.task_id || ''), String(msg?.quiz?.quiz_id || msg?.quiz_id || '')]);
     const admit = (event, msg, seen, remember, pendingOnly) => {
-        if (pendingOnly && !(event === 'chat_row_saved' ? isRowReceipt(msg) : pendingRowKey(frameRow(event, msg)))) return false;
+        if (pendingOnly && !(event === 'chat_row_saved' ? isRowReceipt(msg) : pendingRowKey(frameRow(event, msg)))) {
+            // An away Project leaves its own invocation evidence to history. Another room's logs do not leave a gap here.
+            const evt = event === 'log' && msg?.data;
+            return toolEvidenceLog(evt) && log(msg, seen) ? DROPPED_TOOL_EVIDENCE : false;
+        }
         switch (event) {
         case 'message': return false;
         // A row naming a question it draws (its card, Main's pointer to a Project's) keeps that question's changes too.
@@ -564,9 +574,10 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
     // A server-backed inline field can fall back to its stored copy. Record identities only once the socket
     // has room for the frame, so oversized deliveries do not widen the hold's view or its indexes.
     const admission = (pendingOnly) => (event, msg, seen = {}, remember = fn => fn()) => {
-        const kept = Boolean(admit(event, msg, seen, remember, pendingOnly));
+        const kept = admit(event, msg, seen, remember, pendingOnly);
+        if (kept === DROPPED_TOOL_EVIDENCE) return kept;
         const inline = !kept ? '' : event === 'photo' ? 'image_base64' : event === 'video' ? 'video_base64' : '';
-        return inline && typeof msg[inline] === 'string' && msg[inline] && stored(msg.download_url) ? inline : kept;
+        return inline && typeof msg[inline] === 'string' && msg[inline] && stored(msg.download_url) ? inline : Boolean(kept);
     };
     return {
         admits: admission(false),
@@ -657,6 +668,7 @@ export function roomSocket(ws) {
         if (held.full || noise && held.gap) return;
         let remember;
         const admitted = held.admits(event, msg, held.seen, note => { remember = note; });
+        if (admitted === DROPPED_TOOL_EVIDENCE) return void (held.gap = true);
         if (!admitted) return;
         const inline = admitted === true ? '' : admitted;
         // The host emits standard base64 (no JSON escapes). Weigh without copying it into a large JSON string.

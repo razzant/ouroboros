@@ -3103,6 +3103,52 @@ for (const screen of ['Settings', 'hidden window']) for (const loss of ['none', 
     });
 }
 
+for (const returned of ['foreign only', 'covering', 'failed']) {
+    test(`a retained Project qualifies both counts only for its lost tool evidence (${returned})`, async t => {
+        const [exact, minimum] = [/(?<![≥\d])2 tool calls\b/, /≥2 tool calls\b/];
+        const r = makeReconnectRoom(t, { timelineText: true, initialRows: [
+            evidenceRow(2), evidenceRow(3, { task: 'finished' }),
+            { chat_id: 2, role: 'assistant', task_id: 'finished', task_attempt: 1, task_terminal_status: 'completed',
+                text: 'Earlier end', ts: ts(4), history_id: 'chat:4', history_position: { source: 'chat', offset: 4 } },
+        ] });
+        await until(() => r.instance.hasPaintedHistory());
+        const row = toolRow(r), finished = toolRow(r, 'finished');
+        assert.match(rowTitle(row), exact);
+        assert.match(rowTitle(finished), exact);
+
+        const rooms = createRoomRetirement({ instances: new Map([['project', r.instance]]) });
+        rooms.putAway('project');  // uses the actual Project's pending-only admission on the live socket
+        const frame = (type, room) => ({ type: 'log', chat_id: 2, project_thread: true,
+            data: { type, chat_id: room, task_id: 'agg', task_attempt: 1, invocation_id: 'host-a3', tool: 'read_file', ts: ts(5) } });
+        r.rawWs.emit('log', frame('tool_call_started', 7));  // inner address wins over outer address
+        r.rawWs.emit('log', frame('llm_usage', 2));
+        if (returned !== 'foreign only') {
+            r.rawWs.emit('log', frame('tool_call_started', 2));  // no pending row to replay
+            r.rows.push(evidenceRow(5, { calls: 3 }));
+            r.pushAssistant(6);
+        }
+        if (returned === 'failed') r.failNextHistory();
+        const release = r.hold('newest'); t.after(release);
+        r.instance.page.hidden = false;
+        rooms.show('project');
+
+        const heldCount = returned === 'foreign only' ? exact : minimum;
+        assert.equal(toolRow(r), row);
+        assert.match(rowTitle(row), heldCount);
+        assert.match(cardMeta(r), heldCount);
+        assert.match(rowTitle(finished), exact, 'an already finished card keeps its established count');
+        await until(() => r.reads.length >= 2);
+        release();
+        if (returned === 'covering') await until(() => r.shown().includes('chat:6'));
+        await quiet();
+        const count = returned === 'covering' ? /(?<!≥)3 tool calls\b/ : heldCount;
+        assert.equal(toolRow(r), row);
+        assert.match(rowTitle(row), count);
+        assert.match(cardMeta(r), count);
+        assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'resume']]);
+    });
+}
+
 // A Project left unheld and shown again may have missed frames (room_retire.js resume): its card's count stays, a known
 // minimum on both faces in the same row, until the return's read sent since proves it (R3 item 1).
 test('a return to a room left unheld keeps a count a minimum in its row until its read proves it', async (t) => {
