@@ -307,12 +307,15 @@ outlive a task drive (`PERSISTENCE`).
 
 Claudexor settlements carry `extra.model_response.outcome` (`accepted`, `failed`,
 `unknown`), with at most a closed cause and reported HTTP status. A usable incomplete
-chat counts as answered; a rejected or substituted message does not. This receipt can
-resolve a lost read without erasing its `physical_failure`. Neither tokens nor a
-settled bill prove a reply. For older settlements without that projection, `inspect_route`
-checks the reservation drive for one `<attempt>_model_response` manifest per selected
-attempt (5,000 rows maximum, off the ledger lock). It counts the engine's received `failed` or `succeeded`
-operation, not later host acceptance or a specific cause. An interrupted, missing,
+chat counts as answered; a rejected or substituted message does not. A completed image
+response with a problem or no images is rejected even if a sibling image survives.
+This receipt can resolve a lost read without erasing its `physical_failure`. Neither tokens
+nor a settled bill prove a reply. Without that projection `inspect_route` checks the
+reservation drive for one `<attempt>_model_response` manifest per selected attempt
+(5,000 rows maximum, off the ledger lock). A received `failed` operation counts even
+if the settlement write failed. A `succeeded` operation counts only alongside the
+original settlement: this legacy evidence establishes engine success, not later
+host acceptance or a specific cause. An interrupted, missing,
 mismatched or unreadable record leaves the response unresolved. No body, event scan,
 engine recovery or write-back is needed.
 

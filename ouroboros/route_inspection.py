@@ -50,12 +50,15 @@ def _response_outcome(root, provider, row, recorded):
     if row.get("physical_failure") and (row.get("failure_stage") == "response_body_error" or type(status) is int
             or row.get("failure_rejected") or row.get("failure_exception") == "RejectedProviderStream"):
         return "failed_calls", status, row.get("failure_words") or row.get("failure_exception")
-    if provider == "claudexor" and recorded:
+    if provider == "claudexor":  # retention precedes settlement; a failed write cannot undo a receipt
         response = row.get("model_outcome")
         if not row["model_receipt"]:
             from ouroboros.claudexor_model_recovery import legacy_response_outcome
 
             response = legacy_response_outcome(root, row["task_id"] or "", row["attempt_id"])
+            if not recorded and response == "accepted":
+                # An engine success alone cannot promote a lost result (it may even be a substitution).
+                return "unresolved_calls", None, ""
         if response == "failed":
             return "failed_calls", row.get("model_status"), row.get("model_cause") or "model_operation_failed"
         return ("accepted_calls" if response == "accepted" else "unresolved_calls"), None, ""

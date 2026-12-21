@@ -119,6 +119,23 @@ def test_inspect_route_distinguishes_paid_refusal_incomplete_reply_and_lost_send
                                       {"status": 503, "words": "overload", "count": 1}]
 
 
+def test_inspect_route_counts_received_failure_even_when_settlement_fails(setup, monkeypatch):
+    root, gateway, client = setup
+    case = _load_fixture_cases()["sse_error_server_is_overloaded"]
+    gateway.results = [dict(result(outcome="failed", problem=case["problem"]), message=None, usage=None)]
+
+    def unavailable(*a, **kw):
+        raise OSError("settlement write failed")
+
+    monkeypatch.setattr("ouroboros.usage_accounting.settle_attempt", unavailable)
+    with pytest.raises(llm_claudexor.ClaudexorModelError):
+        client.chat([], MODEL)
+    assert ledger_rows(root)[0]["state"] == "unresolved"
+    seen = _inspect(root, monkeypatch, route=MODEL)
+    assert (seen["accepted_calls"], seen["failed_calls"], seen["unresolved_calls"]) == (0, 1, 0)
+    assert seen["settled_calls"] == 0 and seen["cost"] is None
+
+
 def test_inspect_route_recovers_only_matching_legacy_receipts(setup, monkeypatch):
     from ouroboros import observability
     from ouroboros import usage_accounting as ua

@@ -112,6 +112,7 @@ def test_subscription_edit_whole_result_ack_after_durable_retention(engine, ctx)
         assert manifest["operation_id"] == "op-one"
         ledger = read_usage_records(ctx.budget_drive_root or ctx.drive_root)
         assert ledger[0]["state"] == "settled" and ledger[0]["cost_usd"] is None
+        assert ledger[0]["model_response"] == {"outcome": "accepted"}
         files = task_artifact_dir_path(ctx.drive_root, ctx.task_id)
         assert (files / f"image-response-{wire.operation[0]}.json").read_bytes() == wire.result
         assert (files / f"image-{hashlib.sha256(PNG).hexdigest()}.png").read_bytes() == PNG
@@ -431,6 +432,34 @@ def test_every_terminal_ready_receipt_retains_good_siblings_and_diagnostics(engi
     assert (stats["settled_calls"], stats["accepted_calls"]) == (1, 0)
     assert (stats["failed_calls"], stats["unresolved_calls"]) == ((1, 0) if outcome == "failed" else (0, 1))
     assert wire.generation_count == 1 and not ctx.pending_events
+
+
+@pytest.mark.parametrize("recover,kept,problem", [(False, 0, True), (True, 1, True), (False, 0, False)])
+def test_completed_image_response_with_rejections_is_not_accepted(engine, ctx, monkeypatch, recover, kept, problem):
+    from ouroboros.route_inspection import inspect_route
+    from ouroboros.usage_accounting import read_usage_records
+
+    wire = ImageWire(lose=("GET", "/v2/model-operations/op-one/result") if recover else None)
+    wire.lifecycle = "failed"
+    wire.native.update(images=wire.native["images"][:kept], problem={"code": "response_rejected",
+                       "message": "Rejected image", "retryable": False, "context": {"rejectedIndexes": [kept]}} if problem else None)
+    wire.native["cost"].update(knowledge="exact", cashUsd=0.07)
+    wire.result = _bytes(wire.native)
+    engine(wire)
+    reply = invoke(ctx)
+    if recover:
+        assert reply.code == "IMAGE_OUTCOME_UNKNOWN"
+        wire.lose = None
+        facts = _summary(ig._recover_image(ctx, wire.operation[0]))
+    else:
+        assert reply.code == "IMAGE_RESULT_INCOMPLETE"
+        facts = _summary(reply.text)
+    assert facts["outcome"] == "completed" and facts["generated"] == kept
+    [row] = read_usage_records(ctx.drive_root)
+    assert row["model_response"]["outcome"] == "failed" and wire.generation_count == 1
+    monkeypatch.setattr("ouroboros.llm_claudexor.metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=ctx.drive_root, route=row["model"], request_kind="image")["empirical"]
+    assert (stats["failed_calls"], stats["accepted_calls"], stats["settled_calls"], stats["cost"]) == (1, 0, 1, 0.07)
 
 
 def test_not_started_ready_refusal_is_retrieved_before_release_and_ack(engine, ctx):

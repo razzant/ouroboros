@@ -133,6 +133,10 @@ def operation_receipt(result: dict, effort=None, *, request_kind="chat", operati
             receipt["status"] = status
     elif outcome not in ("completed", "incomplete") or (request_kind == "chat" and operation_state == "cancelled"):
         receipt = {"outcome": "unknown"}
+    # Claudexor 6.7.0 images.ts sets completed after parsing HTTP 200, even if it then rejects
+    # images. Match model-operation-execution.ts without decoding or discarding usable siblings.
+    elif request_kind == "image" and (not result.get("images") or result.get("problem") is not None):
+        receipt = {"outcome": "failed", "cause": "response_rejected"}
     elif request_kind == "chat" and (result_rejection(result, operation_state) or substitution_fact(result)):
         receipt = {"outcome": "failed", "cause": "response_rejected"}
     else:
