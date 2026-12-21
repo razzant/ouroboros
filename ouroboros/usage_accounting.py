@@ -951,8 +951,7 @@ def _transition(reservation: AttemptReservation, state: str, **fields: Any) -> D
 
 
 def _transition_once(reservation: AttemptReservation, state: str, **fields: Any) -> Dict[str, Any]:
-    """One transaction checks legality, dispatch authority and money, then writes summary deltas.
-    A losing seq/revision or source-state check returns the current row."""
+    """Atomically check state, dispatch authority and money and apply deltas. A lost CAS returns the current row."""
     from ouroboros._usage_wait import transition_acquisition
     from ouroboros.usage_admission import row_accounting_stash
     from ouroboros.usage_ledger import is_abandoned_settlement
@@ -991,8 +990,9 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
         if state == "unresolved" and abandoned:
             return copy.deepcopy(current)
         if state == "settled" and current["state"] == "settled" and not abandoned:
-            if all(current.get(key) == value for key, value in fields.items()):
-                return copy.deepcopy(current)
+            untimed = reservation.provider == "claudexor" and "model_response" in fields and "duration_ms" not in current
+            if all(current.get(k) == v or (untimed and k == "duration_ms") for k, v in fields.items()):
+                return copy.deepcopy(current)  # Recovery may lack a timer; the first receipt stays intact.
             raise UsageAccountingError(f"conflicting usage settlement: {reservation.attempt_id}")
         if state == "settled" and (abandoned or current["state"] == "unresolved") and fields.get("settle_reason") != "abandoned":
             fields["settle_reason"] = "late_receipt"

@@ -325,12 +325,15 @@ whole private source via `evidence_ref` and `query_data(op="blob", sha256=...)`)
 Claudexor's per-attempt `extra.model_response` holds `outcome` (`accepted`,
 `failed`, `unknown`), optional closed `cause` (including `model_substituted` and
 `response_rejected`) and integer HTTP `status` when reported. Usable incomplete
-chat counts as accepted; substitutions and rejected replies (including images
-with a problem or no images) count as failed. A refused attempt can have an
-open bill. Recovery records the same operation's outcome, retaining
-`physical_failure`. Reports use only the ledger; unconfirmed legacy outcomes
-remain unresolved. Claudexor duration samples span live create to accepted
-reply, excluding local queue and recovery time. No TTFT samples.
+chat counts as accepted; usable answers exclude whitespace-only text without
+tool calls. Substitutions and rejected replies (including images with a problem
+or no images) count as failed. A refused attempt can have an open bill. Recovery
+records the same operation's outcome, retaining `physical_failure`. Reports use
+only the ledger, never legacy call manifests (file I/O per call, and an engine's
+completion cannot prove host acceptance), so unconfirmed legacy outcomes remain
+unresolved. A live duration spans create to the accepted reply, including
+control outages and rejoining the same operation; separate reconciliation
+supplies no new timing. No TTFT samples.
 
 A host refusal before the first credit-enabled create, including failure to save
 approval, records the attempt ID in `physical_failure`. A verified non-handoff

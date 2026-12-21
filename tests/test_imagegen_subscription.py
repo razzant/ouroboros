@@ -277,19 +277,65 @@ def test_explicit_delivery_consumes_generated_artifact_without_regeneration(engi
     assert received[0][2]["caption"] == "Requested image" and wire.generation_count == 1
 
 
-def test_terminal_refusal_preserves_engine_cash_receipt_and_text_quota(engine, ctx):
+@pytest.mark.parametrize("retain_fails", [False, True], ids=["retained", "private-write-failed"])
+def test_terminal_refusal_preserves_engine_cash_receipt_and_text_quota(engine, ctx, monkeypatch, retain_fails):
+    from types import SimpleNamespace
+
+    from ouroboros.route_inspection import inspect_route_tool
     from ouroboros.usage_accounting import read_usage_records
+    from tests._openrouter_wire import observe_route
+
     wire = ImageWire()
+    wire.lifecycle = "failed"
     wire.native["cost"].update(cashUsd=0.01, knowledge="exact")
     wire.native.update(outcome="failed", images=[],
                        problem={"code": "provider_failed", "message": "Limited", "retryable": True,
-                                "context": {"httpStatus": 429}})
-    wire.result = _bytes(wire.native); engine(wire)
-    result = invoke(ctx)
+                                "context": {"httpStatus": 429, "failure": {"cause": "rate_limit"}}})
+    wire.result = _bytes(wire.native)
+    engine(wire)
+
+    def wire_count(method, suffix):
+        return sum(call.method == method and call.url.path.endswith(suffix) for call in wire.calls)
+
+    if retain_fails:
+        retain = ig._retain_call
+
+        def fail(ctx, request_id, model, stage, payload, **facts):
+            if "result_json_utf8" in payload:
+                raise OSError("fixture disk full")
+            return retain(ctx, request_id, model, stage, payload, **facts)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ig, "_retain_call", fail)
+            original = invoke(ctx)
+        assert original.code == "IMAGE_OUTCOME_UNKNOWN", original
+        assert _summary(original.text)["operation_id"] == "op-one"
+        assert wire_count("GET", "/op-one/result") == 1 and wire_count("POST", "/op-one/ack") == 0
+        [pending] = read_usage_records(ctx.drive_root)
+        assert pending["state"] == "unresolved" and pending.get("cost_usd") is None
+        assert pending["model_response"] == {"outcome": "failed", "cause": "rate_limit", "status": 429}
+        monkeypatch.setattr("ouroboros.llm_claudexor.metadata_gateway", lambda *a, **kw: None)
+        tool = json.loads(inspect_route_tool(SimpleNamespace(drive_root=ctx.drive_root),
+                                          route=pending["model"], request_kind="image"))["empirical"]
+        for stats in (tool, observe_route(ctx.drive_root, monkeypatch, pending["model"])):
+            assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (0, 1, 0)
+            assert stats["settled_calls"] == stats["duration_samples"] == 0 and stats["cost"] is None
+            assert stats["failure_causes"] == [{"status": 429, "words": "rate_limit", "count": 1}]
+        registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+        registry.set_context(ctx)
+        result = registry.execute_result("recover_image", {"request_id": pending["attempt_id"]})
+        assert _summary(result.text)["recovered"] is True and wire_count("GET", "/op-one/result") == 2
+    else:
+        result = invoke(ctx)
     assert result.code == "IMAGE_RATE_LIMITED", result
-    assert _summary(result.text)["actual_cost_usd"] == 0.01
-    assert read_usage_records(ctx.drive_root)[0]["cost_usd"] == 0.01
-    assert wire.generation_count == 1
+    facts = _summary(result.text)
+    assert facts["actual_cost_usd"] == 0.01 and facts["acknowledgement"] == "acknowledged"
+    [row] = read_usage_records(ctx.drive_root)
+    assert (row["state"], row["cost_usd"], row["cost_final"]) == ("settled", 0.01, True)
+    assert row["attempt_id"] == wire.operation[0]
+    assert row["model_response"] == {"outcome": "failed", "cause": "rate_limit", "status": 429}
+    assert wire.generation_count == wire.upload_count == wire_count("POST", "/v2/model-operations") == 1
+    assert wire_count("POST", "/op-one/ack") == 1
 
 
 def test_lost_result_recovery_uses_exact_get_and_original_ledger(engine, ctx):
@@ -338,7 +384,7 @@ def test_partial_receipt_preserves_warning_good_sibling_and_cost(engine, ctx):
     assert "cost_usd" not in facts and result.meta["artifact_registered"] is True
     row = read_usage_records(ctx.drive_root)[0]
     assert row["state"] == "settled" and row["cost_usd"] == 0.03 and row["cost_final"] is False
-    assert row["model_response"]["outcome"] == "failed"
+    assert row["model_response"] == {"outcome": "failed", "cause": "response_rejected"}
     assert wire.generation_count == 1
 
 
@@ -682,3 +728,75 @@ def test_recovery_cas_loser_requires_durable_accounting_before_whole_ack(
     monkeypatch.setattr(usage_store.Txn, "attempts", attempts)
     assert len(usage.read_usage_records(ctx.budget_drive_root)) == 1
     assert usage.read_usage_records(ctx.drive_root) == []
+
+
+@pytest.mark.parametrize("conflict", [None, "bill", "outcome"], ids=["timing-only", "different-bill", "different-outcome"])
+def test_live_image_settlement_after_recovery_distinguishes_timing_from_conflict(engine, ctx, monkeypatch, conflict):
+    from types import SimpleNamespace
+
+    from ouroboros import usage_accounting as usage, usage_store
+
+    wire = ImageWire()
+    wire.native["cost"].update(knowledge="exact", cashUsd=0.125)
+    wire.result = _bytes(wire.native)
+    engine(wire)
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    transition, respond = usage._transition, wire.respond
+    now = 10.0
+    races, conflicts = [], []
+
+    def timed_response(request):
+        nonlocal now
+        response = respond(request)
+        if request.url.path.endswith("/op-one/result"):
+            now += 0.5
+        return response
+
+    def attempt(request_id):
+        with usage_store.read(ctx.drive_root) as txn:
+            return txn.attempt(request_id)
+
+    def recover_before_live_settle(reservation, state, **fields):
+        if state != "settled" or fields.get("_expected_revision") is not None or races:
+            return transition(reservation, state, **fields)
+        # Interleave the real recover tool before the original worker enters its
+        # settlement transaction. Recovery sees the retained bytes, but no live clock.
+        request_id = reservation.attempt_id
+        before = attempt(request_id)
+        recovery = registry.execute_result("recover_image", {"request_id": request_id})
+        races.append((before, recovery, attempt(request_id), fields.get("duration_ms")))
+        if conflict == "bill":
+            fields["cost_usd"] = 0.25
+        elif conflict == "outcome":
+            fields["model_response"] = {"outcome": "failed", "cause": "response_rejected"}
+        try:
+            return transition(reservation, state, **fields)
+        except usage.UsageAccountingError as exc:
+            conflicts.append(str(exc))
+            raise
+
+    monkeypatch.setattr(ig, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(wire, "respond", timed_response)
+    monkeypatch.setattr(usage, "_transition", recover_before_live_settle)
+    original = invoke(ctx)
+    [(before, recovery, won, live_ms)] = races
+    assert before["state"] == "dispatched" and live_ms == 500
+    assert won["state"] == "settled" and won.get("duration_ms") is None
+    assert recovery.status == "ok" and _summary(recovery.text)["acknowledgement"] == "acknowledged"
+    facts = _summary(original.text)
+    acks = sum(call.url.path.endswith("/op-one/ack") for call in wire.calls)
+    if conflict:
+        assert conflicts and "conflicting usage settlement" in conflicts[0]
+        assert original.code == "IMAGE_RESULT_INCOMPLETE" and facts["acknowledgement"] == "pending"
+        assert acks == 1 and attempt(wire.operation[0]) == won
+    else:
+        assert conflicts == []
+        assert original.status == "ok" and facts["acknowledgement"] == "acknowledged", original
+        assert acks in (1, 2)  # A same-receipt ACK can rejoin the recovery's ACK.
+    [row] = usage.read_usage_records(ctx.drive_root)
+    assert (row["attempt_id"], row["state"], row["cost_usd"], row["cost_final"]) == (
+        wire.operation[0], "settled", 0.125, True)
+    assert row["model_response"] == {"outcome": "accepted"} and facts["generated"] == 2
+    assert wire.generation_count == wire.upload_count == 1
+    assert sum(call.url.path.endswith("/op-one/result") for call in wire.calls) == 1

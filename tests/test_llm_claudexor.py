@@ -1108,10 +1108,13 @@ def test_equal_payloads_remain_separate_invocations(setup, monkeypatch):
     assert len(ledger(root)) == 2
 
 
-@pytest.mark.parametrize("outcome", ["completed", "failed"])
+@pytest.mark.parametrize("outcome", ["completed", "failed", pytest.param("incomplete", id="incomplete-empty")])
 def test_acceptance_checkpoint_recovers_same_operation_after_crash(setup, monkeypatch, outcome):
     root, gateway, client = setup
     gateway.results = [result(outcome=outcome, cash=0.125, knowledge="exact")]
+    if outcome == "incomplete":
+        gateway.results[0].update(message={"role": "assistant", "content": ""},
+                                  problem={"code": "incomplete", "context": {"reason": "max_output_tokens"}})
 
     def crash(_self, _raw):
         raise OSError("Process lost before retaining the response")
@@ -1134,9 +1137,12 @@ def test_acceptance_checkpoint_recovers_same_operation_after_crash(setup, monkey
     monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
     stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
     assert stats["accepted_calls"] == int(outcome == "completed")
-    assert stats["failed_calls"] == int(outcome == "failed")
+    assert stats["failed_calls"] == int(outcome != "completed")
     assert stats["settled_calls"] == 1 and stats["unresolved_calls"] == 0
     assert stats["cost"] == 0.125 and stats["duration_samples"] == 0
+    if outcome == "incomplete":
+        assert stored["model_response"] == {"outcome": "failed", "cause": "response_rejected"}
+        assert stats["failure_causes"] == [{"status": None, "words": "response_rejected", "count": 1}]
     assert gateway.reads == ["op-0"]
     assert len(gateway.creates) == len(gateway.accepted_operations) == 1
 

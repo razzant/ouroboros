@@ -134,6 +134,41 @@ def test_inspect_route_distinguishes_paid_refusal_incomplete_reply_and_lost_send
     assert seen["ttft_samples"] == 0
 
 
+def test_route_reports_keep_usable_messages_and_typed_processing_refusals_distinct(setup, monkeypatch):
+    from tests._native_model_testing import refusal
+
+    root, gateway, client = setup
+    tool_only = result()
+    tool_only["message"]["content"] = None
+    incomplete = result(outcome="incomplete", problem={"code": "incomplete", "context": {"reason": "max_output_tokens"}})
+    incomplete["message"] = {"role": "assistant", "content": "Usable partial answer."}
+    processing, limited = refusal(), refusal()
+    limited["problem"]["context"]["failure"] = {"cause": "rate_limit"}
+    gateway.results = [tool_only, incomplete, processing, limited]
+    gateway.dispatch = ["response_received"] * 4
+
+    message, _ = client.chat([], MODEL)
+    assert message["content"] is None and message["tool_calls"] == tool_only["message"]["tool_calls"]
+    message, usage = client.chat([], MODEL)
+    assert message["content"] == "Usable partial answer." and usage["response_finish_reason"] == "length"
+    for _ in range(2):
+        with pytest.raises(llm_claudexor.ClaudexorModelError) as raised:
+            client.chat([], MODEL)
+        assert raised.value.code == "processing_unavailable"
+    rows = ledger_rows(root)
+    assert [row["attempt_id"] for row in rows] == gateway.creates
+    assert [row["model_response"] for row in rows] == [
+        {"outcome": "accepted"}, {"outcome": "accepted"},
+        {"outcome": "failed", "cause": "processing_unavailable", "status": 429},
+        {"outcome": "failed", "cause": "rate_limit", "status": 429},
+    ]
+    for stats in (_inspect(root, monkeypatch, route=MODEL), observe_route(root, monkeypatch, MODEL)):
+        assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (2, 2, 0)
+        assert (stats["duration_samples"], stats["ttft_samples"]) == (2, 0)
+        assert stats["failure_causes"] == [{"status": 429, "words": "processing_unavailable", "count": 1},
+                                          {"status": 429, "words": "rate_limit", "count": 1}]
+
+
 def test_inspect_route_counts_received_failure_even_when_settlement_fails(setup, monkeypatch):
     root, gateway, client = setup
     case = _load_fixture_cases()["sse_error_server_is_overloaded"]

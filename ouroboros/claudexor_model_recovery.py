@@ -115,37 +115,42 @@ def result_rejection(result: dict, operation_state: str | None) -> str | None:
 
 
 def operation_receipt(result: dict, operation_state: str | None, *, dispatch_state=None, verified_images=None) -> dict:
-    """Project the result independently of pricing, using the same validation as delivery."""
+    """Record the usable reply or the typed failure without changing the delivery path."""
     from ouroboros.failure_classification import CLAUDEXOR_FAILURE_CAUSES
     from ouroboros.llm_substitution import substitution_fact
 
     outcome = result.get("outcome")
     if operation_state == "cancelled" or dispatch_state == "unknown" or outcome not in ("completed", "incomplete", "failed"):
         return {"outcome": "unknown"}
-    processing_rejected = verified_images is None and processing_failure(result)
-    if outcome == "failed" or processing_rejected:
-        problem = result.get("problem")
-        context = problem.get("context") if isinstance(problem, dict) else None
-        context = context if isinstance(context, dict) else {}
-        failure = context.get("failure")
-        cause = ("response_rejected" if processing_rejected else failure.get("cause")
-                 if isinstance(failure, dict) else None)
-        status = context.get("httpStatus")
-        receipt = {"outcome": "failed"}
-        if processing_rejected or isinstance(cause, str) and cause in CLAUDEXOR_FAILURE_CAUSES:
-            receipt["cause"] = cause
-        if type(status) is int and 100 <= status <= 599:
-            receipt["status"] = status
-        return receipt
-    if verified_images is not None:
+    problem = result.get("problem")
+    code = problem.get("code") if isinstance(problem, dict) else None
+    cause = code if code in ("processing_unavailable", "response_rejected") else None
+    if outcome != "failed" and cause is None and verified_images is not None:
         rows, failures = verified_images
-        # The engine may say completed for HTTP 200 while rejecting the image result.
-        rejected = not rows or bool(failures) or result.get("problem") is not None
-    else:
+        if rows and not (failures or problem):  # same empty-problem convention as image delivery
+            return {"outcome": "accepted"}
+        cause = "response_rejected"
+    elif outcome != "failed" and cause is None:
         if substitution_fact(result):
             return {"outcome": "failed", "cause": "model_substituted"}
-        rejected = result_rejection(result, operation_state) is not None
-    return {"outcome": "failed", "cause": "response_rejected"} if rejected else {"outcome": "accepted"}
+        if result_rejection(result, operation_state) is None:
+            message = result["message"]
+            text = message.get("content")
+            if message.get("tool_calls") or (isinstance(text, str) and text.strip()):
+                return {"outcome": "accepted"}
+        cause = "response_rejected"
+    context = problem.get("context") if isinstance(problem, dict) else None
+    context = context if isinstance(context, dict) else {}
+    failure = context.get("failure")
+    typed_cause = failure.get("cause") if isinstance(failure, dict) else None
+    if outcome == "failed" and isinstance(typed_cause, str) and typed_cause in CLAUDEXOR_FAILURE_CAUSES:
+        cause = typed_cause
+    receipt = {"outcome": "failed"}
+    if cause:
+        receipt["cause"] = cause
+    if type(status := context.get("httpStatus")) is int and 100 <= status <= 599:
+        receipt["status"] = status
+    return receipt
 
 
 def observed_model_result(result: dict, attempt_id: str, operation_state: str | None, *, image=False, dispatch_state=None,

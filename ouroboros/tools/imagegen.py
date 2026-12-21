@@ -632,6 +632,7 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
             control()
             started_mono = time.monotonic()
             deadline = started_mono + timeout
+            observed = None
             try:
                 detail = claudexor_images.create_image_operation(gateway, request_ref, idempotency_key=request_id)
                 operation_id = detail["id"]
@@ -657,6 +658,10 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
                                                       timeout_sec=min(timeout, _READ_TIMEOUT_SEC), raw_bytes=True)
                 received_mono = time.monotonic()
                 result = json.loads(raw_result)
+                if (dispatch != "not_started" and isinstance(result, dict)
+                        and result.get("outcome") in ("completed", "unknown", "failed")):
+                    observed = observed_model_result(result, request_id, detail.get("state"), image=True,
+                        dispatch_state=dispatch, started_mono=started_mono, received_mono=received_mono)
                 # Exact receipt survives a crash before accounting/artifact custody.
                 _retain_call(ctx, request_id, model, "response", {"result_json_utf8": raw_result.decode("utf-8")},
                              operation_id=operation_id, operation_state=detail.get("state"),
@@ -664,17 +669,19 @@ def _generate_subscription_image(ctx: ToolContext, model: str, payload: dict) ->
                 recovery["acknowledgement"] = "pending"
                 if dispatch == "not_started":
                     raise ClaudexorModelNotDispatched(detail.get("problem") or {}, operation_id=operation_id)
-                if not isinstance(result, dict) or result.get("outcome") not in {"completed", "unknown", "failed"}:
+                if observed is None:
                     raise image_api.ImageBackendError("IMAGE_OUTCOME_UNKNOWN", "Engine outcome remains unknown; observe this operation only.")
-                return observed_model_result(result, request_id, detail.get("state"), image=True, dispatch_state=dispatch,
-                                             started_mono=started_mono, received_mono=received_mono)
+                return observed
             except ClaudexorUnavailable as exc:
                 if not operation_id and exc.code == "model_request_invalid":
                     raise ClaudexorModelNotDispatched({"code": exc.code}, operation_id=operation_id) from None
                 # After acceptance, failed control I/O is not an unsent call.
                 raise image_api.ImageBackendError("IMAGE_OUTCOME_UNKNOWN", "Engine observation unavailable; use recover_image for this request_id.") from None
             except OSError:
-                raise image_api.ImageBackendError("IMAGE_OUTCOME_UNKNOWN", "Local operation custody failed after create; the request_id still identifies this attempt. No generation was repeated.") from None
+                error = image_api.ImageBackendError("IMAGE_OUTCOME_UNKNOWN", "Local operation custody failed after create; the request_id still identifies this attempt. No generation was repeated.")
+                if observed is not None:
+                    error._model_response = observed
+                raise error from None
 
         request = AttemptRequest(model=model, provider="claudexor", force_unknown_reservation=True,
             drive_root=getattr(ctx, "budget_drive_root", None) or ctx.drive_root,
