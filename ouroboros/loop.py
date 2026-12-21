@@ -991,13 +991,12 @@ def _send_ordinary_call(limit, call):
         with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit):
             result = _call_round_model(call)
             if spare and result[0] is None and not round_provider_outcome_unknown(limit.accumulated_usage):
-                from ouroboros.owner_model import waiting_wake
+                from ouroboros.owner_model import pending_choice
 
-                waiter = getattr(ctx, "model_wait_context", None)
                 _restore_spare(limit, call, spent=True)
                 output_recovery.save_return_walk(call)
                 result = None, result[1], call.active_context_mode
-                if waiter and waiting_wake(waiter):
+                if pending_choice(ctx):
                     raise ModelWaitInterrupted("owner_model")
         return result
     except PhysicalDispatchInterrupted as exc:
@@ -1209,6 +1208,8 @@ def run_llm_loop(
                 if controlled is not None:
                     text, accumulated_usage, forced_trace = controlled
                     return text, accumulated_usage, _merge_finalization_trace(llm_trace, forced_trace)
+                if error.control_reason == "owner_model" and model_call is not None and model_call.overload_trial:
+                    apply_current(ctx)  # its mailbox wake can arrive after the durable choice
                 if model_call is not None:  # the redial starts from what the yielded call applied (wait card, view, low)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode

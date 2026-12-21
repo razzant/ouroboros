@@ -59,7 +59,7 @@ def is_integrating_focus(ctx: Any) -> bool:
 
 
 def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = None,
-              role: str | None = None, accepted_primary: tuple | None = None) -> dict:
+              role: str | None = None, accepted_primary: tuple | None = None, accepted_spare: tuple | None = None) -> dict:
     """Build one fact from the loop's route, retaining the departure's date and cause.
 
     Bindings include the account policy: a chain row on the same model but another
@@ -81,7 +81,7 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
     home = accepted_primary or kept_route_binding(primary["model"], bool(primary.get("use_local")), primary["role"]) or (
         primary["model"], bool(primary.get("use_local")), None)
-    acting = accepted_primary or route_binding(model, local, role, overrides=overrides)
+    acting = accepted_primary or accepted_spare or route_binding(model, local, role, overrides=overrides)
     basis = primary_basis(ctx)
     departed = acting != home
     fact = {"model": model, "use_local": local, "basis": basis}
@@ -248,6 +248,7 @@ def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choi
     from ouroboros.primary_route_observation import carry_overload_return
 
     adopted = dict(choice) if choice else route_choice.after_fallback(ctx, is_primary)
+    trial = (getattr(ctx, "route_choice", None) or {}).get("overload_trial") or {}
     if not is_primary and adopted.get("source") == "fallback" and is_integrating_focus(ctx):
         if answer:
             carry_overload_return(ctx, adopted, failure, role, answer)
@@ -260,7 +261,8 @@ def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choi
     ctx._lead_return_from = None
     ctx._lead_role = role
     ctx._lead_cause = fallback_cause(failure)
-    publish_lead(ctx, role=role)
+    accepted = getattr(ctx, "_accepted_route_binding", None) if trial.get("spent") and answer else None
+    publish_lead(ctx, role=role, accepted_spare=accepted)
 
 
 def requested_return(ctx: Any) -> None:

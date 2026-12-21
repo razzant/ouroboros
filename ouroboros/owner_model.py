@@ -370,6 +370,12 @@ def read_current(ctx: Any) -> dict:
     return (load_task_result(root, task_id, strict=True) or {}) if root and task_id else {}
 
 
+def pending_choice(ctx: Any) -> bool:
+    """At an opt-in dispatch claim the durable act wins even if its wake is still being published."""
+    request = (read_current(ctx).get("owner_model") or {}).get("request_id")
+    return bool(request and request != getattr(ctx, "_owner_model_applied_id", None))
+
+
 def waiting_wake(waiter: Any) -> str | None:
     """A refused call yields to a mailed, durable owner act on this work; Settings moves are passive (``route_choice``)."""
     from pathlib import Path

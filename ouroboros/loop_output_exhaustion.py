@@ -515,10 +515,9 @@ def fallback_untried(usage: dict, target: Any) -> bool:
 def _check_return_choice(call):
     """The primary and each alternative yield to the same durable work choice, including during fit."""
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
-    from ouroboros.owner_model import waiting_wake
+    from ouroboros.owner_model import pending_choice
 
-    waiter = getattr(call.tools._ctx, "model_wait_context", None)
-    if waiter and waiting_wake(waiter):
+    if pending_choice(call.tools._ctx):
         raise PhysicalDispatchInterrupted("owner_model")
 
 

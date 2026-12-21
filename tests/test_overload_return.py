@@ -198,7 +198,7 @@ def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monk
         assert not latest_llm_response_text(main_call[0].drive_root, "task-one", for_answer=True)
 
 
-@pytest.mark.parametrize("before", [False, True, "saving"])
+@pytest.mark.parametrize("before", [False, True, "saving", "no_mail"])
 def test_owner_choice_during_refused_trial_gets_the_next_send(main_call, monkeypatch, clock, before):
     from ouroboros import owner_model
     from ouroboros.owner_mailbox import KIND_OWNER_MODEL, write_owner_message
@@ -206,7 +206,8 @@ def test_owner_choice_during_refused_trial_gets_the_next_send(main_call, monkeyp
     def switch():
         monkeypatch.setattr(owner_model, "read_current", lambda _: {"owner_model": {"action": "set", "request_id": "new"},
             "metadata": {"lead": {"model": THIRD, "use_local": False, "source": "owner"}}})
-        assert write_owner_message(main_call[0].drive_root, "owner_model", "task-one", msg_id="owner_model:new", kind=KIND_OWNER_MODEL)
+        if before != "no_mail":
+            assert write_owner_message(main_call[0].drive_root, "owner_model", "task-one", msg_id="owner_model:new", kind=KIND_OWNER_MODEL)
         return _overload()
 
     if before == "saving":
@@ -685,9 +686,15 @@ def test_spare_dispatch_uses_the_checked_binding_even_when_settings_move(main_ca
             monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-a"]}))
 
     monkeypatch.setattr(recovery._StepAttempts, "__init__", move)
-    run = _scripted_round(main_call, monkeypatch, [MODEL], {
-        A: [_overload(), _step(clock, 400), _overload(), _says("stayed")]}, accounts=("account-b",))
+    def script(tools):
+        tools._ctx.event_queue = main_call[3]
+        return {A: [_overload(), _step(clock, 400), _overload(), _says("stayed")]}
+
+    run = _scripted_round(main_call, monkeypatch, [MODEL], script, accounts=("account-b",))
     assert run.sent == [(A, "account-a"), (A, "account-b")] * 2 and run.text == "stayed"
+    assert run.usage["accepted_routes"][-1]["to_binding"] == (MODEL, False, "account-b")
+    leads = [e["lead"] for e in main_call[3].queue if e.get("type") == "work_lead"]
+    assert leads[-1]["basis"] == "fallback"
 
 
 def test_spent_primary_stays_excluded_after_in_flight_pin_change(main_call, monkeypatch, clock):

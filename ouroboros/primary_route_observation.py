@@ -901,7 +901,7 @@ def claim_return(call, reservation):
     """The primary trial owns one reservation. Save before dispatch even if the request itself did not change."""
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import current_model_wait
-    from ouroboros.owner_model import waiting_wake
+    from ouroboros.owner_model import pending_choice
     from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
     from ouroboros.working_checkpoint import save_model_call
 
@@ -914,7 +914,7 @@ def claim_return(call, reservation):
                               "task_id": task_id, "model": model}
     save_model_call(require_scope=True)
     # The checkpoint can wait for storage. Arbitrate at the end of the claim, not before that wait.
-    if waiter and waiting_wake(waiter):
+    if pending_choice(call.tools._ctx):
         raise PhysicalDispatchInterrupted("owner_model")
     if overload_account(call, role, waiter) is None:
         raise PhysicalDispatchInterrupted("route_moved")
@@ -999,7 +999,8 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
     request = getattr(owner, "_primary_return_requested", None)
     owner._primary_return_requested = None
     target = request["requested_binding"] if request and request.get("reason") == "overload_return" else None
-    if target:  # no later Settings pin (possibly on a different engine) can name this send
+    trial = (getattr(owner, "route_choice", None) or {}).get("overload_trial") or {}
+    if target or trial.get("spent"):  # the return walk also sends its checked binding by value
         binding = tuple(_request_binding(own_call or {}) or ()) if accepted else target
     else:
         binding = route_binding(ctx.active_model, ctx.active_use_local, role, overrides=waiter.overrides if waiter else None)
@@ -1026,7 +1027,7 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
         if (role == primary["role"] and own_call and (call_id := call.get("llm_call_id"))
                 and call_id == own_call.get("llm_call_id")):
             ctx.accumulated_usage[PRIMARY_CALL_KEY] = {**call, "request_binding": _request_binding(own_call)}
-        if tuple(binding) == (target or tuple(_home(owner, waiter))):
+        if not trial.get("spent") and tuple(binding) == (target or tuple(_home(owner, waiter))):
             owner._primary_view = None  # the primary answered on its own view: nothing is held for a return any more
     previous = getattr(owner, "_accepted_route_binding", None)
     previous_observed = getattr(owner, "_accepted_model_route", None)
