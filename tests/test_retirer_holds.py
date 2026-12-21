@@ -131,6 +131,52 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
     assert [(hold["class"], hold["example"]) for hold in row["holds"]] == [("task_result_unreadable", "torn")]
 
 
+def test_drive_settlement_reads_its_cursor_and_untried_adoptions_back_and_an_unchanged_pass_writes_nothing(tmp_path, monkeypatch):
+    """The walk's cursor and the drives a pass left with their adoption untried are the ``drive_settlement`` row, and a
+    pass reads nothing else of the one before it (a restart loses neither): it begins with the first carried drive,
+    then walks on from the cursor. A pass that moves neither and holds what the row holds writes no row and no event."""
+    from ouroboros import drive_pruning, headless, task_custody
+
+    data = tmp_path / "data"
+    data.mkdir()
+    store_import.ensure_current_store(data)
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
+    monkeypatch.setenv("OUROBOROS_GC_RETENTION_DAYS", "1")
+    monkeypatch.setattr("supervisor.queue.task_settlement_liveness", _probe("none"))
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 1)  # a pass begins one adoption
+    begun = []
+
+    def busy_publisher(_root, _drive, task_id, **_kwargs):
+        begun.append(task_id)
+        raise task_custody.CustodyBusy("another publisher holds the custody lock")
+
+    monkeypatch.setattr(headless, "adopt_child_drive", busy_publisher)
+    for task in ("a", "b", "c"):  # finished, the answer still in the drive alone: each needs adoption
+        drive = data / "task_drives" / task
+        drive.mkdir(parents=True)
+        seed_result(data, task, {"status": "completed", "ts": OLD, "result": ""})
+        seed_result(drive, task, {"status": "completed", "result": f"answer of {task}", "artifacts": []})
+
+    def kept():
+        row = maintenance_jobs.job(data, "drive_settlement")
+        return row["cursor"]["direct"], row["rest"]["direct"]
+
+    server_maintenance._run_drive_custody_pass()
+    assert begun == ["a"] and kept() == ("c", {"untried_adoptions": ["b", "c"]})
+    server_maintenance._run_drive_custody_pass()
+    assert begun == ["a", "b"], "the pass begins with the drive the row carried first"
+    assert kept() == ("a", {"untried_adoptions": ["c", "a"]}), "c waits first; the walk went on from c and met a"
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # no adoption can begin: the list comes to stand
+    for _pass in range(2):  # c finds the allowance spent, a waits behind it, the walk meets b; then the same hold again
+        server_maintenance._run_drive_custody_pass()
+    assert kept() == ("b", {"untried_adoptions": ["c", "a", "b"]})
+    events = data / "logs" / "events.jsonl"
+    row, logged = maintenance_jobs.job(data, "drive_settlement"), events.read_bytes()
+    server_maintenance._run_drive_custody_pass()
+    assert maintenance_jobs.job(data, "drive_settlement") == row and events.read_bytes() == logged, "an unchanged pass wrote"
+    assert begun == ["a", "b"] and all((data / "task_drives" / task).is_dir() for task in ("a", "b", "c"))
+
+
 # The pass's event names what each layout released and kept; its young drives (the retention rule, not a hold)
 # are one count per layout, so the row does not grow with them (#3237).
 YOUNG = "younger_than_retention"
