@@ -1092,8 +1092,8 @@ def call_manifest_path(drive_root: pathlib.Path, task_id: str, call_id: str) -> 
     return call_manifest_directory(drive_root, task_id) / f"{safe_call}.json"
 
 
-def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str, wait_container: bool = False) -> tuple:
-    """Verify a call's body and restore equal send history; opt in to waiting only for container writes."""
+def read_call_manifest(drive_root: pathlib.Path, *, task_id: str, call_id: str) -> tuple:
+    """Read the current manifest and its exact identity without opening the body."""
     path = call_manifest_path(drive_root, task_id, call_id)
     if not path.exists():
         from ouroboros.source_retention import retained_task_roots
@@ -1101,10 +1101,17 @@ def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str, w
         path = next((candidate for child in retained_task_roots(drive_root, task_id)
                      if (candidate := call_manifest_path(child, task_id, call_id)).is_file()), path)
     path = _ref_path(drive_root, {"path": str(path)}, pathlib.Path("calls", path.parent.name, path.name), task_id)
-    raw = path.read_bytes()
-    manifest = json.loads(raw)
+    manifest = json.loads(raw := path.read_bytes())
     if not isinstance(manifest, dict) or manifest.get("task_id") != task_id or manifest.get("call_id") != call_id:
         raise ValueError("observability call identity mismatch")
+    return manifest, {"call_id": call_id, "manifest_ref": {"path": str(path), "call_id": call_id,
+           "sha256": hashlib.sha256(raw).hexdigest()}, "redacted_projection_ref": manifest.get("redacted_projection_ref"),
+           "full_payload_redacted": manifest.get("full_payload_redacted", True)}
+
+
+def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str, wait_container: bool = False) -> tuple:
+    """Verify a call's body and restore equal send history; opt in to waiting only for container writes."""
+    manifest, ref = read_call_manifest(drive_root, task_id=task_id, call_id=call_id)
     full_ref = manifest.get("full_payload_ref")
     wait = wait_container and isinstance(full_ref, dict) and type(size := full_ref.get("compressed_size")) is int and size == 0
     try:
@@ -1114,10 +1121,6 @@ def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str, w
         raise
     if manifest.get("call_type") == "llm_request" and isinstance(payload, dict) and "messages" in payload:
         payload.setdefault("send_messages", payload["messages"])
-    ref = {"call_id": call_id, "manifest_ref": {"path": str(path), "call_id": call_id,
-           "sha256": hashlib.sha256(raw).hexdigest()},
-           "redacted_projection_ref": manifest.get("redacted_projection_ref"),
-           "full_payload_redacted": manifest.get("full_payload_redacted", True)}
     return manifest, payload, ref
 
 

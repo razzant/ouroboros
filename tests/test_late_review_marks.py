@@ -1835,3 +1835,28 @@ def test_a_queued_receipt_names_its_later_readback_and_an_unknown_tree_relation_
     heads = [listing("late_reviews", [mark], {}, landing=lambda _m, became=became: became)[0]
              for became in ({"pr": "PR #9"}, {"pr": "PR #9", "status": "merged"}, {"pr": "PR #9", "status": "queued"})]
     assert heads[0] == heads[1] != heads[2], heads
+
+
+def test_an_observed_run_naming_no_record_has_no_landing_and_never_reads_its_task(tmp_path, monkeypatch):
+    """#3813 (Opus, round 4): ``review_pause._publish_terminal_observations`` publishes a run's observed words, which vote
+    nothing, for a wave that names no record. Base: ``mark_landing`` probed its task and answered ``{"unread": True}``
+    ("what landed could not be read") or the task's receipts, for a mark with no record to land under. Such a mark has
+    no landing (``None``) whatever its task holds, and its task is never read; a mark naming a record, or one whose
+    words may vote, is read as before."""
+    from ouroboros import task_results
+    from ouroboros.late_review_marks import landing_words, mark_landing
+
+    reads = []
+    receipt = {"number": 9, "repo": {"url": "https://example.invalid/pr/9"}, "outcome": {"status": "merged"}}
+    monkeypatch.setattr(task_results, "load_task_result", lambda _root, task_id: reads.append(task_id) or (
+        {"merge_receipts": [receipt]} if task_id == "task-with-receipts" else None))
+    review = {"surface": "commit_gate", "task_id": "no-such-task", "outcome": {"verdict": "", "votes": False},
+              "subject": {"record_id": "", "slot_id": "t1", "operation_id": "op-t1", "run_id": "run-1"}}
+    for task_id in ("no-such-task", "task-with-receipts"):  # an unreadable task result, then a readable merged receipt
+        observed = {"id": "mark-observed", "review": {**review, "task_id": task_id}}
+        assert mark_landing(observed, tmp_path) is None and landing_words(mark_landing(observed, tmp_path)) == ""
+    assert reads == [], "an observed mark naming no record never reads its task"
+    voting = {"id": "mark-voting", "review": {**review, "outcome": None}}
+    assert mark_landing(voting, tmp_path) == {"unread": True}
+    named = {"id": "mark-named", "review": {**review, "subject": {**review["subject"], "record_id": "rl-missing"}}}
+    assert mark_landing(named, tmp_path) == {"unread": True}

@@ -746,7 +746,7 @@ class ReviewCoordinator:
             self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type, {"message": msg, "usage": usage})
-            return actor
+            return self._unvoted(actor, msg)
         except Exception as exc:
             from ouroboros.review_session_usage import claim_failure_details
             # Preserve the complete safe cause before any presentation bound.
@@ -801,13 +801,26 @@ class ReviewCoordinator:
             finalize_review_actor(actor, operation_id=call_id)
             self._finalize_outcome(request, slot, actor)
             # A stopped session's whole output is retained evidence (``session_transcript``), never a verdict.
+            # A gap a later read may still fill keeps that read owed (``retry``); the seat stays failed, voting nothing.
             partial = {key: value for key, value in (("session_transcript", getattr(exc, "review_partial_output", "")),
-                       ("session_transcript_gap", getattr(exc, "review_partial_output_gap", ""))) if value}
+                       ("session_transcript_gap", getattr(exc, "review_partial_output_gap", "")),
+                       ("session_transcript_retry", getattr(exc, "review_partial_output_retry", ""))) if value}
             self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type,
                 {"error_type": type(exc).__name__, "error": actor.error, **({"message": {"content": "", **partial}} if partial else {})})
+            return self._unvoted(actor, {"content": "", **partial})
+
+    @staticmethod
+    def _unvoted(actor, message):
+        """Once a seat's outcome is durable, the masked words it kept without voting ride its actor to its room, as cold
+        collection and recovery project them (``review_seat_outcome.unvoted_output``); an outcome still to be written
+        again (``_settle_actor``) carries none, so they never enter its receipt."""
+        if not (actor.outcome and actor.response_ref):
             return actor
+        from ouroboros.review_seat_outcome import unvoted_output
+
+        return unvoted_output(actor, message if isinstance(message, dict) else {})
 
     def _finalize_outcome(self, request, slot, actor):
         from ouroboros.review_seat_outcome import finalize_seat_outcome

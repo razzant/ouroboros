@@ -123,15 +123,37 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
 
 
 UNREAD_OUTCOME = "review_outcome_unread"  # saved review bytes that exist but did not read now: a gap, never a loss
+SESSION_ANSWER_CHECKPOINT = "review_session_answer"
 
 
-def read_review_producer_receipt(root: Any, task_id: str, operation_id: str) -> tuple[str, tuple] | None:
-    """A response or error takes precedence over absence; an unreadable source is not absence."""
-    from ouroboros.observability import read_call_payload
+def call_read(read, root, **args):
+    """A retained review call's read: SQLite's operational refusal (a disk I/O error, a lock) is a read gap a later
+    read may close; absence, a conflict and corruption (a plain ``DatabaseError``) propagate as they are (#3813)."""
+    import sqlite3
 
+    from ouroboros.store import busy
+
+    try:
+        return read(root, **args)
+    except sqlite3.OperationalError as exc:
+        gap = OSError(f"The review call {args.get('call_id', '')} did not read now ({exc})")
+        gap._evidence_read_contended = busy(exc, exact=True)
+        raise gap from exc
+
+
+def read_review_producer_receipt(root: Any, task_id: str, operation_id: str, *, wait=None) -> tuple[str, tuple] | None:
+    """Check responses before errors, reusing only the exact manifest of verified nonterminal progress."""
+    from ouroboros.observability import read_call_manifest, read_call_payload
+
+    saved = (wait or {}).get("producer") or {}
     for suffix in ("response", "error"):
+        args = {"task_id": task_id, "call_id": f"{operation_id}_{suffix}"}
         try:
-            return suffix, read_call_payload(root, task_id=task_id, call_id=f"{operation_id}_{suffix}")
+            if saved.get("suffix") == suffix:
+                manifest, refs = call_read(read_call_manifest, root, **args)
+                if refs["manifest_ref"]["sha256"] == saved["manifest_sha256"]:  # a copy: its reader mutates the actor
+                    return suffix, (manifest, copy.deepcopy(saved["projection"]), refs)
+            return suffix, call_read(read_call_payload, root, **args)
         except FileNotFoundError as exc:
             if getattr(exc, "call_manifest_present", False):
                 gap = OSError("The addressed review producer receipt has no readable body")
@@ -139,6 +161,389 @@ def read_review_producer_receipt(root: Any, task_id: str, operation_id: str) -> 
                 raise gap from exc
             continue
     return None
+
+
+def in_flight_progress(failure_code, usage) -> bool:
+    """A receipt that holds no answer yet, whose verified state a wait may keep: a bound run's (its poll unavailable,
+    or only its earlier answer owed), or a start fenced to lookup only (``review_lookup_only``)."""
+    from types import SimpleNamespace
+
+    from ouroboros.review_records import review_lookup_only
+
+    return (failure_code == "review_poll_unavailable" or bool((usage or {}).get("earlier_answer_read_pending"))
+            or review_lookup_only(SimpleNamespace(failure_code=failure_code, usage=usage)))
+
+
+def keep_wait_producer(wait, suffix, refs, outcome, actor, invocation):
+    """Retain only the non-voting state of verified in-flight progress (``in_flight_progress``), never a response:
+    an already-bound run's few facts, or the whole actor of a start fenced to lookup only, which a pass may return as
+    its seat's own. A completed receipt keeps only its identity, for a liveness check (``settled_receipt_unchanged``);
+    every collection still opens its body."""
+    from ouroboros.review_records import review_lookup_only
+
+    if wait is None:
+        return
+    wait.pop("settled", None)
+    if actor.operation_state in {"settled", "late_settled", "not_dispatched"}:
+        wait["settled"] = {"suffix": suffix, "manifest_sha256": refs["manifest_ref"]["sha256"]}
+    projection = None
+    if actor.operation_state == "in_flight" and invocation and in_flight_progress(actor.failure_code, actor.usage):
+        if review_lookup_only(actor):
+            projection = {"producer_outcome": outcome, "usage": actor.usage}
+        elif (invocation["state"] == "started" and invocation.get("run_id")
+              and actor.usage.get("delegated_run_id") == invocation["run_id"]):
+            facts = ("slot_id", "model", "status", "operation_id", "operation_state", "failure_code", "http_status",
+                     "recovery_binding", "error_event_logged")
+            usage = ("delegated_run_id", "pending_invocation_id", "earlier_answer_read_pending", "physical_attempt_state",
+                     "stream_incomplete", "provider_status_code")
+            projection = {"producer_outcome": {k: outcome[k] for k in facts if k in outcome},
+                          "usage": {k: actor.usage[k] for k in usage if k in actor.usage}}
+    if projection is None:
+        wait.pop("producer", None)
+    else:
+        wait["producer"] = {"suffix": suffix, "manifest_sha256": refs["manifest_ref"]["sha256"],
+                            "projection": copy.deepcopy(projection)}
+
+
+def settled_receipt_unchanged(root, task_id, operation_id, wait) -> bool:
+    """Whether the first producer receipt is still the completed one this wait verified: manifests only, in the
+    reader's order (``read_review_producer_receipt``), so a newer response or a rewrite is read whole again."""
+    from ouroboros.observability import read_call_manifest
+
+    saved = (wait or {}).get("settled") or {}
+    for suffix in ("response", "error") if saved else ():
+        try:
+            _manifest, refs = call_read(read_call_manifest, root, task_id=task_id, call_id=f"{operation_id}_{suffix}")
+        except FileNotFoundError:
+            continue
+        return suffix == saved["suffix"] and refs["manifest_ref"]["sha256"] == saved["manifest_sha256"]
+    return False
+
+
+def owed_session_read(root, request, slot, operation_id, run_id, invocation, wait):
+    """``(binding, digest, owed)`` of one attach-only read: the operation's binding, the digest of its checkpoint pinned
+    before the body opens (only under a ``wait``), and which one read of that checkpoint's pair this wait already found
+    owed for this run and invocation (``owe_session_read``): ``"earlier"`` beside a whole final, ``"final"`` beside a
+    whole earlier answer, else "". An unchanged pass retries that read alone; the body opens again once the pair can
+    settle or the manifest changes."""
+    from ouroboros.review_dispatch import review_operation_binding
+
+    binding = review_operation_binding(request, slot, operation_id)
+    pinned = read_session_answer_checkpoint(root, binding, manifest_only=True) if wait is not None else None
+    digest = (pinned or {}).get("manifest_sha256", "")
+    bound = [digest, run_id, invocation.get("invocation_id")]
+    return binding, digest, next((kind for kind in ("earlier", "final") if digest and wait.get(f"{kind}_owed") == bound), "")
+
+
+def owe_session_read(wait, kind, digest, run_id, invocation):
+    """Keep on ``wait`` that only the ``kind`` read of this pinned checkpoint's pair is owed (``owed_session_read``)."""
+    if digest:
+        wait[f"{kind}_owed"] = [digest, run_id, invocation.get("invocation_id")]
+
+
+def assignment_inputs(root, task_id, operation, wait):
+    """Reuse only an already verified observation projection of the same call manifest."""
+    from ouroboros.observability import read_call_manifest, read_call_payload
+
+    args = {"task_id": task_id, "call_id": f"{operation}_prompt"}
+    cached = (wait or {}).get("assignment")
+    if isinstance(cached, dict):
+        manifest, ref = call_read(read_call_manifest, root, **args)
+        if ref["manifest_ref"]["sha256"] == cached.get("manifest_sha256"):
+            return manifest, cached, ref
+    return call_read(read_call_payload, root, **args)
+
+
+def keep_wait_assignment(wait, ref, request, recorded_slot):
+    """Inputs of the free observer after the ordinary binding check, never a replay body.
+
+    An explicit retry key is already the prompt-content identity (``_attempt_key``).
+    The original bytes remain available by ref; a new producer receipt still verifies
+    its original assignment before it can count. Do not copy the brief or history here.
+    """
+    if wait is not None and request.retry_key:
+        fields = ("surface", "task_id", "retry_key", "session_root", "call_type", "resolved_wave_id",
+                  "reconciliation_identity", "usage_attribution")
+        wait["assignment"] = {"manifest_sha256": ref["manifest_ref"]["sha256"], "slot": recorded_slot,
+                              "request": {**{key: getattr(request, key) for key in fields}, "goal": "",
+                                          "policy": {key: request.policy[key] for key in
+                                                     ("parts", "additional", "output_shape", "output_contract", "severity_policy")
+                                                     if key in (request.policy or {})}}}
+
+
+def stage_terminal_answer_candidate(root, request, slot, row, invocation, wait):
+    """Failure to verify independent words does not change the official collector's pending fact."""
+    wait.pop("candidate", None)
+    try:
+        if candidate := _terminal_answer_candidate(root, request, slot, row, invocation):
+            wait["candidate"] = candidate
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        log.debug("retained terminal words could not be bound", exc_info=True)
+
+
+def _terminal_answer_candidate(root, request, slot, row, invocation):
+    """The exact historical run's terminal observation, independent of engine reachability."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+    from ouroboros.delegate_custody_current import run as custody_run
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.review_dispatch import invocation_mismatch, recorded_invocation_tokens, review_operation_binding
+    op = str(row["operation_id"])
+    identity = {"operation_id": op, "task_id": request.task_id, "slot_id": slot.slot_id, "surface": request.surface,
+                "root_task_id": (request.reconciliation_identity or {}).get("root_task_id") or request.task_id}
+    token, run_id = invocation.get("invocation_id"), invocation.get("run_id")
+    if (invocation.get("state") != "started" or not token or not run_id
+            or invocation_mismatch(invocation, identity, recorded_invocation_tokens(row))
+            or any(value not in (None, "", run_id) for value in (
+                row.get("delegated_run_id"), (row.get("usage") or {}).get("delegated_run_id"),
+                (row.get("usage_ref") or {}).get("delegated_run_id")))):
+        return None
+    run = custody_run(root, run_id)
+    if (run is None or (run.run_id, run.task_id, run.invocation_id) != (run_id, request.task_id, token)
+            or run.root_task_id not in ("", identity["root_task_id"])
+            or run.review_slot_id not in ("", slot.slot_id)
+            or (opted_in(invocation) and not run.daemon_store_id)
+            or run.terminal_state not in TERMINAL_STATES):
+        return None
+    source = None
+    if run.terminal_state == "succeeded":
+        binding = review_operation_binding(request, slot, op)
+        if checkpoint := read_session_answer_checkpoint(root, binding, manifest_only=True):
+            source = {"checkpoint": {**checkpoint, "binding": binding}}
+    if source is None:
+        if not run.terminal_source.get("sha256") or run.terminal_source.get("task_id") not in (None, "", request.task_id):
+            return None
+        source = {"terminal_source": dict(run.terminal_source)}
+    return {**identity, "model": slot.model, "invocation_id": token, "run_id": run_id,
+            "daemon_store_id": run.daemon_store_id, "run_state": run.terminal_state, **source}
+
+
+def read_terminal_answer(root, candidate):
+    """Hash-checked words: prefer the run's checkpoint; an observation can keep a preview or a stop's partial. Where the
+    checkpoint kept its final only as its gap, its whole earlier answer is shown, named so in its words (``answer``)
+    beside that gap (``final``); where it kept both whole, the final is named ``final`` and its earlier answer rides
+    beside it with its own words (``earlier_assistant_output``, ``terminal_observation_seats``): masked, voting nothing."""
+    if pinned := candidate.get("checkpoint"):
+        answer = read_session_answer_checkpoint(root, pinned["binding"], manifest_sha256=pinned["manifest_sha256"])
+        if (answer["invocation_id"], answer["run_id"]) != (candidate["invocation_id"], candidate["run_id"]):
+            raise ValueError("session answer checkpoint belongs to another invocation")
+        earlier = answer.get("earlier_assistant_output") or {}
+        if not earlier.get("text"):
+            return answer["text"], answer["words"]
+        named = {**earlier, "answer": "earlier_assistant_output"}
+        if answer["text"]:
+            return answer["text"], {**answer["words"], "answer": "final", "earlier_assistant_output": named}
+        words = {key: value for key, value in named.items() if key != "text"}
+        return earlier["text"], {**words, "final": answer["words"]}
+    detail = retained_terminal_detail(root, candidate["task_id"], candidate["run_id"], candidate["run_state"],
+                                      candidate["terminal_source"], require_name=True)
+    if detail is None:
+        return "", {}
+    return output_answer_words(terminal_primary(detail)) or (
+        "", {"provenance": "unavailable", "reason": "the retained terminal observation has no textual output"})
+
+
+_SHOWN_AS = {"final": "Final answer: ", "earlier_assistant_output": "Earlier report: "}
+
+
+def terminal_observation_seats(candidate, text, words):
+    """One terminal observation's seats in its room source, each masked with its own provenance and voting nothing:
+    its words, then the whole earlier answer a checkpoint kept beside a whole final, as its own seat. Each is named
+    in the room (``shown_as``) by what its words are (``answer``)."""
+    earlier = words.get("earlier_assistant_output")
+    own = {key: value for key, value in words.items() if key != "earlier_assistant_output"}
+    parts = [(text, own)]
+    if isinstance(earlier, dict) and earlier.get("text"):
+        parts.append((earlier["text"], {key: value for key, value in earlier.items() if key != "text"}))
+    seats = []
+    for shown, named in parts:
+        label = _SHOWN_AS.get(named.get("answer"), "")
+        seats.append({**candidate, "raw_text": shown, "words": named, **({"shown_as": label} if label else {})})
+    return seats
+
+
+def retained_terminal_detail(root, task_id, run_id, run_state, source, *, require_name=False):
+    """Read the run's exact observation. Identity-less input remains readable for legacy explicit history only."""
+    from ouroboros.artifacts import read_actor_source_bytes  # D06->D05 is lazy-only
+    from ouroboros.delegate_custody_usage import run_names, summary_of
+
+    detail = json.loads(read_actor_source_bytes(root, task_id, source))
+    if isinstance(detail, dict) and summary_of(detail).get("state") == run_state:
+        names = run_names(detail)
+        if run_id in names or not names and not require_name:
+            return detail
+    return None
+
+
+def terminal_primary(detail):
+    """A bare terminal observation never supplies the earlier assistant answer."""
+    from ouroboros.delegate_output import _without_earlier_output
+
+    primary = detail.get("primaryOutput")
+    return _without_earlier_output(primary) if isinstance(primary, dict) else primary
+
+
+def read_session_answer_checkpoint(root: Any, binding: dict, *, manifest_only=False, manifest_sha256="",
+                                   require_final=False) -> Optional[dict]:
+    """Verify the original-answer CAS and its delivery masking apart from the parser: ``words`` is ``answer_words`` over
+    the delivery its manifest bound and its recorded masks (the earlier answer likewise); a final kept as its gap reads
+    ``unavailable``. A wait may pick the manifest of a whole final, a whole earlier answer or both (``manifest_only``),
+    then open that digest (``manifest_sha256``). A newly kept blocker requires the final's manifest, not A alone.
+    Missing is None; a moved or unread pinned copy is a gap; a foreign
+    binding, an unbound delivery or an unmasked change raise."""
+    from ouroboros.observability import read_call_manifest, read_call_payload
+
+    args = {"task_id": binding["task_id"], "call_id": f"{binding['operation_id']}_{SESSION_ANSWER_CHECKPOINT}"}
+    try:
+        if manifest_only:
+            manifest, ref = read_call_manifest(root, **args)
+        else:
+            manifest, answer, ref = read_call_payload(root, **args)
+    except FileNotFoundError:
+        if manifest_sha256:
+            raise
+        return None
+    if (manifest.get("call_type") != SESSION_ANSWER_CHECKPOINT or manifest.get("review_operation_binding") != binding
+            or manifest_sha256 and ref["manifest_ref"]["sha256"] != manifest_sha256):
+        raise ValueError("original session answer binding or manifest mismatch")
+    if manifest_only:
+        whole = manifest.get("verified_answer") or (not require_final and manifest.get("verified_earlier"))
+        return {"manifest_sha256": ref["manifest_ref"]["sha256"]} if whole else None
+    earlier = answer.get("earlier_assistant_output") if isinstance(answer, dict) else None
+    gap = earlier.get("official_final_unavailable") if isinstance(earlier, dict) else None
+    if (not isinstance(answer, dict) or not all(isinstance(answer.get(k), str) and answer[k].strip()
+                                               for k in ("run_id", "invocation_id"))
+            or not isinstance(answer.get("text"), str) or not (answer["text"].strip() or gap)):
+        raise ValueError("original session answer payload mismatch")
+    rules = (manifest.get("redaction") or {}).get("rules")
+    if earlier is not None:
+        earlier = earlier_answer_words(earlier, manifest.get("verified_earlier"), rules)
+    words = answer_words(manifest.get("verified_answer"), answer["text"], _text_masks(rules)) if answer["text"].strip() else {
+        "provenance": "unavailable", "reason": f"the final answer could not be read whole ({gap}), so none of its words are shown"}
+    return {**answer, **({"earlier_assistant_output": earlier} if earlier is not None else {}), "words": words}
+
+
+def session_earlier_evidence(primary: Any) -> dict:
+    """The earlier assistant turn a resolved primary output carries, as evidence and never as the answer: ``{"text"}``
+    when whole, ``{"unavailable": reason}`` for the engine's or this host's named gap, ``{"unknown": reason}`` where no
+    read established whether the engine has one (``catalog_unreadable``, ``no_transport``), and ``{}`` where a read did
+    establish there is none. ``retry: "transient"`` marks what a later read may still fill. It carries no identity of
+    its own: a stored copy is masked, so its words are named where it is read (``earlier_answer_words``)."""
+    from ouroboros.delegate_output import earlier_read_retry
+
+    if not isinstance(primary, dict):
+        return {}
+    retry = {"retry": "transient"} if earlier_read_retry(primary) == "transient" else {}
+    if reason := primary.get("earlierAssistantOutputUnavailable"):
+        return {"unavailable": str(reason), **retry}
+    if "earlierAssistantOutput" in primary:
+        text = complete_session_primary_text(primary["earlierAssistantOutput"])
+        return {"text": text} if text else {"unavailable": "artifact_unavailable"}
+    note = primary.get("earlierAssistantOutputRead")
+    if isinstance(note, dict):
+        return {"unknown": {"catalog": "catalog_unreadable", "transport": "no_transport"}.get(
+            str(note.get("stage") or ""), "not_read"), **retry}
+    return {}
+
+
+def earlier_answer_words(earlier: Any, delivered: Any, rules: Any) -> dict:
+    """An earlier answer as a retained reader shows it: its masked text with ``answer_words`` over its own delivery and
+    the masks recorded on ``$.earlier_assistant_output.text``; a gap passes as it is. A text whose change no recorded
+    masking explains raises, like the final's."""
+    if not isinstance(earlier, dict):
+        raise ValueError("the earlier assistant output is not an object")
+    if not earlier.get("text"):
+        return dict(earlier)
+    masks = _text_masks(rules, "$.earlier_assistant_output.text")
+    return {**earlier, **answer_words(delivered, earlier["text"], masks)}
+
+
+def output_earlier_words(primary: Any) -> dict:
+    """The earlier answer of a resolved primary output (an older producer's run, read without a checkpoint), masked
+    as ``persist_call(keep_raw=False)`` stores it before anything shows or keeps it, with its words."""
+    from ouroboros.redaction import redact_projection
+
+    earlier = session_earlier_evidence(primary)
+    if not earlier.get("text"):
+        return earlier
+    masked = redact_projection({"earlier_assistant_output": earlier})
+    return earlier_answer_words(masked.value["earlier_assistant_output"],
+                                delivered_answer(primary["earlierAssistantOutput"], earlier["text"]),
+                                masked.manifest()["rules"])
+
+
+def complete_session_primary_text(primary: Any) -> str:
+    """A complete textual primary output, not a preview or engine summary."""
+    if isinstance(primary, dict):
+        primary = primary.get("text") if primary.get("truncated", False) is False else None
+    return primary if isinstance(primary, str) and primary.strip() else ""
+
+
+def answer_identity(text: str) -> dict[str, Any]:
+    """The identity of a text, as the standard readers measure it: its UTF-8 bytes' sha256 and its characters. The
+    delivery binds it before any stored copy is masked; a retained copy names its own."""
+    return {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "chars": len(text)}
+
+
+def delivered_answer(primary: Any, text: str) -> dict[str, Any]:
+    """The identity of the text the engine delivered and the check its own report of the output passed, under the check's
+    existing name: ``size`` or ``preview_prefix`` for a fetched full artifact
+    (``delegate_output._resolve_full_primary_output``), ``untruncated`` for the engine's whole inline text. The engine
+    serves text through ``redactSecrets`` and publishes no hash of the file, so a matching length, a shared prefix or an
+    untruncated flag compare the text with the engine's description of the output, never with the source's bytes: the
+    identity binds this delivery only (``answer_words``). A truncated preview is no delivered answer."""
+    fetched = isinstance(primary, dict) and primary.get("full_fetched") is True
+    if isinstance(primary, dict) and primary.get("truncated") is True and not fetched:
+        raise ValueError("a truncated preview is not a delivered answer")
+    checked_by = str(primary.get("verified_by") or "") if fetched else "untruncated"
+    return {**answer_identity(text), "checked_by": checked_by or "unrecorded"}
+
+
+def _text_masks(rules: Any, path: str = "$.text") -> list:
+    """The masking rules a stored projection recorded on one answer's text (the final's by default)."""
+    return sorted({str(rule.get("rule") or "") for rule in rules or []
+                   if isinstance(rule, dict) and rule.get("path") == path})
+
+
+def answer_words(delivered: Any, shown: str, masked: list) -> dict[str, Any]:
+    """The one reading of what a retained answer's words are, from its checkpoint or from an older run's output alike.
+    What the engine delivered is a ``redacted_copy`` (retained as ``redacted_run_answer``, an earlier assistant output as
+    ``redacted_earlier_assistant_output``): the source's bytes are never confirmed, so ``words_identity`` stays
+    ``unknown`` and no ``sha256``/``chars`` is offered as the run's own.
+    ``copy_sha256``/``copy_chars`` name exactly the bytes shown and retained, after the host's own masking (``masked``:
+    the stored projection's rules, empty when it changed nothing), which the retained ref and ``read_source`` repeat.
+    ``checked_by`` keeps the delivery's check. A delivery bound to no recorded check, or shown words it does not explain
+    (changed, no recorded masking), prove nothing."""
+    delivered = delivered if isinstance(delivered, dict) else {}
+    bound = {"sha256": delivered.get("sha256"), "chars": delivered.get("chars")}
+    if not isinstance(bound["sha256"], str) or not bound["sha256"] or not delivered.get("checked_by"):
+        raise ValueError("the answer's delivered words are not bound to a recorded check")
+    shown_id = answer_identity(shown)
+    unchanged = shown_id == bound
+    if not (unchanged or masked):
+        raise ValueError("the shown words differ from the run's delivered answer and no recorded masking explains it")
+    return {"provenance": "redacted_copy", "masked": [] if unchanged else list(masked),
+            "checked_by": delivered["checked_by"], "words_identity": "unknown",
+            "copy_sha256": shown_id["sha256"], "copy_chars": shown_id["chars"]}
+
+
+_PREVIEW_ONLY = ("only a truncated preview of this run's answer is retained: its full text is unavailable, "
+                 "so none of its words are shown")
+
+
+def output_answer_words(primary: Any) -> Optional[tuple[str, dict[str, Any]]]:
+    """A run's retained primary output read as its answer without a checkpoint (an older producer's run):
+    ``(text, words)`` with the text masked as ``persist_call(keep_raw=False)`` stores it, before anything shows or keeps
+    it, and ``answer_words`` over its delivery. A truncated preview is ``("", unavailable)``: the gap is named and
+    nothing of the preview is kept. No textual output is None."""
+    from ouroboros.redaction import redact_projection
+
+    raw = complete_session_primary_text(primary)
+    if not raw:
+        truncated = isinstance(primary, dict) and primary.get("truncated") is True
+        return ("", {"provenance": "unavailable", "reason": _PREVIEW_ONLY}) if truncated else None
+    masked = redact_projection({"text": raw})
+    text = masked.value["text"]
+    return text, answer_words(delivered_answer(primary, raw), text, _text_masks(masked.manifest()["rules"]))
 
 
 def raise_review_read_contention(exc: BaseException, *, enabled: bool = True) -> None:
@@ -157,6 +562,45 @@ def read_gap(exc: BaseException, *, corrupt: bool = False) -> bool:
     from ouroboros.evidence_packs import EvidenceCorrupt
 
     return (isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)) or (corrupt and isinstance(exc, EvidenceCorrupt))
+
+
+def bound_run_answer(ctx, attempt, record, kept, seat, *, task_id, wait=None, stop=None) -> Optional[dict]:
+    """A seat's run answer as explicit history shows it, under its binding and eligibility (``review_history``): what its
+    record kept (``kept``: the final or the earlier answer's source) read back once, else this host's own copy, no
+    gateway; None when unbound, foreign or not owed. A kept or local read that may still heal raises, so the duty stays
+    owed and nothing is read from an engine or bought; a kept source that can never be read again yields to this
+    host's copy. ``wait``: the duty's progress for this operation (its verified assignment), kept across passes;
+    ``stop`` is asked before each read (``review_pause._StopAsked``: nothing more is read and the duty stays owed)."""
+    from ouroboros.review_history import needs_original_run_answer, read_original_run_answers, run_answer_binding
+    from ouroboros.review_operation import retained_original_run_answer
+    from ouroboros.review_pause import _ask_stop
+    from ouroboros.store import StoreError
+
+    def halt():
+        _ask_stop(stop)
+
+    if (bound := run_answer_binding(attempt, record, record.get("subject") or {})) is None:
+        return None
+    halt()
+    held = kept.get("original_run_answer") or {}
+    if any(isinstance(part, dict) and part.get("source") for part in (held, held.get("earlier_assistant_output"))):
+        rows = [dict(kept)]
+        read_original_run_answers(ctx, task_id, rows, raise_unread=True, halt=halt)  # its operation and identity checked
+        answer = rows[0].get("original_run_answer") or {}
+        if answer and not any("source_gap" in part for part in (answer, answer.get("earlier_assistant_output") or {})):
+            return answer
+    elif not needs_original_run_answer(kept, seat):
+        return None
+    retry, contract, root_task = bound
+    halt()  # before its assignment (the prompt) is read
+    try:
+        return retained_original_run_answer(
+            ctx.drive_root, task_id=task_id, surface=seat["surface"], row=seat, retry_key=retry, local=True,
+            root_task_id=root_task, review_contract=contract, wait=wait, halt=halt)
+    except (OSError, TypeError, ValueError, KeyError, RuntimeError) as exc:
+        if read_gap(exc) or isinstance(exc, StoreError):
+            raise
+        return None
 
 
 def unread_outcome_actor(slot: Any, operation_id: str, row: Optional[dict], exc: BaseException) -> Any:
@@ -282,19 +726,136 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
         emit_review_run_errors(None, request, [actor], drive_root=root)
         _settle_error_append(root, request, actor)
     suffix = "error" if actor.status == "error" else "response"
+    message = {"content": actor.raw_text, "session_transcript": transcript,
+               **({"earlier_assistant_output": earlier_assistant_output} if earlier_assistant_output else {}),
+               **({"session_transcript_gap": transcript_gap} if transcript_gap else {})}
     try:
         actor.response_ref = persist_plan_producer(
             persist_call, root, request, actor, task_id=request.task_id or "review", call_id=f"{actor.operation_id}_{suffix}",
             call_type=f"{request.surface}_review_collected",
-            payload={"message": {"content": actor.raw_text, "session_transcript": transcript,
-                                 **({"earlier_assistant_output": earlier_assistant_output} if earlier_assistant_output else {}),
-                                 **({"session_transcript_gap": transcript_gap} if transcript_gap else {})}, "usage": actor.usage,
-                     "error": actor.error, **producer_outcome_fields(actor)},
+            payload={"message": message, "usage": actor.usage, "error": actor.error, **producer_outcome_fields(actor)},
             manifest={"surface": request.surface, "slot_id": slot.slot_id, "collection": "attach_only_observation",
                       "producer_complete": True, "review_operation_binding": actor.recovery_binding})
     except Exception:
         log.warning("Collected review outcome could not be retained: %s", actor.operation_id, exc_info=True)
         return None  # Remain deferred: collection never advertises undurable readiness.
+    return unvoted_output(actor, message)
+
+
+def unvoted_output(actor, message):
+    """#3813: the one owner of which masked words a seat that voted nothing carries to its room, from the message its
+    durable producer receipt kept and never written back into that receipt: a stopped run's partial output
+    (``stopped_partial``), or both texts of a pair read without a combined verdict (``paired_output``: its final and
+    its earlier answer, each masked whole or as its named gap, whatever method left it without one). While the
+    earlier answer is still owed, the pair shows nothing yet; a final blocker's pair (``paired_final_blocker``) rides
+    beside its one vote the same way, as evidence (its earlier report may name a finding that vote cannot count)."""
+    from ouroboros.redaction import redact_projection
+
+    stopped_partial(actor, message)
+    usage, earlier = actor.usage, message.get("earlier_assistant_output")
+    attested = isinstance(earlier, dict) and bool({"text", "unavailable"} & set(earlier)) and earlier.get("retry") != "transient"
+    unvoted_pair = actor.status == "empty" or (usage.get("verdict_method") == "paired_final_blocker"
+                                               and actor.status not in {"error", "not_dispatched"})
+    if unvoted_pair and attested and not usage.get("earlier_answer_read_pending"):
+        final = str(message.get("session_transcript") or "")
+        usage["paired_output"] = {"votes": False, **redact_projection({
+            "final": {"text": final} if final.strip() else {"gap": str(earlier.get("official_final_unavailable") or "not read whole")},
+            "earlier": {"text": earlier["text"]} if earlier.get("text") else {"gap": str(earlier.get("unavailable") or "not read")},
+        }).value}
+    return actor
+
+
+STOPPED_RUN_CODES = frozenset({"review_run_cancelled", "review_run_failed"})
+STOPPED_RUN_STATES = frozenset({"failed", "cancelled", "interrupted"})  # the engine's terminal states but ``succeeded``
+
+
+def stopped_run_state(usage: Any) -> str:
+    """The typed terminal state its engine stopped a seat's run in (``review_run_state``); any other value is ``""``."""
+    state = usage.get("review_run_state") if isinstance(usage, dict) else ""
+    return state if isinstance(state, str) and state in STOPPED_RUN_STATES else ""
+
+
+def unvoted_shape(seat: Mapping[str, Any]) -> str:
+    """#3813: which unvoted words a seat's row may carry, as any producer projected its row. ``stopped``: a failed seat
+    (``error`` or the parser's ``interrupted``; any text it has is only the run's diagnostic) whose run is recorded as
+    stopped: by its code, its engine state (``stopped_run_state``: a failed run keeps the engine's own code), or the
+    ``partial_output`` as ``stopped_partial`` alone writes it; an error naming none of them is no stop. ``paired``: a
+    run read without a combined verdict (``empty``, or the parser's ``parse_failure`` of that empty text). Else ``""``."""
+    status, raw = str(seat.get("status") or ""), str(seat.get("raw_text") or "").strip()
+    usage = seat.get("usage") or {}
+    partial = usage.get("partial_output")
+    stopped = (seat.get("failure_code") in STOPPED_RUN_CODES or stopped_run_state(usage)
+               or isinstance(partial, dict) and partial.get("partial") is True and partial.get("votes") is False)
+    if stopped and status in {"interrupted", "error"}:
+        return "stopped"
+    if status == "empty" or status == "parse_failure" and not raw:
+        return "paired"
+    return ""
+
+
+def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
+    """One seat's own outcome in words, per question it was asked (the gate's own seat parser), never a verdict."""
+    from ouroboros.triad_review import parse_two_part_answer
+
+    state, status, shape = str(seat.get("operation_state") or ""), str(seat.get("status") or ""), unvoted_shape(seat)
+    # What a seat's run kept rides the source and votes nothing: a stopped run's partial output, or the final answer and
+    # earlier report of a run read without a combined verdict or whose outcome stays unknown (``unvoted_output``).
+    usage, held = seat.get("usage") or {}, seat.get("original_run_answer") or {}
+    partial, paired = usage.get("partial_output") or {}, usage.get("paired_output") or {}
+    final = (paired.get("final") or {}).get("text") or held.get("text")
+    earlier = (paired.get("earlier") or {}).get("text") or (held.get("earlier_assistant_output") or {}).get("text")
+    kept = ("its final answer and earlier report (no vote) are in the retained source" if final and earlier else
+            "its earlier report (no vote) is in the retained source; its final answer could not be read whole" if earlier
+            else "its original run output (no vote) is in the retained source" if final else "")
+    # Composed once no live drain of its author can collect it: a seat with no terminal record yet is unknown.
+    if state in {"pending_dispatch", "in_flight", "custody_lost"} or seat.get("late_result_pending"):  # a lost one says why
+        why = " ".join(str(seat.get("reported_cause") or seat.get("error") or "").split()) if state == "custody_lost" else ""
+        return f"outcome unknown ({why or 'no retained outcome'}; never sent again)" + (f"; {kept}" if kept else "")
+    if state == "not_dispatched" or status == "not_dispatched":
+        return "not sent"
+    raw = str(seat.get("raw_text") or "")
+    unknown = seat.get("failure_code") == "provider_outcome_unknown" and status == "error"
+    if shape == "paired" and (paired or kept):  # its run's words were read, and no verdict was formed from them
+        return ("answered without a combined verdict; " if paired or earlier else "answered without a verdict read here; ") + (
+            kept or "neither its final answer nor its earlier report could be read whole")
+    if seat.get("critical_findings") and (saved or {}).get("answers", {}).get("change", {}).get("verdict") == "FAIL":
+        return "change FAIL; its recorded findings are in the retained source"
+    if not raw.strip() or unknown or shape == "stopped":  # a failed producer; a stopped one's text is its diagnostic
+        return "failed: " + (" ".join(str(seat.get("error") or raw).split()) or "no answer") + (
+            "; its partial output (no vote) is in the retained source" if partial.get("text")
+            else f"; its partial output could not be read ({partial['gap']})" if partial.get("gap")
+            else f"; {kept}" if kept else "; its original run output was not available" if unknown else "")
+    parts = tuple(seat.get("parts") or ())
+    if saved is not None and saved.get("status") in {"responded", "partial"}:
+        answers = {part: answer for part, answer in (saved.get("answers") or {}).items()
+                   if part in (saved.get("parts") or parts) and isinstance(answer, dict)}
+    elif seat.get("outcome"):
+        answers = seat["outcome"].get("answers")
+    elif parts == ("result",):  # a result seat answers the findings array (contract A), not the two-part object
+        from ouroboros.triad_review import parse_seat_answers
+
+        answers = (parse_seat_answers({"results": [{**seat, "text": raw}]}, {str(seat.get("slot_id") or ""): parts})
+                   .actor_records[0].answers or None)
+    else:
+        answers = parse_two_part_answer(raw, parts) if parts else None
+    if not answers:  # its words are kept whole; no paid reading forms a verdict from them here
+        return "answered without a verdict read here; its full answer is in the retained source"
+    return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
+                     + (f" ({answer['critical']} critical)" if answer.get("critical") else "")
+                     for part, answer in answers.items()) + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
+
+
+def stopped_partial(actor, message):
+    """#3813: a stopped run's partial words as read (or their gap) on its failed actor, masked whole, voting nothing.
+    A gap a later read may still fill (``session_transcript_retry``) says so (``retry: transient``): that same read
+    stays owed (``review_owner_custody.recover_stop_words``)."""
+    from ouroboros.redaction import redact_projection
+    words, gap = (str(message.get(key) or "") for key in ("session_transcript", "session_transcript_gap"))
+    stopped = actor.failure_code in STOPPED_RUN_CODES or stopped_run_state(actor.usage)
+    if stopped and actor.status == "error" and not str(actor.raw_text or "").strip() and (words.strip() or gap):
+        retry = {} if words.strip() or message.get("session_transcript_retry") != "transient" else {"retry": "transient"}
+        actor.usage["partial_output"] = {"partial": True, "votes": False, **retry,
+                                         **redact_projection({"text": words} if words.strip() else {"gap": gap}).value}
     return actor
 
 

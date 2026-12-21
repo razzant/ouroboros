@@ -3,12 +3,14 @@
 The shape of a real sample (#2590 class): the server restarted while a commit wave was settling. Every
 seat had already written its complete, bound producer response (``observability/calls/<op>_response``),
 but the attempt rows were still in flight and its ledger rows still open, so the confirmed death of the
-owning process rewrote each tokenless row to ``process_local_review_worker_lost`` and failed the attempt.
+owning process failed the attempt; the write that records it keeps on each tokenless row the answer its
+producer saved, read outside the state lock (#3813), where the rows once read ``process_local_review_worker_lost``.
 ``commit_reviewed`` with the returned ``review_reference`` (no disposition: the collection of that paid
-gate, the same path an explicit ``continue_seats`` takes) then recovers those saved answers at $0 before
-trusting the rewritten rows: no reviewer is asked again, the ledger settles with their verdict, and nothing
-is offered as a continuation (a lost process left no engine stop to continue). Only the API seats' model is
-scripted; the wave, retained sources, attempt rows, owner reconciliation and collection are real.
+gate, the same path an explicit ``continue_seats`` takes) then recovers those saved answers at $0: no
+reviewer is asked again, the ledger settles with their verdict, and nothing is offered as a continuation (a
+lost process left no engine stop to continue); once its author's task ended, the late pass does the same.
+Only the API seats' model is scripted; the wave, retained sources, attempt rows, owner reconciliation and
+collection are real.
 """
 from __future__ import annotations
 
@@ -83,7 +85,7 @@ def test_a_reference_collection_after_a_restart_reads_the_saved_answers_and_offe
     reconciled = reconcile_review_custody_after_confirmed_process_deaths(a.data, {DEAD_OWNER})
     attempt = load_state(a.data).attempts[-1]
     assert reconciled["reconciled"] and attempt.status == "failed", attempt
-    assert {row["failure_code"] for row in attempt.triad_raw_results} == {"process_local_review_worker_lost"}
+    assert not any(row.get("failure_code") for row in attempt.triad_raw_results), attempt.triad_raw_results
     lost = load_record(ledger_root(a.ctx), record_id)
     assert {seat["operation_state"] for seat in lost["rows"]} == {"in_flight"}  # the ledger never heard of the death
     assert continuable_seats(lost) == []  # owner death leaves nothing an engine could continue
@@ -95,6 +97,43 @@ def test_a_reference_collection_after_a_restart_reads_the_saved_answers_and_offe
     assert record["state"] == "settled" and record["verdict"]["aggregate"] == "PASS", record["verdict"]
     assert {seat["status"] for seat in record["rows"]} == {"responded"}
     assert "continuable_seats" not in collected and _git(a.repo, "rev-parse", "HEAD") == head, collected
+
+
+def test_a_dead_commit_authors_saved_answers_reach_its_late_mark_while_its_attempt_stays_failed(author):
+    """#3813 R3(3): the same death of a commit wave's owner keeps each producer's saved answer on its tokenless row
+    and the attempt failed, so its duty is owed. Once the author's task ended, the late pass settles the record from
+    those answers and its ONE mark carries their verdict; no reviewer is asked again (base: each row read
+    ``process_local_review_worker_lost``, the death owed no duty, and a late close failed both seats as lost workers
+    while the ordinary reference still read their answers)."""
+    from ouroboros import late_review_marks
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+    from ouroboros.task_results import write_task_result
+
+    a = author
+    a.reviewer.release()
+    first = _commit_text(a)
+    reference = json.JSONDecoder().raw_decode(first, first.index("{\"review_reference\""))[0]["review_reference"]
+    record_id = reference["review_record_id"]
+    asked = list(a.reviewer.rounds)
+    _restart_left_the_wave_open(a, record_id)
+    _forget_this_process(a)
+    assert reconcile_review_custody_after_confirmed_process_deaths(a.data, {DEAD_OWNER})["reconciled"]
+    attempt = load_state(a.data).attempts[-1]
+    assert (attempt.status, attempt.phase) == ("failed", "infra")
+    assert not any(row.get("failure_code") for row in attempt.triad_raw_results), attempt.triad_raw_results
+    [duty] = _owed(a.data).values()  # its rows kept an answer (``_kept_answer``): the death owes the wave its mark
+    assert (duty["left_review"]["left"], duty["left_review"]["reason"]) == ("uncollected", "owner_ended")
+
+    write_task_result(a.data, attempt.task_id, "completed", chat_id=7)
+    assert late_review_marks.replay_owed_late_reviews(a.data)["settled"] == 1
+    record = load_record(ledger_root(a.ctx), record_id)
+    assert record["state"] == "settled" and record["verdict"]["aggregate"] == "PASS", record["verdict"]
+    assert {seat["status"] for seat in record["rows"]} == {"responded"}
+    [mark] = _late_marks(a.data)
+    assert mark["review"]["outcome"]["verdict"] == "PASS", mark["review"]
+    assert "confirmed dead" not in mark["text"] and "outcome unknown" not in mark["text"], mark["text"]
+    assert a.reviewer.rounds == asked and load_state(a.data).attempts[-1].status == "failed"
+    assert _owed(a.data) == {} and late_review_marks.replay_owed_late_reviews(a.data)["settled"] == 0
 
 
 def _dead_owners_paid_wave(tmp_path, *, tool="commit_reviewed", answer="raw_text"):
@@ -254,6 +293,45 @@ def test_owner_death_owes_a_duty_for_an_answer_kept_as_the_projection_reads_it(t
     _dead_owners_paid_wave(tmp_path, answer=answer)
     assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
     assert len(_owed(tmp_path)) == (1 if answer else 0)
+
+
+@pytest.mark.parametrize("typed, extra, owes", [
+    ([{"item": "bug", "verdict": "FAIL", "severity": "critical", "seat_id": "s1", "reason": "defect"}], {}, 1),
+    ([], {}, 0),  # blank, nothing typed: no answer
+    ([{"item": "bug", "verdict": "FAIL", "severity": "critical", "seat_id": "s2", "reason": "defect"}], {}, 0),  # a foreign seat's item
+    ([{"item": "bug", "verdict": "FAIL", "severity": "critical", "seat_id": "s1", "reason": "defect"}],
+     {"outcome": {"parts": ["change"]}}, 0),  # a modern row speaks through its outcome, never through a typed list
+], ids=["own_typed_critical", "blank", "foreign_seat", "modern_outcome"])
+def test_owner_death_owes_a_duty_for_a_historical_typed_critical_of_its_own_seat_only(tmp_path, typed, extra, owes):
+    """#3813 finding 6: an older body's seat with a blank ``raw_text`` that spoke only through typed critical items
+    naming itself is an answer as the seat projection reads it (``_left_seat``): the owner's death owes its duty and
+    the task's end brings its one mark, at $0. A blank row, an item naming another seat, and a modern row (outcome)
+    owe none."""
+    from ouroboros import late_review_marks
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+    from ouroboros.task_results import write_task_result
+    from tests.launcher_network_guard import deny_real_network
+
+    with deny_real_network() as attempts:
+        record_id = _dead_owners_paid_wave(tmp_path)
+
+        def amend(state):
+            state.attempts[0].triad_raw_results[0].update(status="responded", raw_text="", critical_findings=typed, **extra)
+            return ReviewStateMutation(None, changed=True)
+        update_state(tmp_path, amend)
+
+        def pending(record):  # the ledger still holds the seat open, as the dead wave left it
+            record["rows"][0].update(status="pending", operation_state="in_flight", operation_id="op-s1")
+            record["rows"][0].pop("answers", None)
+            return record
+        review_ledger.revise_record(tmp_path, record_id, pending)
+        assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
+        assert len(_owed(tmp_path)) == owes
+        write_task_result(tmp_path, "dead-author", "completed", chat_id=1)
+        late_review_marks.replay_owed_late_reviews(tmp_path)
+        late_review_marks.replay_owed_late_reviews(tmp_path)
+        assert len(_late_marks(tmp_path)) == owes
+    assert not attempts
 
 
 def test_an_owner_death_duty_waits_while_a_recorded_continue_runs(tmp_path):
