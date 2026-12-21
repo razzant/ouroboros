@@ -18,7 +18,7 @@ import hashlib
 import logging
 import time
 from dataclasses import replace
-from functools import partial
+from functools import cache, partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
@@ -129,12 +129,14 @@ def _rediscovers_on_failure(driver: Any) -> Any:
     return driven
 
 
-def _response_body_error(client: Any, response: Any, *, for_retry: bool = False) -> Optional[Dict[str, Any]]:
-    try:
-        body = response.model_dump()
-        return _retryable_body_error(client, body, response) if for_retry else client._provider_body_error(body)
-    except Exception:
+def _plan_returned_wire_repair(client, response, candidate, sent, target):
+    body = _plain(response)
+    if not (error := client._provider_body_error(body)):
         return None
+    strict = cache(lambda: _retryable_body_error(client, body, response) is None)
+    return (client._retry_without_prompt_cache_parameter(sent, target, error, prework_conflict=strict)
+            or plan_next_wire_retry(candidate, error=error, body_error=True, target=target, envelope=response,
+                                    response_body=body, prework_conflict=strict))
 
 
 def _check_received_tier_error(client, response, request, target, candidate, *, account_received: bool = False):
@@ -178,7 +180,7 @@ class _RecoveryLadderMixin:
     def _retry_without_prompt_cache_parameter(
         payload: Dict[str, Any],
         target: Dict[str, Any],
-        error: BaseException | Dict[str, Any],
+        error: BaseException | Dict[str, Any], *, prework_conflict=None,
     ) -> Optional[Dict[str, Any]]:
         """Remove a refused cache parameter from the last send; the remaining rungs read that copy."""
         from ouroboros.request_wire_recovery import (
@@ -239,7 +241,7 @@ class _RecoveryLadderMixin:
         if capture is not None and capture.candidate_raw_sha256 != physical_candidate_sha256(payload):
             return None
         if ((evidence.status is not None or capture is not None or not raised) and not _shape_refusal(evidence)
-                or raised and raised_retry_conflicts(error, evidence.status)):
+                or (raised_retry_conflicts(error, evidence.status) if raised else prework_conflict and prework_conflict())):
             return None
 
         def drop(candidate):
@@ -611,7 +613,7 @@ class _RecoveryLadderMixin:
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
                 # Only a generated answer means the model read this send; a body error read nothing.
-                note_replay_omission(replayed and _response_body_error(self, result) is None
+                note_replay_omission(replayed and self._provider_body_error(_plain(result)) is None
                                      and not self._has_replayed_reasoning_metadata(candidate.get("messages") or []))
                 ordinary_accepted(target, "/v1", candidate, result)  # a strict route's record ends (``local_role_order``)
                 return result
@@ -642,10 +644,7 @@ class _RecoveryLadderMixin:
                 for _ in range(8):
                     role_send, shed_send, standard = False, False, False
                     if current_failure is None:
-                        body = _response_body_error(self, current_response, for_retry=True)
-                        retry_kwargs = self._retry_without_prompt_cache_parameter(sent[0], target, body) if body else None
-                        retry_kwargs = retry_kwargs or plan_next_wire_retry(
-                            current_candidate, error=body, body_error=True, target=target, envelope=current_response)
+                        retry_kwargs = _plan_returned_wire_repair(self, current_response, current_candidate, sent[0], target)
                         if retry_kwargs is None and shed_info is None:
                             if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
@@ -681,8 +680,8 @@ class _RecoveryLadderMixin:
                         current_failure, current_response = retry_exc, None
                     else:
                         # An error body or an error finish answering the alternating copy is its refusal in another form.
-                        bad_resp = ((refused := _response_body_error(self, current_response)) is not None
-                                    or failed_chat_completion(_plain(current_response)))
+                        body = _plain(current_response)
+                        bad_resp = (refused := self._provider_body_error(body)) is not None or failed_chat_completion(body)
                         if role_send:
                             if bad_resp:
                                 role_order_unlearned(target, role_order, body_refusal(current_response, refused or {}), sent[0])
@@ -843,7 +842,7 @@ class _RecoveryLadderMixin:
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
                 # Only a generated answer means the model read this send; a body error read nothing.
-                note_replay_omission(replayed and _response_body_error(self, result) is None
+                note_replay_omission(replayed and self._provider_body_error(_plain(result)) is None
                                      and not self._has_replayed_reasoning_metadata(candidate.get("messages") or []))
                 ordinary_accepted(target, "/v1", candidate, result)  # a strict route's record ends (``local_role_order``)
                 return result
@@ -872,10 +871,7 @@ class _RecoveryLadderMixin:
                 for _ in range(8):
                     role_send, shed_send, standard = False, False, False
                     if current_failure is None:
-                        body = _response_body_error(self, current_response, for_retry=True)
-                        retry_kwargs = self._retry_without_prompt_cache_parameter(sent[0], target, body) if body else None
-                        retry_kwargs = retry_kwargs or plan_next_wire_retry(
-                            current_candidate, error=body, body_error=True, target=target, envelope=current_response)
+                        retry_kwargs = _plan_returned_wire_repair(self, current_response, current_candidate, sent[0], target)
                         if retry_kwargs is None and shed_info is None:
                             if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
@@ -911,8 +907,8 @@ class _RecoveryLadderMixin:
                         current_failure, current_response = retry_exc, None
                     else:
                         # An error body or an error finish answering the alternating copy is its refusal in another form.
-                        bad_resp = ((refused := _response_body_error(self, current_response)) is not None
-                                    or failed_chat_completion(_plain(current_response)))
+                        body = _plain(current_response)
+                        bad_resp = (refused := self._provider_body_error(body)) is not None or failed_chat_completion(body)
                         if role_send:
                             if bad_resp:
                                 await asyncio.to_thread(role_order_unlearned, target, role_order, body_refusal(current_response, refused or {}), sent[0])

@@ -2118,7 +2118,7 @@ test('the open sheet revalidates on compatible Main source changes, including a 
     unknown(officeRow);
     assert.doesNotMatch(facts(officeRow), /last seen off/);
     replies.shift().send(token, [token, disabled]); await flush();
-    assert.equal(r.reads.settings, 1);
+    assert.equal(r.reads.settings, 1, 'the pinned key that joined while this read was out is named by it: no second GET, answer adopted');
     assert.equal(facts('main'), 'Follows Settings › Models · kimi-k3 · pay as you go');
     assert.match(facts(officeRow), /\(off\) · paid by key/);
 

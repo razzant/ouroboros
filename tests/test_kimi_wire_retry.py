@@ -457,8 +457,17 @@ def test_an_unlisted_code_model_can_still_take_a_named_effort_repair(peer, monke
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("quoted_tier", ["high", "medium"], ids=["matching-quote", "foreign-quote"])
-def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypatch, asynchronous, quoted_tier):
+@pytest.mark.parametrize("status,quoted_tier,quote_usage", [
+    pytest.param(200, "high", None, id="matching-quote"),
+    pytest.param(200, "medium", None, id="foreign-quote"),
+    pytest.param(200, "high", {"cost": 0}, id="returned-agreeing-sse-counted-input"),
+    pytest.param(400, "high", {}, id="raised-agreeing-sse-counted-input"),
+    pytest.param(200, "medium", {"cost": 0}, id="returned-foreign-sse"),
+    pytest.param(200, "high", {"cost": 0.02}, id="returned-billed-sse"),
+    pytest.param(400, "high", {"completion_tokens": 2}, id="raised-worked-sse"),
+])
+def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypatch, asynchronous, status,
+                                                                 quoted_tier, quote_usage):
     """The accepted cache repair stays bound while the next refusal's current quote decides the tier resend."""
     server, evidence = peer
     model = "fixture-preview"
@@ -475,24 +484,66 @@ def test_code_cache_retry_reads_the_whole_returned_effort_refusal(peer, monkeypa
             return httpx.Response(400, json={"error": MESSAGE_ALTERNATIVES})
         if body["reasoning_effort"] == "high":
             quoted = {"error": {"code": 400, "message": statement.format(tier=quoted_tier)}}
-            return httpx.Response(200, json={**self.body, "choices": [], "usage": {},
+            raw, counted = json.dumps(quoted), {}
+            if quote_usage is not None:
+                raw = sse(quoted, {**quoted, "usage": quote_usage}, done=False).decode()
+                counted = {"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}
+            return httpx.Response(status, json={**self.body, "choices": [], "usage": counted,
                 "error": {"code": 400, "message": statement.format(tier="high")},
-                "metadata": {"raw": json.dumps(quoted)}})
+                "metadata": {"raw": raw}})
         return result
 
     monkeypatch.setattr(Stub, "__call__", reply)
-    answer, usage = _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
+    repaired = quoted_tier == "high" and not any((quote_usage or {}).values())
+    if status == 400 and not repaired:
+        with pytest.raises(openai.BadRequestError):
+            _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
+    else:
+        answer, usage = _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
+        if repaired:
+            assert answer["content"] == "OK" and evidence.exists() and "prompt_cache_ttl" not in usage
+        else:
+            assert usage["provider_error"]["code"] == 400
     posts = [(request, body) for request, body in server.requests if request.method == "POST"]
     for request, body in posts:
         _assert_binding(request, body, ROW, model)
     sent = [body for _, body in posts]
-    assert [body["reasoning_effort"] for body in sent] == (["high", "high", "low"] if quoted_tier == "high" else ["high", "high"])
+    assert [body["reasoning_effort"] for body in sent] == (["high", "high", "low"] if repaired else ["high", "high"])
     assert sent[0]["messages"][0]["content"][0].pop("cache_control")["ttl"] == "1h" and sent[0] == sent[1]
-    if quoted_tier == "high":
-        assert answer["content"] == "OK" and evidence.exists() and "prompt_cache_ttl" not in usage
+    if repaired:
         assert sent[2] == {**sent[1], "reasoning_effort": "low"}
     else:
-        assert usage["provider_error"]["code"] == 400 and not evidence.exists()
+        assert not evidence.exists()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("status,code,kind,usage", [
+    pytest.param(400, None, "authentication_error", {}, id="auth-type-without-code"),
+    pytest.param(400, 400, "authentication_error", {}, id="raised-auth-type-numeric-code"),
+    pytest.param(200, 400, "authentication_error", {}, id="returned-auth-type-numeric-code"),
+    pytest.param(400, 400, "invalid_request_error", {"prompt_tokens": 9}, id="raised-counted-input"),
+    pytest.param(200, 400, "invalid_request_error", {"prompt_tokens": 9}, id="returned-counted-input"),
+])
+def test_only_effort_repair_can_follow_counted_input_and_auth_type_never_drops_cache(
+        peer, monkeypatch, asynchronous, status, code, kind, usage):
+    server, evidence = peer
+    row, model = FIXED[int(asynchronous)]
+    route = _route(row, model, monkeypatch, server)
+    error = {**MESSAGE, "type": kind, **({"code": code} if code is not None else {})}
+    refusal = {**server.body, "choices": [], "usage": usage, "error": error}
+    _install_response(monkeypatch, lambda: httpx.Response(status, json=refusal),
+                      match=lambda body: "cache_control" in body["messages"][0]["content"][0])
+    if status == 400:
+        with pytest.raises(openai.BadRequestError) as failure:
+            _chat(route, _messages(), asynchronous=asynchronous)
+        assert failure.value.response.json() == refusal
+    else:
+        _, observed = _chat(route, _messages(), asynchronous=asynchronous)
+        assert observed["provider_error"]["code"] == 400
+    [(request, body)] = [(request, body) for request, body in server.requests if request.method == "POST"]
+    _assert_binding(request, body, row, model)
+    assert body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert not evidence.exists()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

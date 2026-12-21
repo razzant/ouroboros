@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from ouroboros import _usage_response as usage
 from ouroboros.transport_custody import returned_refusal_conflicts
@@ -113,11 +113,12 @@ def _status_conflicts(status: int | None, response: Any, body: Any) -> bool:
     return len(seen) > 1 and not seen <= {400, 422}  # common compatibility wrappers disagree on these two spellings
 
 
-def raised_retry_conflicts(error: BaseException, status: int | None) -> bool:
-    """A read HTTP refusal may be plain text; lost custody or disagreeing bodies cannot authorize repair."""
+def raised_retry_conflicts(error: BaseException, status: int | None, *, provider: str = "",
+                           reply_conflicts: Callable[[BaseException, Any, str], bool] | None = None) -> bool:
+    """Check raised-reply custody and SDK agreement before reading work. An effort repair supplies its own
+    reader of the checked reply, on the same explicit cause chain as the ordinary pre-work reader."""
     current: BaseException | None = error
     seen: set[int] = set()
-    provider = ""
     while current is not None:
         if id(current) in seen or len(seen) >= 8:
             return True
@@ -142,11 +143,14 @@ def raised_retry_conflicts(error: BaseException, status: int | None) -> bool:
                     or getattr(current, "refusal_alternate_payload", None) is not None):
                 return True
             body = received
-        if (_status_conflicts(status, response, body) or usage.stream_attempt_receipt(current)
-                or returned_retry_conflicts(body, response, capture, provider)
-                or any(_received_work(frame, provider)
-                       for frame in (getattr(current, "stream_prior_usage", None) or ()))
-                or _received_work({"usage": getattr(current, "stream_usage", None)}, provider)):
+        if _status_conflicts(status, response, body) or usage.stream_attempt_receipt(current):
+            return True
+        if reply_conflicts is not None:
+            if reply_conflicts(current, body, provider):
+                return True
+        elif (returned_retry_conflicts(body, response, capture, provider)
+              or any(_received_work(frame, provider) for frame in (getattr(current, "stream_prior_usage", None) or ()))
+              or _received_work({"usage": getattr(current, "stream_usage", None)}, provider)):
             return True
         current = current.__cause__
     return False

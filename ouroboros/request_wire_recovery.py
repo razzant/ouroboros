@@ -43,7 +43,9 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.openai_chat_custom import CustomToolProjectionError
-from ouroboros.request_wire_prework import diagnostic_field_path, raised_retry_conflicts, string_refusal_path
+from ouroboros.request_wire_prework import (
+    diagnostic_field_path, raised_retry_conflicts, returned_retry_conflicts, string_refusal_path,
+)
 from ouroboros.request_wire_contract import (
     CACHE_HINT_FIELDS,
     HINT_WITHDRAWAL_REASON,
@@ -1087,7 +1089,8 @@ def _classify_hint_refusal(
     return PendingWireAction(candidate.accepted_profile, _HINT_WITHDRAWAL)
 
 
-def _plan_retry(evidence: WireRejection, error: Any, *, envelope: Any = None,
+def _plan_retry(evidence: WireRejection, error: Any, *, envelope: Any = None, response_body: Any = None,
+                prework_conflict: Optional[Callable[[], bool]] = None,
                 classify: Any = _classify_action) -> Optional[Dict[str, Any]]:
     state = _WIRE_CALL_STATE.get()
     registered = state.current
@@ -1096,6 +1099,9 @@ def _plan_retry(evidence: WireRejection, error: Any, *, envelope: Any = None,
     try:
         pending = classify(registered, evidence=evidence)
         if pending is None or _changes_contracted_effort(registered.target, pending.action):
+            return None
+        # Only a repair confined to effort can follow a prompt-only refusal or a clean quoted SSE error.
+        if not is_effort_repair(pending.action, only=True) and prework_conflict is not None and prework_conflict():
             return None
         phys_cur = state.physical_payload or registered.candidate.physical_payload()
         profile = registered.candidate.accepted_profile
@@ -1107,7 +1113,8 @@ def _plan_retry(evidence: WireRejection, error: Any, *, envelope: Any = None,
                 or effort_resend_withheld(error, envelope, status=evidence.status, provider=profile.provider,
                     qwencloud=is_qwencloud_target(registered.target), evidence=evidence, sent=payload_effort(phys_cur),
                     value_path=EFFORT_VALUE_PATHS.get(profile.reasoning_carrier, ""), action=pending.action,
-                    classify_quote=lambda inner: _classify_action(registered, evidence=inner, payload=phys_cur))):
+                    classify_quote=lambda inner: _classify_action(registered, evidence=inner, payload=phys_cur),
+                    response_body=response_body)):
             return None  # only a received pre-work refusal; no chain of effort repairs through a bare list
         identity = (pending.profile.fingerprint, wire_action_identity(pending.action))
         if any((item.profile.fingerprint, wire_action_identity(item.action)) == identity for item in existing):
@@ -1229,6 +1236,16 @@ def _keep_hint_withdrawn(candidate: WireCandidateManifest, previous: _Registered
     )
 
 
+def _ordinary_prework_conflict(error: Any, status: Optional[int], envelope: Any = None, body: Any = None) -> bool:
+    if isinstance(error, BaseException):
+        return raised_retry_conflicts(error, status)
+    from ouroboros._usage_response import _plain
+    from ouroboros.usage_accounting import last_physical_attempt_capture
+
+    received = _plain(error if envelope is None else envelope) if body is None else body
+    return returned_retry_conflicts(received, envelope, last_physical_attempt_capture())
+
+
 def plan_wire_retry_from_exception(exc: BaseException) -> Optional[Dict[str, Any]]:
     if _context_overflow_evidence(exc):
         return None
@@ -1237,7 +1254,7 @@ def plan_wire_retry_from_exception(exc: BaseException) -> Optional[Dict[str, Any
     if capture is not None and (candidate is None or getattr(capture, "candidate_raw_sha256", None) != candidate.candidate_sha256):
         return None
     evidence = read_wire_rejection(exc)
-    return None if raised_retry_conflicts(exc, evidence.status) else _plan_retry(evidence, exc)
+    return _plan_retry(evidence, exc, prework_conflict=lambda: _ordinary_prework_conflict(exc, evidence.status))
 
 
 def plan_nonlearning_optional_retry(
@@ -1296,7 +1313,9 @@ def plan_wire_retry_from_body_error(error: Any, *, envelope: Any = None) -> Opti
         return None
     if _context_overflow_evidence(error):
         return None
-    return _plan_retry(read_wire_rejection(error), error, envelope=envelope)
+    evidence = read_wire_rejection(error)
+    return _plan_retry(evidence, error, envelope=envelope,
+                       prework_conflict=lambda: _ordinary_prework_conflict(error, evidence.status, envelope))
 
 
 def _processing_retry(payload: Mapping[str, Any], error: Any,
@@ -1356,9 +1375,11 @@ def plan_next_wire_retry(
     processing_only: bool = False,
     target: Optional[Mapping[str, Any]] = None,
     envelope: Any = None,
+    response_body: Any = None,
+    prework_conflict: Optional[Callable[[], bool]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """One exception/body-parity entrypoint for the bounded transport drivers; a returned error passes its whole
-    received response as ``envelope`` (``error`` is its error node), read only before an effort resend."""
+    """One exception/body entrypoint for the bounded wire ladder. Returned replies keep the original response and
+    its body beside the error node. The driver may share its strict pre-work check with its preceding cache rung."""
     if getattr(error, "stream_incomplete", False) or getattr(error, "processing_refusal_conflict", False):
         return None
     state = _WIRE_CALL_STATE.get()
@@ -1387,12 +1408,15 @@ def plan_next_wire_retry(
     if not isinstance(error, Mapping if body_error else BaseException):
         return None
     evidence = read_wire_rejection(error)
-    if not body_error and _shape_refusal(evidence) and raised_retry_conflicts(error, evidence.status):
-        return None
+    strict = prework_conflict or functools.cache(
+        lambda: _ordinary_prework_conflict(error, evidence.status, envelope, response_body))
     overflow = _context_overflow_evidence(error)
-    planned = None if overflow else _plan_retry(evidence, error, envelope=envelope)
+    planned = None if overflow else _plan_retry(evidence, error, envelope=envelope, response_body=response_body,
+                                                prework_conflict=strict)
     if planned is not None:
         return planned
+    if (body_error or _shape_refusal(evidence)) and strict():
+        return None
     dialect_retry = _plan_direct_dialect_retry(
         error,
         body_error=body_error,

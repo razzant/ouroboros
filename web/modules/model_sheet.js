@@ -94,15 +94,17 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         const needsPin = pinRoute && !askedPin && pinDecides(index, pinRoute);
         // Settings alone names a compatible key's plan. Main and the current choice can move independently of the
         // list: read when either comes onto a new source, even on returning to one still shown in Pins or Recent.
-        // The current choice need not ask again for the source Main already holds.
+        // The current choice need not ask again for the source Main already holds. A key that only joins the list (the
+        // pins answer while the first read is out) asks again when a confirmed document omits it: the read out names
+        // every key, and an unconfirmed document names none.
         const active = [list.main(), list.current()].map(routeSource);
         const [main, chosen] = active;
         const sources = new Set([...active, ...index.sources.map(({ id }) => id),
             ...store.pins().map(routeSource), ...list.recents().map(routeSource)].filter(settingsPlanSource));
         const needsPlan = (settingsPlanSource(main) && main !== activePlans[0])
             || (chosen !== main && settingsPlanSource(chosen) && chosen !== activePlans[1])
-            || [...sources].some((id) => !visiblePlans.has(id)
-                && (!askedSettings || !index.connections?.some((key) => key.id === id)));
+            || [...sources].some((id) => !visiblePlans.has(id) && (!askedSettings
+                || (index.connectionPlansKnown && !index.connections.some((key) => key.id === id))));
         // Record the observation before reading: the store withdraws old facts synchronously and can repaint here.
         // A failed answer, catalogue repaint or reorder alone does not make the same source new again.
         activePlans = active;

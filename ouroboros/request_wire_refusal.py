@@ -21,6 +21,7 @@ from typing import Any, Callable, List, Mapping, Optional, Tuple
 from ouroboros.request_wire_contract import (
     DROP_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD, OPTIONAL_REQUEST_FIELDS, PendingWireAction,
 )
+from ouroboros.request_wire_prework import _received_work, raised_retry_conflicts
 from ouroboros.request_wire_temperature import structured_temperatures
 from ouroboros.settings_scales import EFFORT_SCALE, effort_rank
 
@@ -103,10 +104,11 @@ _UNSUPPORTED_VALUE = re.compile(r"\b(?:unsupported|invalid)\s+(?:(?:parameter|fi
 VALUE_REFUSAL_CODES = frozenset({"invalid_value", "unsupported_value", "invalid_enum_value", "invalid_option"})
 
 
-def is_effort_repair(action: Mapping[str, Any]) -> bool:
+def is_effort_repair(action: Mapping[str, Any], *, only: bool = False) -> bool:
     """An existing request-wire action that changes a tier or drops a carrier controlled by the effort gate."""
-    return action.get("kind") == "set_value" or bool(set(action.get("fields") or ()) & {
-        "reasoning_effort", "reasoning", "thinking", "output_config", NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD})
+    fields = set(action.get("fields") or ())
+    effort = {"reasoning_effort", "reasoning", "thinking", "output_config", NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD}
+    return action.get("kind") == "set_value" or bool(fields and (fields <= effort if only else fields & effort))
 
 
 @dataclass(frozen=True)
@@ -227,7 +229,9 @@ def read_wire_rejection(error: Any) -> WireRejection:
         locs = [loc for loc in locs if loc]
         if locs and len({loc.rsplit(".", 1)[-1] for loc in locs}) == 1:
             param = typed_param = locs[0]
-    code = str(node.get("code") or getattr(error, "code", "") or "").lower()
+    code = str(node.get("code") or getattr(error, "code", "") or "").strip().lower()
+    if not code or code.isdecimal():  # a numeric status does not replace the typed reason for refusal
+        code = str(node.get("type") or getattr(error, "type", "") or code).strip().lower()
     metadata = node.get("metadata") if isinstance(node.get("metadata"), Mapping) else {}
     routing_step = str(metadata.get("failed_routing_step") or "").strip().lower()
     # Every list the refusal declares, read whole: ``allowed_values`` and ``enum`` together state one list of names
@@ -463,18 +467,19 @@ def _frame_shows_work(frame: dict, provider: str) -> bool:
         _resend_work(node, counts) for node, _, raw in reports for counts in (raw, node))
 
 
-def _quote_chain(payload: dict) -> Optional[Tuple[List[dict], List[dict]]]:
+def _quote_chain(payload: dict) -> Optional[Tuple[List[dict], List[dict], List[Any]]]:
     """The received answer's current objects and the replies quoted in them, or None when not read whole.
 
     Objects: the envelope, its error node, each metadata carrier, and every reply a carrier quotes in ``raw`` (JSON
     or SSE, ``quoted_replies``) with that reply's own error node and carriers, so a twice-forwarded refusal is read
-    to its source. History (``previous_errors``) and words are never descended, an identical quote is read once,
-    and the whole chain shares one walk budget however many carriers quote. An apparent JSON quote mixed into
+    to its source. ``attempt``/``attempts`` may carry work on this send; they do not classify its refusal. History
+    (``previous_errors``) and words are never descended, an identical quote is read once, and the whole chain
+    shares one walk budget however many carriers quote. An apparent JSON quote mixed into
     prose in this explicit carrier, or an upstream frame that is not an error, leaves the chain unread.
     """
     from ouroboros import _usage_response as usage
 
-    objects, quotes, pending, seen, left = [], [], [payload], set(), usage._ANSWER_WALK_LIMIT
+    objects, quotes, attempts, pending, seen, left = [], [], [], [payload], set(), usage._ANSWER_WALK_LIMIT
     while pending:
         reply = pending.pop(0)
         node = reply.get("error")
@@ -482,6 +487,7 @@ def _quote_chain(payload: dict) -> Optional[Tuple[List[dict], List[dict]]]:
             objects.append(item)
             for carrier in usage._metadata_carriers(item):
                 objects.append(carrier)
+                attempts.extend(carrier[key] for key in ("attempt", "attempts") if carrier.get(key))
                 raw = carrier.get("raw")
                 key = raw if isinstance(raw, str) else id(raw)
                 if not raw or key in seen:
@@ -498,7 +504,7 @@ def _quote_chain(payload: dict) -> Optional[Tuple[List[dict], List[dict]]]:
                         return None
                     quotes.append(quoted)
                     pending.append(quoted)
-    return objects, quotes
+    return objects, quotes, attempts
 
 
 def _quote_contradicts(quoted: dict, outer: WireRejection, sent: str, aliases: frozenset, action: Mapping,
@@ -552,7 +558,8 @@ def _access_or_billing(codes: List[str], status: Optional[int], provider: str, q
 def effort_resend_withheld(error: Any, envelope: Any = None, *, status: Optional[int] = None, provider: str = "",
                            qwencloud: bool = False, evidence: Optional[WireRejection] = None, sent: str = "",
                            value_path: str = "", action: Optional[Mapping] = None,
-                           classify_quote: Optional[Callable[[WireRejection], Optional[PendingWireAction]]] = None) -> bool:
+                           classify_quote: Optional[Callable[[WireRejection], Optional[PendingWireAction]]] = None,
+                           response_body: Any = None) -> bool:
     """Whether this failure's received evidence disqualifies an effort resend of the tier ``sent``.
 
     Withhold when the attempt worked or was billed (content, a finish, output or reasoning counts, a charge
@@ -570,59 +577,49 @@ def effort_resend_withheld(error: Any, envelope: Any = None, *, status: Optional
     """
     from ouroboros import _usage_response as usage
 
-    raised = isinstance(error, BaseException)
-    response = getattr(error, "response", None) if raised else envelope
-    capture = getattr(error, "physical_attempt_capture", None) if raised else None
-    receipt = usage.stream_attempt_receipt(error if raised else envelope)
-    cost = getattr(response, "total_cost_usd", None)
-    if ((cost is not None and usage.provider_cost_value(cost) != 0)
-            or getattr(error, "stream_incomplete", False)  # an SSE error frame or a cut stream: no stream is resent
-            or getattr(error, "model_output_received", False) is True
-            or getattr(error, "receiver_abandoned", False) or getattr(error, "explicit_timeout", False)
-            or getattr(error, "code", "") == "model_outcome_unknown"):
-        return True
-    if receipt:
-        from ouroboros.llm_attempt import last_physical_attempt_capture
-        from ouroboros.transport_custody import _REFUSAL_STREAM_BINDING_CONFLICTS
+    aliases = effort_aliases(value_path)
 
-        bound = capture if raised else last_physical_attempt_capture()
-        if (usage.stream_shows_work(receipt) or receipt.get("complete") is not True
-                or receipt.get("attempt_id") != getattr(bound, "attempt_id", "")
-                or any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)):
-            return True  # the assembly receipt's own facts: bound to this attempt, complete, before any output
-    if raised:
-        payload = usage.refusal_failure_payload(error)
-        if isinstance(payload, str):  # plain text: only the very text the envelope holds, read again only here
-            text = usage._received_failure_body(response) if response is not None else None
-            if not (payload.strip() and isinstance(text, str) and payload == text.strip()
-                    and getattr(error, "refusal_alternate_payload", None) is None):
-                return True
-        elif getattr(error, "refusal_envelope_conflict", False) or not isinstance(payload, dict):
+    def reply_conflicts(source: Any, payload: Any, route_provider: str) -> bool:
+        raised = isinstance(source, BaseException)
+        response = getattr(source, "response", None) if raised else envelope
+        capture = getattr(source, "physical_attempt_capture", None) if raised else None
+        cost = getattr(response, "total_cost_usd", None)
+        if cost is not None and usage.provider_cost_value(cost) != 0:
             return True
-        frames = [*(getattr(error, "stream_prior_usage", None) or ()), {"usage": getattr(error, "stream_usage", None)}]
-        transport = (getattr(error, "status_code", None), getattr(response, "status_code", None),
-                     getattr(capture, "provider_status_code", None))
-    else:
-        payload = usage._plain(error if envelope is None else envelope)
+        if not raised and (usage.stream_attempt_receipt(response) or isinstance(payload, dict) and "_stream_receipt" in payload):
+            from ouroboros.llm_attempt import last_physical_attempt_capture
+            from ouroboros.transport_custody import returned_refusal_conflicts
+
+            if returned_refusal_conflicts(last_physical_attempt_capture(), payload, status):
+                return True  # the original assembly keeps its stricter pre-output gate
         if not isinstance(payload, dict):
-            return True
-        frames, transport = list(getattr(envelope, "stream_prior_usage", None) or ()), (status,)
-    nodes, answer = list(frames), usage.ProviderAnswer()
-    if isinstance(payload, dict):
-        chain = _quote_chain(payload)
-        answer = usage.provider_answer(payload, exclude_attempt_history=True)
-        if chain is None or not answer.walk_complete:
-            return True
-        objects, quotes = chain
-        aliases = effort_aliases(value_path)
-        if (evidence is not None and action is not None and classify_quote is not None
-                and any(_quote_contradicts(quote, evidence, sent, aliases, action, classify_quote) for quote in quotes)):
-            return True
-        nodes += objects
-    else:
-        objects = []
-    codes = usage.typed_values(error, answer) if raised else answer.own_codes()
-    codes.extend(str(item[key]) for item in objects for key in usage._ANSWER_CODE_KEYS if isinstance(item.get(key), (int, str)))
-    return (len(_status_claims(transport, *objects)) > 1
-            or _access_or_billing([code.lower() for code in codes], status, provider, qwencloud)
-            or any(_frame_shows_work(frame, provider) for frame in nodes if isinstance(frame, dict)))
+            if not raised or (source is error and not (isinstance(payload, str) and payload.strip() and response is not None)):
+                return True  # this refusal's plain text must match the actual SDK envelope (checked by the raised reader)
+            if _received_work(payload, route_provider):
+                return True  # a cause can carry work even when it supplied no structured refusal
+        nodes = [*(getattr(source, "stream_prior_usage", None) or ()), {"usage": getattr(source, "stream_usage", None)}]
+        transport = (status, getattr(source, "status_code", None), getattr(response, "status_code", None),
+                     getattr(capture, "provider_status_code", None))
+        objects, answer = [], usage.ProviderAnswer()
+        if isinstance(payload, dict):
+            chain = _quote_chain(payload)
+            answer = usage.provider_answer(payload, exclude_attempt_history=True)
+            if chain is None or not answer.walk_complete:
+                return True
+            objects, quotes, attempts = chain
+            if (evidence is not None and action is not None and classify_quote is not None
+                    and any(_quote_contradicts(quote, evidence, sent, aliases, action, classify_quote) for quote in quotes)):
+                return True
+            if attempts and _received_work(attempts, route_provider):
+                return True
+            nodes += objects
+        codes = usage.typed_values(source, answer) if raised else answer.own_codes()
+        codes.extend(str(item[key]) for item in objects for key in usage._ANSWER_CODE_KEYS if isinstance(item.get(key), (int, str)))
+        return (len(_status_claims(transport, *objects)) > 1
+                or _access_or_billing([code.lower() for code in codes], status, route_provider, qwencloud)
+                or any(_frame_shows_work(frame, route_provider) for frame in nodes if isinstance(frame, dict)))
+
+    if isinstance(error, BaseException):
+        return raised_retry_conflicts(error, status, provider=provider, reply_conflicts=reply_conflicts)
+    response = error if envelope is None else envelope
+    return reply_conflicts(response, usage._plain(response) if response_body is None else response_body, provider)
