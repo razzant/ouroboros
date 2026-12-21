@@ -99,8 +99,12 @@ def api_key_refusal_reason(status: Optional[int], codes: List[str], *, provider:
             or declared & (_CONTENT_POLICY_CODES | {"openrouter_in_flight_budget"})
             or provider_content_refusal(answer, status)):
         return ""
-    if provider == "openai-compatible" and status == 429 and kimi_kind == "quota_exhausted":
-        return API_KEY_BILLING  # the Kimi Code profile's own verdict, never a substring on an arbitrary key
+    if provider == "openai-compatible" and status == 429:
+        # The Code profile's own verdict outranks generic codes such as insufficient_quota.
+        if kimi_kind == "subscription_window_exhausted":
+            return ""
+        if kimi_kind == "quota_exhausted":
+            return API_KEY_BILLING
     if declared & {"rate_limit_exceeded", "rate_limit_error"}:
         return ""
     if status == 401 or (status in {None, 400, 403} and declared & _KEY_AUTH_CODES):
@@ -671,7 +675,7 @@ def observe_attempt_outcome(
         reading = api_key_refusal_reason(None if unnumbered else status, codes, provider=provider, qwencloud=qwencloud,
                                          answer=answer, kimi_kind=kimi_kind)
         http = not stream and reading and http_response_on_chain(exc)
-        if http and raised_refusal_conflicts(exc, status, payload=body):
+        if http and raised_refusal_conflicts(exc, status, payload=body, provider=provider):
             return  # an actual received reply with contrary work must not open a key episode
         key_reason = reading if stream or http or (exc is None and api_key_error_body(body)) else ""
         kind = {API_KEY_AUTH: "auth_error", API_KEY_BILLING: "quota_exhausted"}.get(key_reason, "")

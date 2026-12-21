@@ -14,7 +14,7 @@ from ouroboros.llm import LLMClient
 from ouroboros.llm_route_options import with_work_route_options
 from ouroboros.llm_stream import AssembledResponse
 from tests._openrouter_wire import (_keepalive_wire, completion, http_error, isolated as isolated, payload, rows,
-                                    run_driver, target)
+                                    run_driver, sse, target)
 
 
 def _metadata(status):
@@ -92,6 +92,8 @@ def _wire(monkeypatch, status, refusal):
             return httpx.Response(200, json={"data": []}, request=request)
         posts.append((str(request.url), json.loads(request.content)))
         if len(posts) == 1:
+            if isinstance(refusal, bytes):
+                return httpx.Response(status, content=refusal, headers={"content-type": "text/event-stream"})
             return httpx.Response(status, json=refusal)
         return httpx.Response(200, json={
             "id": "gen-ok", "object": "chat.completion", "created": 0, "model": posts[-1][1]["model"],
@@ -144,6 +146,65 @@ def test_aimlapi_route_bill_on_a_raised_refusal_stops_the_repair(isolated, monke
         [(_, first), (_, second)] = posts
         assert message["content"] == "ok" and first.pop("temperature") == 0.2 and first == second
     assert {url for url, _ in posts} == {"https://api.aimlapi.com/v1/chat/completions"}
+
+
+@pytest.mark.parametrize("shape", ["raised", "returned", "stream-error", "prior-stream-report"])
+@pytest.mark.parametrize("provider, spent, waits", [
+    pytest.param("aimlapi", 0.000012, False, id="aimlapi-paid"),
+    pytest.param("aimlapi", 0, True, id="aimlapi-zero"),
+    pytest.param("openai-compatible", 0.000012, True, id="other-provider"),
+])
+def test_route_owned_reply_price_controls_key_wait(isolated, monkeypatch, shape, provider, spent, waits):
+    from queue import Queue
+
+    from ouroboros.llm_observability import SendRefusals
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
+    from ouroboros.route_health import API_KEY_BILLING
+    from ouroboros.task_results import write_task_result
+    from ouroboros.transport_custody import track_physical_attempts
+
+    if provider == "aimlapi":
+        monkeypatch.setenv("AIMLAPI_API_KEY", "fixture-aiml-key")
+        model = "aimlapi::anthropic/claude-sonnet-5.5"
+    else:
+        monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "fixture-compatible-key")
+        monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://compatible.invalid/v1")
+        model = "openai-compatible::work-model"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(isolated))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(isolated / "settings.json"))
+    meta = {"meta": {"provider": "fixture-upstream", "usage": {"usd_spent": spent}}}
+    error = {"error": {"code": 402, "message": "Fixture billing refusal"}}
+    stream = shape in {"stream-error", "prior-stream-report"}
+    body = {**completion(choices=[], usage={}), **error, **meta}
+    if stream:
+        body = sse({"choices": [], **meta}, error) if shape == "prior-stream-report" else sse({**error, **meta})
+    posts = _wire(monkeypatch, 402 if shape == "raised" else 200, body)
+    task = {"id": "attr-task", "type": "task", "chat_id": 1}
+    write_task_result(isolated, task["id"], "running", chat_id=1, root_task_id=task["id"])
+    events = Queue()
+    tracker = SendRefusals(None, isolated / "logs", None, {})
+    with (task_model_wait_scope(task=task, drive_root=isolated, event_queue=events, worker_slot_held=True,
+                               owner_control=lambda: None if events.empty() else "owner_stop") as owner,
+          owner.register_reprepare("main", lambda values: values, api_key_wait=True), track_physical_attempts(tracker)):
+        if waits:
+            with pytest.raises(ModelWaitInterrupted):
+                _send(model, asynchronous=False, model_role="main", stream=stream)
+        elif shape == "returned":
+            _, usage = _send(model, asynchronous=False, model_role="main")
+            assert usage["provider_error"]["code"] == 402
+        else:
+            with pytest.raises(ProviderStreamError if stream else openai.APIStatusError):
+                _send(model, asynchronous=False, model_role="main", stream=stream)
+    [attempt] = rows(isolated)
+    assert len(posts) == 1 and attempt["provider"] == provider
+    if waits:
+        # The connection's separate health notice can precede the two states of this wait.
+        waiting, resolved = [row for row in events.queue if row["type"] == "task_model_wait"]
+        assert waiting["wait_id"] == resolved["wait_id"] and resolved["resolution"] == "owner_stop"
+        assert (waiting["state"], waiting["refusal_code"], resolved["state"]) == ("waiting", API_KEY_BILLING, "resolved")
+    else:
+        assert events.empty()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

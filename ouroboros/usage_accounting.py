@@ -347,10 +347,12 @@ class PhysicalAttemptCapture:
     api_surface: str = ""  # the dispatched request's receipt binding, not the fit plan
     settled_price: Optional[Dict[str, Any]] = None  # the amount a pinned tariff settled (``pinned_reply_price``)
     connection_revision: InitVar[str] = ""  # live refusal attribution even without a fit; never serialized
+    connection_profile: InitVar[Optional[str]] = None  # same private capture; '' means ordinary, None unobserved
     density_scope: Optional[str] = None  # the answer's observed scope, never its prepared target
 
-    def __post_init__(self, connection_revision: str) -> None:
+    def __post_init__(self, connection_revision: str, connection_profile: Optional[str]) -> None:
         object.__setattr__(self, "connection_revision", connection_revision)
+        object.__setattr__(self, "connection_profile", connection_profile)
 
 @contextlib.contextmanager
 def usage_scope(scope: UsageScope) -> Iterator[UsageScope]:
@@ -1001,13 +1003,13 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
         if state == "released" and current.get("state") == "dispatched" and not allow_release:
             raise UsageAccountingError("dispatched attempts require a typed pre-dispatch release")
         if state == "dispatched":
+            from ouroboros.llm_attempt import _PhysicalSendNotStarted
             scope = UsageScope(drive_root=reservation.drive_root,
                 non_task_operation=current.get("non_task_operation") is True, **{key: current.get(key) for key in
                 ("task_id", "root_task_id", "parent_task_id", "root_limit_usd", "root_limit_source", "root_limit_revision", "billing_group_id",
                  "billing_group_limit_usd", "billing_group_limit_source", "billing_group_limit_revision")})
             from ouroboros.owner_pause import member_fence
             if fence := member_fence(scope):
-                from ouroboros.llm_attempt import _PhysicalSendNotStarted
                 raise _PhysicalSendNotStarted(str(fence.get("reason") or "owner_pause"))
             fields.update({key: getattr(scope, key) for key in ("root_limit_usd", "root_limit_source", "root_limit_revision",
                 "billing_group_id", "billing_group_limit_usd", "billing_group_limit_source", "billing_group_limit_revision")})
@@ -1047,7 +1049,6 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
             except OwnerPauseRefused as exc:
                 if isinstance(exc, LaunchBusy) and exc.reason == "contention":
                     raise
-                from ouroboros.llm_attempt import _PhysicalSendNotStarted
                 raise _PhysicalSendNotStarted(str(exc) or "owner_pause") from exc
         else:
             appended = view.write(row, current)
@@ -1378,6 +1379,7 @@ def _record_attempt_capture(
         candidate_manifest_ref=dict(candidate_manifest_ref) if candidate_manifest_ref else None,
         physical_context=request.physical_context,
         connection_revision=reservation.connection_revision,
+        connection_profile=request.connection_profile if request.connection else None,
         provider_status_code=status,
         provider_code=code,
         provider_error_type=error_type,

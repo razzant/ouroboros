@@ -1084,28 +1084,28 @@ _SCHEMA_VALIDATION_MARKERS = ("extra inputs", "extra_forbidden", "input should b
 
 
 def _named_cache_hint(payload: Mapping[str, Any], evidence: _WireRejection, low: str, *, exact=False) -> tuple[str, str]:
-    """A cache field this refusal names, and its location when the provider gives one."""
+    """A refused cache field and its location; an exact repair ignores echoed input and suggested fields."""
+    low = re.split(r"['\"]input['\"]\s*:|\binput\s*:", low, maxsplit=1)[0] if exact else low
     if not any(marker in low for marker in _HINT_REFUSAL_MARKERS):
         return "", ""
-    unknown = _UNKNOWN_FIELD.search(low)
-    asserted = evidence.typed_param or (unknown[1] if unknown else "")
-    named = (asserted or diagnostic_field_path(low)).removeprefix("body.")
+    unknown = match[1] if (match := _UNKNOWN_FIELD.search(low)) else ""
+    extra = "extra_forbidden" in low or "extra inputs" in low
+    stated = unknown or diagnostic_field_path(low)
+    named = (evidence.typed_param or stated).removeprefix("body.")
     if named == "prompt_cache_key":
-        unknown_key = bool(unknown and unknown[1] == named)
-        extra = "extra_forbidden" in low or "extra inputs" in low
-        if named in payload and (not unknown or unknown_key) and (unknown_key or extra or not _value_implicated(evidence, low)):
-            return named, ""
-        return "", ""
+        refused = unknown == named if unknown else extra or not _value_implicated(evidence, low)
+        return (named, "") if refused and named in payload else ("", "")
     field, at = cache_hint_address(named)
     if field:
-        ttl = "ttl" in _error_tokens(low.split("'input'", 1)[0].split("input:", 1)[0] if exact else low)
-        if ttl:
+        stated_hint = cache_hint_address(stated)
+        if (stated == "ttl" or stated_hint == ("cache_control.ttl", at)
+                or (not exact and not (unknown or evidence.value_constraint) and (extra or not stated_hint[0])
+                    and "ttl" in _error_tokens(low))):
             field = "cache_control.ttl"
-        if unknown and unknown[1] not in {named, named.rsplit(".", 1)[-1], "ttl" if ttl else ""} and (
-                cache_hint_address(unknown[1]) != (field, at)):
+        if unknown and stated_hint != (field, at) and unknown not in {named.rsplit(".", 1)[-1], "ttl" if field.endswith(".ttl") else ""}:
             return "", ""
         return (field, at) if cache_hint_holders(payload, field, at=at) else ("", "")
-    if exact or (asserted and asserted != "ttl"):
+    if exact or (evidence.typed_param or unknown) not in {"", "ttl"}:
         return "", ""
     named = f"{evidence.param} {low}"  # retain the older bound validator's family-level diagnostic
     if "cache_control" not in named:

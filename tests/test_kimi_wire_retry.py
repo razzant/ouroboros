@@ -25,6 +25,7 @@ PLATFORM = {**ROW, "name": "platform", "profile": PLATFORM_PROFILE, "base_url": 
 FIXED = [(ROW, "kimi-for-coding-highspeed"), (PLATFORM, "kimi-k2.7-code")]
 ADJUSTABLE = [(ROW, MODEL), (PLATFORM, "kimi-k3.1-pro")]
 MESSAGE = {"message": "Unknown field cache_control", "param": "messages.0.content.0.cache_control"}
+MESSAGE_ALTERNATIVES = {**MESSAGE, "message": "Unknown field cache_control, expected one of type, text, ttl"}
 TOOL = {"message": "tools[-1].cache_control: Extra inputs are not permitted"}
 TTL = {"message": "Unknown field `ttl`, expected `type`", "param": "messages.0.content.0.cache_control.ttl"}
 KEY = {"message": "unknown field `prompt_cache_key`, expected one of `temperature`, `response_format`"}
@@ -143,6 +144,37 @@ def test_fixed_stream_retry_removes_only_the_rejected_stream_field(peer, monkeyp
     if field == "stream":
         assert first.pop("stream") is True and "stream" not in second
     assert first == second and not evidence.exists()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("echoed,setting", [(False, "1h"), (False, "default"), (True, "1h")],
+                         ids=["alternatives", "alternatives-bare-marker", "echoed-input"])
+def test_fixed_cache_retry_uses_the_rejected_field_not_suggested_or_echoed_ttl(peer, monkeypatch, asynchronous,
+                                                                           echoed, setting):
+    server, evidence = peer
+    row, model = FIXED[int(asynchronous)]
+    route = _route(row, model, monkeypatch, server)
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", setting)
+    refusal = MESSAGE_ALTERNATIVES
+    if echoed:
+        refusal = {"message": '[{"type": "extra_forbidden", "loc": ("body", "messages", 0, "content", 0, '
+                              '"cache_control"), "msg": "Extra inputs are not permitted", '
+                              '"input": {"type": "ephemeral", "ttl": "1h"}}]'}
+    _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": refusal}),
+                      match=lambda body: "cache_control" in body["messages"][0]["content"][0])
+
+    # A later 1h breakpoint would automatically remove an earlier marker after a TTL-only repair,
+    # hiding the bug. Send just one marker and make the peer refuse it until the entire mark is gone.
+    reply, usage = _chat(route, _messages(), asynchronous=asynchronous)
+    assert reply["content"] == "OK" and "prompt_cache_ttl" not in usage
+    posts = [(request, body) for request, body in server.requests if request.method == "POST"]
+    [(_, first), (_, second)] = posts
+    for request, body in posts:
+        _assert_binding(request, body, row, model)
+        assert "reasoning_effort" not in body
+    marker = {"type": "ephemeral", **({"ttl": "1h"} if setting == "1h" else {})}
+    assert first["messages"][0]["content"][0].pop("cache_control") == marker
+    assert first == second and not evidence.exists() and "request_wire" not in usage
 
 
 @pytest.mark.parametrize("case", ["serialized", "scoped-tool", "parent-param", "litellm-negative-index"])
@@ -362,7 +394,7 @@ def test_non_kimi_ordinary_route_keeps_its_own_reported_ttl_and_bins(stub, tmp_p
 def test_adjustable_k3_keeps_the_bound_cache_repair_and_effort(peer, monkeypatch, row, model, asynchronous):
     server, evidence = peer
     route = _route(row, model, monkeypatch, server)
-    _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": MESSAGE}),
+    _install_response(monkeypatch, lambda: httpx.Response(400, json={"error": MESSAGE_ALTERNATIVES}),
                       match=lambda body: "cache_control" in body["messages"][0]["content"][0])
     reply, usage = _chat(route, _messages(), asynchronous=asynchronous, reasoning_effort="medium")
     assert reply["content"] == "OK" and "prompt_cache_ttl" not in usage

@@ -2098,8 +2098,11 @@ test('the open sheet revalidates on compatible Main source changes, including a 
     const key = (name, profile, model) => ({ row: { kind, name, profile }, model: `${kind}@${name}::${model}`,
         meta: { id: `${kind}@${name}`, kind, name, configured: true } });
     const token = key('metered', 'kimi-payg', 'kimi-k3'), member = key('new-member', 'kimi-code', 'k3.1-pro');
+    const ordinary = key('office', '', 'office-model');
+    const disabled = { ...ordinary, row: { ...ordinary.row, enabled: false } };
+    const officeRow = `route|${ordinary.model}`;
     const replies = [];
-    const r = room({ main: token.model, storeOptions: { pins: [route(token.model)], settings: (doc) => new Promise((resolve, reject) => {
+    const r = room({ main: token.model, storeOptions: { pins: [route(token.model), route(ordinary.model)], settings: (doc) => new Promise((resolve, reject) => {
         replies.push({ send: (main, keys) => resolve({ ...doc, OUROBOROS_MODEL: main.model,
             OUROBOROS_CONNECTIONS: keys.map(({ row }) => row), _meta: { ...doc._meta, connections: keys.map(({ meta }) => meta) } }), reject });
     }) } });
@@ -2108,19 +2111,25 @@ test('the open sheet revalidates on compatible Main source changes, including a 
     const move = (model) => r.controls.syncState(r.state({ main_route: route(model) }));
     const unknown = (row) => {
         assert.match(facts(row), /payment plan unknown/);
-        assert.doesNotMatch(facts(row), /\(removed\)|paid by key|membership key|pay as you go/);
+        assert.doesNotMatch(facts(row), /\((?:removed|off|no key)\)|paid by key|membership key|pay as you go/);
     };
     await r.open();
     const sheet = r.sheet();
-    replies.shift().send(token, [token]); await flush();
+    unknown(officeRow);
+    assert.doesNotMatch(facts(officeRow), /last seen off/);
+    replies.shift().send(token, [token, disabled]); await flush();
     assert.equal(r.reads.settings, 1);
     assert.equal(facts('main'), 'Follows Settings › Models · kimi-k3 · pay as you go');
+    assert.match(facts(officeRow), /\(off\) · paid by key/);
 
     move(member.model);  // this window's previous settings did not name the key the other window added
     unknown('main'); unknown(`route|${member.model}`);
+    assert.doesNotMatch(facts(`route|${member.model}`), /last seen off/);
+    unknown(officeRow);
+    assert.match(facts(officeRow), /\(last seen off\)/);
     await flush();
     assert.equal(r.reads.settings, 2);
-    replies.shift().send(member, [token, member]); await flush();
+    replies.shift().send(member, [token, member, disabled]); await flush();
     assert.equal(facts('main'), 'Follows Settings › Models · k3.1-pro · membership key');
     assert.match(facts(`route|${member.model}`), /membership key/);
 
@@ -2138,18 +2147,23 @@ test('the open sheet revalidates on compatible Main source changes, including a 
     move(member.model);
     await flush();
     assert.equal(r.reads.settings, 3, 'only the older GET is in flight');
-    replies.shift().send(token, [token, member]); await flush();
+    replies.shift().send(token, [token, { ...member, row: { ...member.row, enabled: false } }]); await flush();
     assert.equal(r.reads.settings, 4, 'one GET follows the superseded one');
     unknown('main'); unknown(`route|${member.model}`);
+    assert.doesNotMatch(facts(`route|${member.model}`), /last seen off/, 'a superseded answer cannot supply an off observation');
     replies.shift().reject(new Error('offline')); await flush();
     move(member.model); await flush();
     unknown('main'); unknown(`route|${member.model}`);
+    unknown(officeRow);
+    assert.match(facts(officeRow), /\(last seen off\)/, 'a failed read keeps the last explicit off observation');
     assert.equal(r.reads.settings, 4, 'a failed read on the same source is not a poll');
     assert.equal(r.sheet(), sheet, 'the result did not require reopening the sheet');
 
     move(token.model); await flush();
-    replies.shift().send(token, [member]); await flush();
+    replies.shift().send(token, [member, ordinary]); await flush();
     assert.equal(r.reads.settings, 5);
+    assert.doesNotMatch(facts(officeRow), /\(off\)|last seen off|payment plan unknown/);
+    assert.match(facts(officeRow), /paid by key/, 'only the current answer supersedes the last off observation');
     const removed = r.rows().find(({ key }) => key === `route|${token.model}`);
     assert.match(removed.facts, /\(removed\)/, 'a successful current read can still confirm removal');
     assert.equal(removed.pin, true);

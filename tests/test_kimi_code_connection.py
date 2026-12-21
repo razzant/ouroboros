@@ -439,27 +439,46 @@ def test_only_a_transient_membership_check_keeps_the_retry_after_it_was_sent(stu
     assert fact.retry_same_request is (retry_after is not None)
 
 
-@pytest.mark.parametrize('window_exhausted', [False, True])
-def test_direct_main_only_parks_on_a_settled_membership_window(stub, tmp_path, window_exhausted):
+@pytest.mark.parametrize('case', ['rate', 'window', 'coded-window', 'window-with-output'])
+def test_direct_main_only_parks_on_an_uncontradicted_membership_window(stub, tmp_path, monkeypatch, case):
     import openai
     from queue import Queue
+    from ouroboros.llm_observability import SendRefusals
     from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
     from ouroboros.task_carrier import owner_wait_surface
     from ouroboros.task_results import write_task_result
+    from ouroboros.transport_custody import track_physical_attempts
 
     server, _ = stub
-    server.error = (429, "You've reached your 5-hour usage limit" if window_exhausted else 'Concurrent request limit')
+    server.error = (429, "You've reached your 5-hour usage limit" if case != 'rate' else 'Concurrent request limit')
+    if case in {'coded-window', 'window-with-output'}:
+        respond = Stub.__call__
+
+        def reply(self, request):
+            response = respond(self, request)
+            if response.status_code != 429:
+                return response
+            body = response.json()
+            body['error']['code'] = 'insufficient_quota'
+            if case == 'window-with-output':
+                body['usage'] = {'completion_tokens': 1}
+            return httpx.Response(429, json=body)
+
+        monkeypatch.setattr(Stub, '__call__', reply)
     task = {'id': 'kimi-fixture', 'type': 'task', 'chat_id': 1}
     write_task_result(tmp_path, task['id'], 'running', chat_id=1, root_task_id=task['id'])
     assert owner_wait_surface(task)
     publications = Queue()
-    with task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=publications, worker_slot_held=True,
-                               owner_control=lambda: None if publications.empty() else 'owner_stop') as owner:
-        with pytest.raises(ModelWaitInterrupted if window_exhausted else openai.RateLimitError):
+    waits_for_window = case in {'window', 'coded-window'}
+    tracker = SendRefusals(None, tmp_path / 'logs', None, {})
+    with (task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=publications, worker_slot_held=True,
+                               owner_control=lambda: None if publications.empty() else 'owner_stop') as owner,
+          owner.register_reprepare('main', lambda values: values, api_key_wait=True), track_physical_attempts(tracker)):
+        with pytest.raises(ModelWaitInterrupted if waits_for_window else openai.RateLimitError):
             chat(model_role='main')
         waits = owner.read_rows()
     assert len(server.requests) == 1
-    if window_exhausted:
+    if waits_for_window:
         waiting, resolved = list(publications.queue)
         assert (waiting['state'], waiting['model'], waiting['reason']) == ('waiting', ROUTE, 'quota')
         assert waiting['refusal_code'] == 'subscription_window_exhausted'  # the received, settled window refusal

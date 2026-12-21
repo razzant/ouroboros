@@ -249,7 +249,7 @@ class OriginalNotHeld(ProviderNotDispatched):
 
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
     """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
-    carrying an attached original and each profiled client (``net_transport.profiled_client``: QwenCloud, Kimi Code,
+    carrying an attached original and each profiled client (``net_transport.profiled_client``: compatible profiles,
     AI/ML API) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
     model takes a client whose sends can be cut (``net_transport.sdk_http_client``)."""
     from ouroboros.net_transport import sdk_http_client

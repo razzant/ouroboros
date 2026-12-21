@@ -1317,9 +1317,9 @@ def _content_or_usage_shows_work(body: dict, raw: dict) -> bool:
     return provider_tool_work(raw) or not _reported_usage_empty(raw, _reported_token_usage(raw))
 
 
-def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
+def _reply_shows_work(body: dict, *, provider: str = "", quoted=None, for_zero=False) -> bool:
     reports = _billing_reports(((body, None),))
-    bill = _reconcile_failure_price(reports, len(reports))
+    bill = _reconcile_failure_price(reports, len(reports), provider=provider)
     return bill.invalid or bool(bill.chosen and bill.chosen[0] > 0) or any(
         _routing_shows_work(node) or _content_or_usage_shows_work(node, raw)
         or for_zero and (raw.get("is_byok") is True or node.get("is_byok") is True
@@ -1333,7 +1333,8 @@ def _reply_shows_work(body: dict, *, quoted=None, for_zero=False) -> bool:
         for node, _, raw in reports)
 
 
-def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero: bool = False, validate_rejection=None) -> bool:
+def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, provider: str = "", for_zero: bool = False,
+                           validate_rejection=None) -> bool:
     if not isinstance(body, dict):
         return False
     error = body.get("error", body)
@@ -1341,7 +1342,7 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero:
     metadata = error.get("metadata")
     quoted = isinstance(metadata, dict) and metadata.get("raw")
     # An attributed quote may prove a refused dispatch, but cannot establish a free one.
-    if _reply_shows_work(body, quoted=metadata if quoted and not for_zero else None, for_zero=for_zero):
+    if _reply_shows_work(body, provider=provider, quoted=metadata if quoted and not for_zero else None, for_zero=for_zero):
         return True
     code = error.get("code")
     body_status = error.get("status_code", code if type(code) is int and 100 <= code <= 599 else None)
@@ -1380,7 +1381,7 @@ def refusal_body_conflicts(body: Any, status: Optional[int] = None, *, for_zero:
     outer_status = status or body_status
     rejected = False
     for obj in answer.objects[1:]:  # skip the synthetic root; its direct children are the quoted frames
-        if _reply_shows_work(obj.value):
+        if _reply_shows_work(obj.value, provider=provider):
             return True
         native = obj.value.get("error")
         if obj.parent == 0 and obj.value != {"type": "ping"} and not (

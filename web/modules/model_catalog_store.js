@@ -378,17 +378,17 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         : state.tiers.default) : true);
 
     /** The settings document (connections, Main's pin and tiers). A fresh read sets aside the old pin and payment
-     *  plans at once, keeping the other connection facts for display.
+     *  plans at once, keeping the previous connections for qualified display.
      *  If a GET is already out, it may predate this opening: one fresh GET follows it, without adopting its answer.
      *  A document applied while this read was out is the newer one: the read's late answer, or its failure, never
      *  stands over it (`settingsSeen` counts the documents; a confirmed Main write is one of them). */
-    function readConnections({ fresh = false, retryFailed = false } = {}) {
+    function readConnections({ fresh = false } = {}) {
         const withdrawPlans = fresh && state.connections !== null && !state.connectionsUnconfirmed;
         if (fresh) {
             state.mainAccount = state.mainAccountRoute = null;
             state.connectionsUnconfirmed = true;
             if (state.connectionsReading) state.connectionsAgain = true;
-        } else if (state.connections || (state.connectionsUnconfirmed && !state.connectionsReading && !retryFailed)) return Promise.resolve();
+        } else if (state.connections || (state.connectionsUnconfirmed && !state.connectionsReading)) return Promise.resolve();
         if (state.connectionsReading) {
             if (withdrawPlans) notify();
             return state.connectionsReading;

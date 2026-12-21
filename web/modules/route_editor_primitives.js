@@ -370,7 +370,8 @@ export function routeKeyProblem(value, settings = {}, providerProfiles = {}) {
 }
 
 const REFERENCE_ROLE_LABELS = Object.freeze({
-    OUROBOROS_MODEL: 'Main', OUROBOROS_MODEL_LIGHT: 'Light', OUROBOROS_MODEL_SAFETY: 'Safety Supervisor',
+    OUROBOROS_MODEL: 'Main', OUROBOROS_MAIN_CHAT_MODEL: 'Main chat', OUROBOROS_MODEL_LIGHT: 'Light',
+    OUROBOROS_MODEL_SAFETY: 'Safety Supervisor', OUROBOROS_MODEL_SAFETY_RECHECK: 'Second check',
     OUROBOROS_MODEL_VISION: 'Vision', OUROBOROS_MODEL_CONSCIOUSNESS: 'Consciousness',
     OUROBOROS_MODEL_FALLBACKS: 'Fallback', OUROBOROS_MODEL_FALLBACK: 'Fallback', OUROBOROS_WEBSEARCH_MODEL: 'Web search',
     OUROBOROS_MODEL_DEEP_SELF_REVIEW: 'Deep review', OUROBOROS_SUBAGENTS: 'Agents',

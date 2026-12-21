@@ -32,6 +32,7 @@ import concurrent.futures
 import copy
 import functools
 import inspect
+import logging
 import math
 import pathlib
 import threading
@@ -41,7 +42,8 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
-from ouroboros.usage_accounting import BillingAuthorityUnavailable, ControlAuthorityUnavailable, current_usage_scope
+from ouroboros.usage_accounting import (BillingAuthorityUnavailable, ControlAuthorityUnavailable,
+                                       POSITIVE_PHYSICAL_ATTEMPT_STATES, current_usage_scope)
 from ouroboros.task_store import patch_handoff, put_handoffs
 from ouroboros.utils import utc_now_iso
 
@@ -352,7 +354,6 @@ def record_execution_close(drive_root: Any, task_id: str, task: dict, meta: dict
     try:
         patch_document(pathlib.Path(task.get("budget_drive_root") or drive_root), str(task_id), update)
     except Exception:
-        import logging
         logging.getLogger(__name__).warning("Execution total of %s not recorded; its Continue reads it as unknown",
                                             task_id, exc_info=True)
 
@@ -988,7 +989,6 @@ class TaskModelWait:
             from ouroboros import dialogue_store
 
             dialogue_store.append_quietly(pathlib.Path(self.canonical_root), "progress", event)
-        return None
 
     def _drain_controls(self) -> None:
         from ouroboros.owner_mailbox import read_model_wait_letters
@@ -1027,7 +1027,7 @@ class TaskModelWait:
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, apply_wait_rebind, model_role_option, saved_model_role_binding
         from ouroboros.owner_model import waiting_wake
         from ouroboros.provider_connections import api_connection_for_model, model_connection_profile
-        from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
+        from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, parse_model_route
         from ouroboros.route_choice import (
             CONNECTION_UPDATED_WAKE, ROUTE_MOVED_WAKE, wait_watch_change, wait_watch_entry,
         )
@@ -1038,7 +1038,11 @@ class TaskModelWait:
         watch_state = wait_watch_entry(self, role, kwargs["model"], bool(kwargs.get("use_local")), round_wake=owner_model_wake,
                                        after_fallback_walk=after_fallback_walk, refused=error)
         conn_id = api_connection_for_model(kwargs["model"], bool(kwargs.get("use_local")))
-        profile = model_connection_profile(kwargs["model"], use_local=bool(kwargs.get("use_local")))
+        capture = getattr(error, "physical_attempt_capture", None)
+        profile = getattr(capture, "connection_profile", None)
+        if (profile is None or not conn_id or getattr(capture, "state", "") not in POSITIVE_PHYSICAL_ATTEMPT_STATES
+                or parse_model_route(capture.model, use_local=False) != parse_model_route(kwargs["model"], use_local=False)):
+            profile = model_connection_profile(kwargs["model"], use_local=bool(kwargs.get("use_local")))
         try:  # a call on the local runtime has no subscription access to observe, whatever its model text names
             source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
@@ -1086,7 +1090,7 @@ class TaskModelWait:
         # Auto account, so its catalog choosing the same account again proves nothing.
         unproven = str(route.get("credentialProfileId") or "") if (
             reason == "quota" and not account_intent and getattr(error, "status_code", 0)
-            and getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "settled"
+            and getattr(capture, "state", None) == "settled"
             and not (problem_context.get("resetsAt") or problem_context.get("retryAfterMs"))) else ""
         row["_unproven_account"] = unproven
         with self.lock:
@@ -1223,7 +1227,6 @@ class TaskModelWait:
             try:
                 retire_model_consumers(self.canonical_root, self.task_id, {old: self.attempt})
             except Exception:
-                import logging
                 logging.getLogger(__name__).warning("Abandoned model consumer retirement owed for %s",
                                                     self.task_id, exc_info=True)
                 _owe_consumer_retirement(self.canonical_root, self.task_id, {old: self.attempt})
@@ -1248,7 +1251,6 @@ class TaskModelWait:
         try:
             retire_model_consumers(self.canonical_root, self.task_id, {self.answer_consumer_id: self.attempt})
         except Exception:
-            import logging
             logging.getLogger(__name__).warning("Model consumer retirement owed for %s", self.task_id,
                                                 exc_info=True)
             # The receiver IS closed on a live host: this process owes that positive
@@ -1273,7 +1275,6 @@ def _owe_consumer_retirement(root: Any, task_id: str, consumers: dict[str, int])
         except ValueError as exc:
             if type(exc.__cause__) is not LookupError:  # only "the task's row is gone" is done
                 raise
-            import logging
             logging.getLogger(__name__).warning("Owed receiver retirement dropped: task %s is gone", task_id)
     custody_owed.owe(("consumers", str(root), str(task_id), tuple(sorted(consumers))), write,
                      label=f"consumers:{task_id}")
@@ -1377,7 +1378,6 @@ def owner_awaits_current_call() -> bool:
     task = getattr(_CURRENT.get(), "task", None)
     if not isinstance(task, dict) or not task.get("_is_direct_chat"):
         return False
-    from ouroboros.usage_accounting import current_usage_scope
     from supervisor.active_activity import reply_expected
 
     return getattr(current_usage_scope(), "category", "") not in _AFTER_THE_REPLY and reply_expected(task)

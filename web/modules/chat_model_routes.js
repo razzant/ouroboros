@@ -498,17 +498,22 @@ export function describeRoute(index, raw, { tier } = {}) {
     // read from whatever the index holds; an API source keeps its connection's own label.
     const presented = lane === 'subscription' ? sourcePresentation(id.slice(SUBSCRIPTION.length), index?.modelSources)
         : lane === 'remote' && !own?.label ? sourcePresentation(remoteParts(id).sub, []) : null;  // an engine's own source word
-    // A named compatible key's previous document cannot say it is missing or off while its plan is being verified.
-    const keysKnown = Array.isArray(index?.connections) && (!settingsPlanSource(id) || index.connectionPlansKnown);
+    const namedCompatible = settingsPlanSource(id);
+    const keysKnown = Array.isArray(index?.connections) && (!namedCompatible || index.connectionPlansKnown);
     // Settings' own decision (model_roles.js keyNote): a source no enabled key holding its credential serves.
     const cannotSend = lane === 'api' && keysKnown
         && !index.connections.some((entry) => entry.id === id && entry.enabled && entry.configured);
+    // Only an exact, explicitly disabled entry can keep its earlier warning. An omission from an unconfirmed
+    // document tells nothing; the warning describes the last observation, without deciding current availability.
+    const lastOff = !keysKnown && namedCompatible
+        && index?.connections?.some((entry) => entry.id === id && entry.enabled === false);
     const base = lane === 'local' ? 'Local' : presented ? presented.label
         : own?.label || apiBareLabel(id, {}, index?.connections || []);
     // An engine's source is its own source's word (`Codex`) with the engine beside it, never a key that cannot send.
     const remote = lane === 'remote' ? remoteParts(id) : null;
     // Details and the capsule use sourceLabel alone. The list translates the plan separately. Both keep key status.
-    const bareLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})` : base;
+    const bareLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})`
+        : lastOff ? fmt('{source} (last seen off)', { source: base }) : base;
     const sourceLabel = payment ? `${bareLabel} · ${payment}` : bareLabel;
     const window = windowWords(listed?.window);
     // A catalog figure is Standard's: a context on another tier is told neither its price, nor the condition its

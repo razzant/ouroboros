@@ -3007,10 +3007,13 @@ test('the wizard\'s flat OpenAI key: a key typed where none was starts on Respon
 
 test('a key saved, turned off or removed names the rows that still point at a key which cannot send; none, nothing is added', () => {
     const references = [{ setting: 'OUROBOROS_MODEL_LIGHT', route: 'openai@work::gpt-light', connection: 'openai@work' },
-        { setting: 'OUROBOROS_MODEL_FALLBACKS', entry: '2', route: 'anthropic::claude-a', connection: 'anthropic' }];
+        { setting: 'OUROBOROS_MODEL_FALLBACKS', entry: '2', route: 'anthropic::claude-a', connection: 'anthropic' },
+        { setting: 'OUROBOROS_MAIN_CHAT_MODEL', route: 'openai@work::gpt-chat', connection: 'openai@work' },
+        { setting: 'OUROBOROS_MODEL_SAFETY_RECHECK', route: 'openai@work::gpt-check', connection: 'openai@work' }];
     const saved = { state: 'saved', effect: 'next_call', withheld: 'structure', message: '', code: '', references };
     assert.deepEqual(referencesLine(saved), { tone: 'warn',
-        text: 'Still naming a key that was removed or turned off, so they cannot send: Light (OpenAI · work), Fallback 2 (Anthropic)' });
+        text: 'Still naming a key that was removed or turned off, so they cannot send: '
+            + 'Light (OpenAI · work), Fallback 2 (Anthropic), Main chat (OpenAI · work), Second check (OpenAI · work)' });
     assert.match(editorLine(saved).text, /^Saved.*Still naming a key that was removed or turned off, so they cannot send: Light \(OpenAI · work\)/);
     // The read's keys give a key its own label.
     assert.match(referencesLine(saved, [{ id: 'openai@work', label: 'Work account' }]).text, /Light \(Work account\)/);

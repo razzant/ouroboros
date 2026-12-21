@@ -2,10 +2,10 @@
 the effort, temperature and reasoning rules both Kimi profiles follow (``kimi_payg`` names the Open Platform's IDs).
 
 Kimi's Hermes guide (https://www.kimi.com/code/docs/en/third-party-tools/hermes.html,
-read 2026-12-09, docs only) names the Chat Completions endpoint and low/high/max
-effort values; K3.1 Pro requires thinking. Its Community Guidelines require honest
-client identity. Recheck against the first live tool exchange, especially empty
-reasoning echo and schema dialect; no compatibility with the paid token API is implied.
+read 2026-12-09) names the membership Chat endpoint. Its Community Guidelines require
+honest client identity. Model rules come from the two plans' references below and in
+``kimi_payg``. Both were checked offline; recheck empty reasoning echo and the tool
+schema dialect on each plan's first live exchange.
 """
 from __future__ import annotations
 

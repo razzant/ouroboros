@@ -9,7 +9,9 @@ key's Plan switches its address, words and key field in place, and a saved key k
 from __future__ import annotations
 
 import json
+import os
 import re
+from pathlib import Path
 
 import pytest
 
@@ -247,11 +249,19 @@ def test_kimi_code_door_to_a_named_subscription_and_main(qwen_ui, monkeypatch):
     assert ui["sends"] == []
     choice.roles.capture(page, "kimi-code-saved-key-works")
     settings = open_settings(page, "models")
-    expect(settings.locator('.models-main-meta')).to_contain_text('membership key')
+    main_meta = settings.locator('.models-main-meta')
+    expect(main_meta).to_be_visible()
+    expect(main_meta).to_contain_text('membership key')
     expect(settings).not_to_contain_text("personal interactive")  # the one notice stands on the key's card
     assert all(choice._disk(ui)[f'OUROBOROS_MODEL_{role}'] == 'openrouter::test/explicit'
                for role in ('LIGHT', 'VISION', 'CONSCIOUSNESS'))
-    choice.roles.capture(page, "kimi-code-main")
+    # Attached text and a laid-out box can both precede the first paint of the arriving pane (opacity: 0).
+    expect(settings).not_to_have_attribute("data-settings-arrive", re.compile(r".+"))
+    expect(settings).to_have_css("opacity", "1")
+    if root := os.environ.get("OUROBOROS_UI_EVIDENCE_DIR"):
+        frame = Path(root) / "kimi-code-main.png"
+        frame.parent.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=frame)
     # A composer-only membership choice answers that chat alone: Settings › Models keeps Main and its roles, with no warning.
     choice._seed(ui, {**choice._disk(ui), 'OUROBOROS_MODEL': 'openrouter::test/global',
                       'OUROBOROS_MAIN_CHAT_MODEL': f'{kimi_source}::k3.1-pro'})
