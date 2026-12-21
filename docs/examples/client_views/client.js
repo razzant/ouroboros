@@ -1,7 +1,23 @@
 const status = document.querySelector('#connection');
 const send = document.querySelector('#send');
 const reconnect = document.querySelector('#reconnect');
+const instanceLabel = document.querySelector('#instance-label');
 let socket;
+let labelRead = false;
+
+// Read the operator's optional label once per document (GET /api/ui/config, CLIENT_CONTRACT §2).
+// Chat never waits for this read. An older core, an absent or blank label, or a failed read leaves the default.
+async function showInstanceLabel() {
+    if (labelRead) return;
+    labelRead = true;
+    try {
+        const response = await fetch('/api/ui/config', {cache: 'no-store'});
+        if (!response.ok) return;
+        const label = (await response.json())?.INSTANCE_LABEL;
+        // Set as text, so markup characters in the operator's string show as they are.
+        if (typeof label === 'string' && label.trim()) instanceLabel.textContent = label;
+    } catch { /* the label is optional */ }
+}
 
 async function connect() {
     reconnect.hidden = true;
@@ -18,6 +34,7 @@ async function connect() {
             location.assign('/onboarding');
             return;
         }
+        showInstanceLabel();
         const state = await fetch('/api/state', {cache: 'no-store'});
         if (!state.ok) throw new Error(`State read returned HTTP ${state.status}`);
         document.body.dataset.servedUi = (await state.json()).served_ui?.source || 'unknown';

@@ -2359,6 +2359,61 @@ def test_ui_smoke_docker_mode_loads_health():
         subprocess.run(["docker", "stop", cid], capture_output=True, text=True, timeout=30)
 
 
+def _docker(*args: str) -> str:
+    """One Docker CLI call: any failure fails the test, and stderr stays in pytest's capture."""
+    run = subprocess.run(["docker", *args], stdout=subprocess.PIPE, text=True, timeout=120, check=True)
+    return run.stdout.strip()
+
+
+def _get(url: str) -> tuple[int, str, bytes]:
+    with urllib.request.urlopen(url, timeout=10) as resp:  # noqa: S310 - a container this test started
+        return resp.status, resp.headers.get("Cache-Control", ""), resp.read()
+
+
+@pytest.mark.ui_browser_docker
+def test_ui_smoke_docker_public_ui_config_on_one_readonly_ui_dir(tmp_path):
+    """The image CI built, run twice by its ID over one read-only UI directory: GET /api/ui/config is the exact map
+    of the OUROBOROS_UI_PUBLIC_ variables (prefix stripped) in launch 1 and {} in launch 2. Only a missing opt-in
+    skips. A failure shows booleans, ids and paths, never container logs, response bodies or the served config.
+    `-k public_ui_config` selects this test alone."""
+    if os.environ.get("OUROBOROS_RUN_DOCKER_UI_SMOKE") != "1":
+        pytest.skip("set OUROBOROS_RUN_DOCKER_UI_SMOKE=1 to run Docker UI smoke")
+    ref = os.environ.get("OUROBOROS_DOCKER_UI_IMAGE", "ouroboros-web:test")
+    image = _docker("image", "inspect", "--format", "{{.Id}}", ref)  # resolved once: both launches run this ID
+    target = "/ouroboros-ui"
+    ui = tmp_path / "ui"  # a dedicated folder, the only thing mounted
+    ui.mkdir()
+    served = {"/": b"<!doctype html><title>ui-config-probe</title>\n", "/static/probe.js": b"// ui-config-probe\n"}
+    (ui / "index.html").write_bytes(served["/"])
+    (ui / "probe.js").write_bytes(served["/static/probe.js"])
+    label = "Docker smoke \u00b7 007"
+    treated = {"OUROBOROS_UI_PUBLIC_INSTANCE_LABEL": label, "OUROBOROS_UI_PUBLIC_RING": "007"}
+    # Names near the prefix, set in both launches, must stay out of the config.
+    decoys = {"OUROBOROS_UI_PUBLICX_DECOY": "decoy", "X_OUROBOROS_UI_PUBLIC_DECOY": "decoy"}
+    for public, expected in [(treated, {"INSTANCE_LABEL": label, "RING": "007"}), ({}, {})]:
+        env = {"OUROBOROS_UI_DIR": target, **decoys, **public}
+        flags = [arg for name, value in env.items() for arg in ("-e", f"{name}={value}")]
+        spec = f"type=bind,source={ui},target={target},readonly"
+        cid = _docker("create", "--pull=never", "-p", "127.0.0.1::8765", "--mount", spec, *flags, image)
+        try:  # created before it starts, so the finally removes it even when the start fails
+            _docker("start", cid)
+            fields = "{{.Image}}\n{{json .Mounts}}\n{{json .NetworkSettings.Ports}}"
+            seen, mounts, ports = _docker("inspect", "--type", "container", "--format", fields, cid).split("\n")
+            bound = [(m["Type"], m["Source"], m["RW"]) for m in json.loads(mounts) if m["Destination"] == target]
+            assert (seen, bound) == (image, [("bind", str(ui), False)]), "image or read-only mount differs"
+            url = "http://127.0.0.1:" + json.loads(ports)["8765/tcp"][0]["HostPort"]
+            _wait_health(url, timeout_sec=60)
+            readonly = f"import os, sys; sys.exit(not os.statvfs({target!r}).f_flag & os.ST_RDONLY)"
+            _docker("exec", cid, "python", "-c", readonly)  # the kernel's own flag; nothing is written
+            for path, want in served.items():
+                status, _, body = _get(url + path)
+                assert (status, body == want) == (200, True), f"{path} is not the mounted file's bytes"
+            status, cache, body = _get(url + "/api/ui/config")
+            assert (status, "no-store" in cache, json.loads(body) == expected) == (200, True, True), "wrong config"
+        finally:
+            _docker("rm", "-f", cid)
+
+
 @pytest.mark.ui_browser
 @pytest.mark.parametrize("browser_engine", ["chromium", "webkit"])
 def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
