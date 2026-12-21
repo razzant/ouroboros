@@ -808,14 +808,20 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     return blockers
 
 
+def _cold_blocker_text(blockers, *, gaps=False) -> str:
+    detail = "; ".join(f"{b['kind']} {b.get('run_id') or b.get('name') or b.get('pid') or b.get('detail') or ''}"
+                       for b in blockers)
+    if gaps:
+        return detail
+    if any(b["kind"] in {"process_exit_unconfirmed", "process_custody_unreadable"} for b in blockers):
+        return detail + ". Sleep warm or wait for exit confirmation"
+    return detail + ". Sleep warm, wait for them, or stop them first"
+
+
 class ColdSleepBlocked(ValueError):
     def __init__(self, blockers):
         self.blockers = blockers
-        super().__init__("a cold sleep would leave this task's own work unwatched: "
-                         + "; ".join(f"{b['kind']} "
-                                     f"{b.get('run_id') or b.get('name') or b.get('pid') or b.get('detail') or ''}"
-                                     for b in blockers)
-                         + " — sleep warm, wait for them, or stop them first")
+        super().__init__("a cold sleep would leave this task's own work unwatched: " + _cold_blocker_text(blockers))
 
 
 def _named_rows(ctx: Any, chosen: Dict[str, Any]) -> tuple:
@@ -1231,9 +1237,7 @@ def enter_cold_sleep(limit_ctx: Any) -> None:
             ctx._owner_wait_requested, ctx._owner_wait_deadline_at = "", ""
         ctx._model_sleep = None
         limit_ctx.messages.append({"role": "user", "content": (
-            "[SYSTEM NOTICE]\nYour cold sleep was not taken: " + ("" if gaps else "this task still runs ")
-            + "; ".join(f"{b['kind']} {b.get('run_id') or b.get('name') or b.get('detail') or ''}" for b in blockers)
-            + ("." if gaps else ". Sleep warm, wait for it, or stop it first."))})
+            "[SYSTEM NOTICE]\nYour cold sleep was not taken: " + _cold_blocker_text(blockers, gaps=gaps) + ".")})
         return
     if withdraw_for_new_holds(ctx, limit_ctx.messages):
         return  # a newly seen hold reaches the mind before the park

@@ -176,8 +176,28 @@ def test_relative_writer_address_needs_a_known_base(tmp_path, monkeypatch):
     assert gaps
 
 
-def test_cold_sleep_names_the_unconfirmed_pid():
-    from ouroboros.model_sleep import ColdSleepBlocked
+@pytest.mark.parametrize("state,kind", [("unknown", "process_exit_unconfirmed"),
+                                        ("unreadable", "process_custody_unreadable")])
+def test_cold_sleep_names_the_unconfirmed_pid(monkeypatch, state, kind):
+    from types import SimpleNamespace
 
-    blocker = lc.unconfirmed_process_blocker({"pid": PID, "purpose": "memory_view"}, "unknown")
-    assert f"process_exit_unconfirmed {PID}" in str(ColdSleepBlocked([blocker]))
+    from ouroboros import budget_pause, model_sleep
+
+    blocker = lc.unconfirmed_process_blocker({"pid": PID, "purpose": "memory_view"}, state)
+    monkeypatch.setattr(model_sleep, "cold_blockers", lambda *a, **kw: [blocker])
+    monkeypatch.setattr(budget_pause, "request_pause", lambda *a, **kw: pytest.fail("blocked sleep parked"))
+    ctx = SimpleNamespace(_model_sleep={"sleep_id": "s1", "mode": model_sleep.MODE_COLD},
+                          _owner_wait_requested="sleep:s1", _owner_wait_deadline_at="later")
+    limit = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx), messages=[])
+    model_sleep.enter_cold_sleep(limit)
+
+    assert ctx._model_sleep is None
+    assert ctx._owner_wait_requested == ctx._owner_wait_deadline_at == ""
+    assert limit.messages == [{
+        "role": "user",
+        "content": "[SYSTEM NOTICE]\nYour cold sleep was not taken: "
+                   f"{kind} {PID}. Sleep warm or wait for exit confirmation.",
+    }]
+
+    early = str(model_sleep.ColdSleepBlocked([blocker]))
+    assert early.endswith(f"{kind} {PID}. Sleep warm or wait for exit confirmation")
