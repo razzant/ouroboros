@@ -1489,12 +1489,11 @@ preference when it opens and on every reconnect; there is no file watcher.
 - **A narrow chat column gives every bubble its full width.** A column of
   620px or less — a phone or a narrow Project panel alike — drops the
   wide-screen gutters; the column, not the viewport, decides.
-- **A wide room reads in one column.** Where a room is wider than its reading
-  column (`--room-reading-width`) and the ordinary insets, the column stands
-  centred in it: the bar's contents, the conversation and the composer share
-  its edges — Ouroboros starts at one edge, the owner's message ends at the
-  other — while the feed still scrolls across the whole room and the room's
-  edges span it. A narrower room keeps the ordinary inset.
+- **A wide room reads in one column.** Centre the conversation and composer
+  together up to `--room-reading-width`: Ouroboros starts at one edge, the
+  owner's message ends at the other. The feed scrolls across the whole room.
+  Its soft edges span it too. Place both groups of capsules at the edges of
+  the room, with the ordinary insets and native window clearances.
 - **Task summaries outrank Details.** Activity: `--type-body`; collapsed rows:
   `--type-meta`/`--text-secondary`; expanded: `--type-body`/`--text-primary`.
   Details never exceed summary size; inline labels stay semibold at row size.
@@ -1731,7 +1730,7 @@ no card speaks for it. The title
 ellipsizes first, and a new word never moves a neighbour or resizes the bar.
 Pressing the status, or ↓/↑ on it, opens that
 room's work and only that room's as one floating list under the bar's capsules, the same in every
-room (an opaque sheet of its own from the status capsule to the bar's last control): one row per work, the owner's unconfirmed sends, and unfinished cards an
+room (an opaque sheet starting at the status, up to the last control or one reading column, whichever is narrower): one row per work, the owner's unconfirmed sends, and unfinished cards an
 incomplete read has not confirmed (shown unknown, without controls). A Project
 with nothing else keeps its latest represented root card. Every room's list ends with `Room commands` (§10), so its
 status opens it even when nothing is listed, and the list then says `Nothing running or queued.` above them, but only
@@ -2403,7 +2402,7 @@ Room closure, Escape, Back and Panic close the sheet (`message_share.js`).
 
 Cmd+F on a Mac (Ctrl+F stays the field's), Ctrl+F elsewhere, searches the saved messages of the room in front: Main, or
 the Project over it; elsewhere, and in a dialog or menu, the key stays the page's. A finger opens it from "+" → Search
-this chat, or from `Search this chat` in the room's list, whose status then takes the focus back. One sheet floats under the room's bar at its trailing edge, the column's edge in a wide room (the bar's
+this chat, or from `Search this chat` in the room's list, whose status then takes the focus back. One sheet floats under the room's bar at the column's trailing edge (the bar's
 width on a phone), in the menus' material: the field with its count, ↑ newer, ↓ older and ×, then the matches newest
 first, each its author, time and a
 snippet with the words in the crimson word. Its corner is the composer field's sheet radius: half its height around the
@@ -3861,9 +3860,9 @@ desk with a mouse or a trackpad keeps the panel beside Main.
 
 ### Resizing
 
-A handle drag writes only the dragged box's width, once per
-displayed frame; the sidebar's column, the dimmed room and the panel's edge
-follow that box by layout, and the width is stored once, when the drag ends.
+A drag writes the box's width once per frame. The column, dimmed room and
+panel follow by layout; a docked RTL Project bar clears the Mac lights
+throughout. Release stores the width once.
 While a feed's width keeps moving (a drag, a live window resize), the rows far
 from the screen keep the size they were last laid out at and only the rows near
 it are laid out again; once the width holds, every row is laid out at the new
@@ -4072,7 +4071,7 @@ narrow row keeps the round arrow, as do a level's Back, a move inside one place 
 column replaces the leading picture. A model role names its destination (Consciousness model), distinct from its
 return. Docked, a place the rail names by a glyph alone says its name: Circles and Widgets at the band's start, the
 Dashboard over its list; Files keeps its location, Settings its search.
-Tabs or Files' location lead its band, actions end it, at one height and shape. Controls share the content's leading inset, centred in native chrome or
+Tabs or Files' location lead its band, actions end it, at one height and shape. Outside chat, controls share the content's leading inset, centred in native chrome or
 18px below a browser's top. Rails use the shared fade;
 location reveals its folder without widening the rail. Section headings follow
 “A section with pages”; a Project shows its name.
