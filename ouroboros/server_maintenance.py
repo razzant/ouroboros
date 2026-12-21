@@ -881,8 +881,8 @@ def _prune_worktrees(stop_event: Any = None) -> None:
         holds = maintenance_jobs.Holds()
         for path, reason in sorted(reasons.items()):
             holds.note(reason, path)
-        maintenance_jobs.record_pass(DATA_DIR, "copy_retirement", {**maintenance_jobs.pass_report(report["removed"], holds),
-                                                                   "kept": report["kept"]}, event="subagent_worktree_prune")
+        maintenance_jobs.record_pass(DATA_DIR, "copy_retirement", {**maintenance_jobs.pass_report(report.pop("removed"), holds),
+                                                                   **report}, event="subagent_worktree_prune")  # kept; partial or rested
     except Exception as exc:
         _retirer_threw("copy_retirement", "Subagent worktree prune failed", exc)
 

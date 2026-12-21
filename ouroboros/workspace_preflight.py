@@ -443,7 +443,7 @@ def release_finished_scratch(data_root: Any, live: Any, *, stop: Any = None) -> 
     hold with its reason and since when (``holds``: ``session_scratch.task_hold`` and ``parent_hold`` words,
     ``seat_open``, ``owner_keep``, ``busy``, ``task_not_terminal``, ``kept_service_capture_owed``: a kept
     service's declared outputs in this scratch still owe their capture, read once for the pass); a busy
-    custody lock or a failed step keeps it for the next pass. Links and junctions are never followed."""
+    custody lock or a failed step keeps it for the next pass. Links and junctions are never followed. A stopped pass reports ``partial`` or ``rested``."""
     from ouroboros.body_candidate import _recorded_terminal
     from ouroboros.owner_keep import gate
     from ouroboros.payload_release import recover
@@ -488,8 +488,8 @@ def release_finished_scratch(data_root: Any, live: Any, *, stop: Any = None) -> 
         return None
 
     for folder in folders:
-        if stop is not None and stop():
-            break
+        if stop is not None and stop():  # between tasks: the rest is still held, so the row's holds stand (``record_pass``)
+            return {**report, "holds": aggregate_holds(held), **({"partial": True} if report["released"] or report["errors"] else {"rested": True})}
         task_id = folder.name
         try:
             validate_task_id(task_id)

@@ -287,6 +287,81 @@ def test_copy_retirement_releases_a_finished_copy_and_holds_a_live_one(tmp_path,
     assert record_pass(root, "copy_retirement", maintenance_jobs.pass_report(0, holds)) is None
 
 
+def _own_generation_only(monkeypatch) -> None:
+    """Only a pass's own token closes it here (another test's stop of the process does not)."""
+    monkeypatch.setattr(server_maintenance, "_stop_requested", lambda stop_event=None: stop_event is not None and stop_event.is_set())
+
+
+def _events(root: pathlib.Path, kind: str) -> List[Dict]:
+    path = root / "logs" / "events.jsonl"
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+    return [row for row in rows if row["type"] == kind]
+
+
+def test_a_stopped_copy_retirement_pass_keeps_its_rows_holds_and_records_only_what_it_released(tmp_path, monkeypatch):
+    """A generation closed mid-walk ends the pass between copies. What it did not reach is still held: the job row keeps
+    its holds and their ``since``; a release made before the stop is recorded; a pass stopped before it released
+    anything writes nothing, no row and no event after its generation closed. A pass that is not stopped records as
+    before."""
+    import threading
+
+    from tests.test_store import document
+    from tests.test_storage_free import _init_repo
+
+    root, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(wtroot))
+    root.mkdir()
+    store_import.ensure_current_store(root)
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", root)
+    monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda task_id: task_id.startswith("z-live"))
+    _own_generation_only(monkeypatch)
+
+    def copy(task: str) -> pathlib.Path:
+        path = trees.provision_worktree(repo_dir=repo, task_id=task, worktree_root=wtroot, data_dir=root).path
+        seed_result(root, task, document(task, "completed"))
+        trees._update_record(path, lambda row: {**row, "created_at": 1.0}, root, op="test")  # past any retention term
+        return pathlib.Path(path)
+
+    def row() -> Dict:
+        return maintenance_jobs.job(root, "copy_retirement")
+
+    live = [copy("z-live-1"), copy("z-live-2")]
+    server_maintenance._prune_worktrees(threading.Event())
+    whole = row()
+    assert (whole["released"], whole["held"], [(hold["class"], hold["count"]) for hold in whole["holds"]]) == (
+        0, 2, [("not_proven_over", 2)]) and len(_events(root, "subagent_worktree_prune")) == 1
+
+    closed = threading.Event()
+    closed.set()
+    server_maintenance._prune_worktrees(closed)
+    assert row() == whole and len(_events(root, "subagent_worktree_prune")) == 1, "stopped before its first copy: nothing written"
+
+    class ClosesAfterOneCopy:
+        asked = 0
+
+        def is_set(self) -> bool:
+            self.asked += 1
+            return self.asked > 1
+
+    server_maintenance._prune_worktrees(ClosesAfterOneCopy())
+    assert row() == whole and len(_events(root, "subagent_worktree_prune")) == 1, "one of two held copies judged: both still held"
+
+    first, second = copy("a-done-1"), copy("a-done-2")
+    closing, remove = threading.Event(), trees._force_rmtree
+    monkeypatch.setattr(trees, "_force_rmtree", lambda path: (remove(path), closing.set())[0])
+    server_maintenance._prune_worktrees(closing)
+    assert closing.is_set() and not first.exists() and second.is_dir() and all(path.is_dir() for path in live)
+    stopped = row()
+    assert stopped["released"] == 1 and len(_events(root, "subagent_worktree_prune")) == 2, "the release before the stop is recorded"
+    assert (stopped["held"], stopped["holds"]) == (2, whole["holds"]), "the copies it did not reach are still held, since when they were"
+
+    monkeypatch.setattr(trees, "_force_rmtree", remove)
+    server_maintenance._prune_worktrees(threading.Event())
+    assert not second.exists() and (row()["released"], row()["held"], row()["holds"]) == (1, 2, whole["holds"])
+
+
 # ---- review checkouts --------------------------------------------------------------------------------------------
 
 @witness("ouroboros.review_checking_prune.prune_review_checkouts")
@@ -360,6 +435,47 @@ def test_session_scratch_release_releases_a_finished_tasks_scratch_and_holds_a_l
     second = release_finished_scratch(data, _probe("task-live"))
     assert second["released"] == [] and second["holds"] == report["holds"]
     assert record_pass(data, "session_scratch_release", second, event="session_scratch_release") is None
+
+
+def test_a_stopped_scratch_release_pass_keeps_its_rows_holds_and_records_only_what_it_released(tmp_path, monkeypatch):
+    """The same law for the scratch release: stopped between tasks, its row keeps the holds it did not reach and their
+    ``since``, records a release made before the stop, and writes nothing when it released nothing."""
+    import threading
+
+    from ouroboros import workspace_preflight
+    from tests.test_session_scratch_release import _record, _started
+
+    data, _ = _started(tmp_path, task_id="task-z-live")
+    store_import.ensure_current_store(data)
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
+    monkeypatch.setattr("supervisor.queue.task_settlement_liveness", _probe("task-z-live"))
+    _own_generation_only(monkeypatch)
+
+    def row() -> Dict:
+        return maintenance_jobs.job(data, "session_scratch_release")
+
+    server_maintenance._release_finished_scratch(threading.Event())
+    whole = row()
+    assert (whole["released"], whole["held"], len(whole["holds"])) == (0, 1, 1) and len(_events(data, "session_scratch_release")) == 1
+
+    closed = threading.Event()
+    closed.set()
+    server_maintenance._release_finished_scratch(closed)
+    assert row() == whole and len(_events(data, "session_scratch_release")) == 1, "stopped before its first task: nothing written"
+
+    _started(tmp_path, task_id="task-a-done", key="snap-2")
+    _started(tmp_path, task_id="task-b-done", key="snap-3")
+    closing, retire = threading.Event(), workspace_preflight._retire_record
+    monkeypatch.setattr(workspace_preflight, "_retire_record", lambda *args, **kwargs: (retire(*args, **kwargs), closing.set())[0])
+    server_maintenance._release_finished_scratch(closing)
+    assert closing.is_set() and not _record(data, "task-a-done", "snap-2").exists() and _record(data, "task-b-done", "snap-3").is_file()
+    stopped = row()
+    assert stopped["released"] == 1 and len(_events(data, "session_scratch_release")) == 2, "the release before the stop is recorded"
+    assert (stopped["held"], stopped["holds"]) == (1, whole["holds"]), "the task it did not reach still holds its scratch, since when it did"
+
+    monkeypatch.setattr(workspace_preflight, "_retire_record", retire)
+    server_maintenance._release_finished_scratch(threading.Event())
+    assert not _record(data, "task-b-done", "snap-3").exists() and (row()["released"], row()["held"], row()["holds"]) == (1, 1, whole["holds"])
 
 
 # ---- engine program copies --------------------------------------------------------------------------------------

@@ -1504,6 +1504,7 @@ def prune_orphans(
     untouched. ``only_rows`` (path -> the record previewed) names exact objects: one whose record changed stays.
     Recheck under the record lock. Retry a surviving checkout (first failure stamp and pin kept) only in a new process
     or at a new directory identity. ``reasons`` maps paths to named refusals; the caller rechecks any unnamed hold.
+    A stopped pass adds ``partial`` (it removed a copy) or ``rested`` to its report: what it did not reach is still held.
     """
     reasons = {} if reasons is None else reasons
     retention = retention_days if retention_days is not None else get_gc_retention_days()
@@ -1543,10 +1544,11 @@ def prune_orphans(
         return None
 
     members: Dict[str, str] = {}  # each parent line's one judgment in this pass (``session_scratch.line_hold``)
-    removed = 0
+    removed, cut = 0, {}
     for preview in selected:
-        if stop is not None and stop():
-            break  # Stop or restart: the next pass goes on
+        if stop is not None and stop():  # Stop or restart: the next pass goes on, and this one says it judged a part
+            cut = {"partial": True} if removed else {"rested": True}
+            break
         path, released = str(preview.get("path") or ""), ()
         try:
             with _record_lock(path, data_dir, op="prune", task_id=str(preview.get("task_id") or "")):
@@ -1580,7 +1582,7 @@ def prune_orphans(
                                              reasons=reasons, verdict=verdict))
         except (WorktreeOpsLockBusy, SubagentWorktreeRegistryCorrupt) as exc:  # at either look; the next pass decides
             reasons[path] = "record_busy" if isinstance(exc, WorktreeOpsLockBusy) else "record_unreadable"
-    return {"removed": removed, "kept": len(_records(data_dir, op="prune_orphans"))}
+    return {"removed": removed, "kept": len(_records(data_dir, op="prune_orphans")), **cut}
 
 
 def list_worktrees(data_dir: Optional[Any] = None) -> List[Dict[str, Any]]:
