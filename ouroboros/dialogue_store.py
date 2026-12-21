@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Op
 
 from ouroboros import room_messages, shared_values, store, store_empty, store_timing
 from ouroboros.dialogue_read_budget import ReadBudget, within_bytes
+from ouroboros.dialogue_retry import append_progress, append_quietly  # noqa: F401 -- progress/best-effort writer API
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
 from ouroboros.store_capture import can_split_capture, capture
@@ -191,15 +192,18 @@ def body_text(record: Any) -> str:
 
 
 def _typed(exc: sqlite3.Error) -> StoreError:
+    """Keep the store's timing marks and rollback evidence when typing a SQLite error."""
     if isinstance(exc, sqlite3.OperationalError) and store.busy(exc):
-        error = StoreBusy(f"dialogue store busy: {exc}{store_timing.busy_note(exc)}", reason="contention")
-        if hasattr(exc, "rollback_confirmed"):
-            error.rollback_confirmed = exc.rollback_confirmed
-        return error
-    if isinstance(exc, sqlite3.DatabaseError) and not isinstance(
+        error: StoreError = StoreBusy(f"dialogue store busy: {exc}{store_timing.busy_note(exc)}", reason="contention")
+    elif isinstance(exc, sqlite3.DatabaseError) and not isinstance(
             exc, (sqlite3.OperationalError, sqlite3.IntegrityError, sqlite3.ProgrammingError)):
-        return StoreLost(f"dialogue store unreadable: {exc}")
-    return StoreError(f"dialogue store unavailable: {exc}")
+        error = StoreLost(f"dialogue store unreadable: {exc}")
+    else:
+        error = StoreError(f"dialogue store unavailable: {exc}")
+    for key in ("store_phase", "store_elapsed_sec", "store_busy_timeout_sec", "rollback_confirmed"):
+        if hasattr(exc, key):
+            setattr(error, key, getattr(exc, key))
+    return error
 
 
 def probed_tier(root: Any) -> str:
@@ -342,29 +346,34 @@ def ensure(root: Any) -> pathlib.Path:
 @contextlib.contextmanager
 def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
                 existing_only: bool = False, strict_legacy: bool = False) -> Iterator[sqlite3.Connection]:
-    """Lease the store under its tier's lock. Ordinary access cuts over legacy files and an empty read
-    uses memory. Existing-only access requires the file. Contention raises ``StoreBusy``."""
+    """Lease the store under its tier's lock. Ordinary access cuts over legacy files and an empty read uses memory.
+    Existing-only access requires the file. Contention raises ``StoreBusy``. A refusal before a lease proves no
+    effect from this transaction; after entry only the transaction's own rollback evidence speaks for it."""
     wait_sec = store.bounded_wait(wait_sec)
     root = pathlib.Path(root)
     identity = store.file_identity(path(root))  # one stat: the presence and the file its header's tier is kept for
-    if identity is None:
-        if existing_only:
-            raise StoreLost(f"Existing dialogue store is unavailable: {path(root)}")
-        if write or holds_dialogue_files(root, strict=strict_legacy):
-            ensure(root)
-        else:
-            with store_empty.empty_store(_SCHEMA) as conn, store.transaction(conn, write=False):
-                yield conn
-            return
-    tier = _tier(root, identity)
+    if identity is None and not existing_only and not write and not holds_dialogue_files(root, strict=strict_legacy):
+        with store_empty.empty_store(_SCHEMA) as conn, store.transaction(conn, write=False):
+            yield conn
+        return
     with contextlib.ExitStack() as stack:
-        deadline = None
-        if tier == TIER_NAME:
-            deadline = store.acquisition_deadline(wait_sec)
-            stack.enter_context(store.name_lock(root, LOCK_NAME, timeout_sec=wait_sec))
         try:  # a name-tier lease states its file again, behind the lock it may have waited for
+            if identity is None:
+                if existing_only:
+                    raise StoreLost(f"Existing dialogue store is unavailable: {path(root)}")
+                ensure(root)
+            tier = _tier(root, identity)
+            deadline = store.acquisition_deadline(wait_sec) if tier == TIER_NAME else None
+            if deadline is not None:
+                stack.enter_context(store.name_lock(root, LOCK_NAME, timeout_sec=wait_sec))
             conn = stack.enter_context(store.connection(path(root), tier, wait_sec=wait_sec, opener=_open, _deadline=deadline,
                                                         identity=identity if tier == TIER_ENFORCED else None))
+        except (StoreError, sqlite3.Error) as exc:  # typed with its reason, marked where it met the store
+            error = exc if isinstance(exc, StoreError) else _typed(exc)
+            error.store_phase = "acquire"
+            error.rollback_confirmed = True  # no lease was yielded for this transaction's body
+            raise error from exc.__cause__ if error is exc else exc
+        try:
             with store.transaction(conn, write=write, commit_wait_sec=wait_sec if tier == TIER_ENFORCED else None):
                 yield conn
         except sqlite3.Error as exc:
@@ -569,9 +578,7 @@ def _encoded(value: Any) -> bytes:
 
 def thread_references(conversation: Any) -> List[str]:
     """The digests a conversation names where a stored thread keeps its elements (empty when it is whole)."""
-    found: List[str] = []
-    shared_values.expand(conversation, lambda digest: found.append(digest) or shared_values.token(digest))
-    return found
+    return list(shared_values.expand_order(conversation))
 
 
 def _by_reference(row: Dict[str, Any], body: str) -> Tuple[str, Dict[str, str]]:
@@ -678,7 +685,7 @@ def release_shared_version(root: Any) -> int:
 def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Dict[str, Any]] = None,
            feed: bool = False, wait_sec: float = WAIT_SEC, idempotent: bool = False,
            emit_live: bool = True, also_feed: Iterable[int] = (), room_revisions: bool = False,
-           appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = ()) -> Receipt:
+           appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = (), _placed: Optional[list] = None) -> Receipt:
     """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt; dispatch JSON marks them pending.
     A named Project notice replays only identical text, else ``ProjectNoticeConflict``. Other idempotent writes compare content by
     room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt`` answers as stored.
@@ -769,9 +776,12 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
                              (json.dumps(seq + length), key, json.dumps(seq)))
         conn.execute("UPDATE streams SET next_seq=?, next_ordinal=next_ordinal+1, next_pos=next_pos+? WHERE stream=?",
                      (seq + length, int(counted), stream))
+        receipt = Receipt(stream, seq, row, False, state, length)
+        if _placed is not None:  # before COMMIT: ``append_progress`` reads an unconfirmed one back at this coordinate
+            _placed.append(receipt)
     if stream == "progress" and emit_live:
         _stream_live(row)
-    return Receipt(stream, seq, row, False, state, length)
+    return receipt
 
 
 def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
@@ -805,25 +815,14 @@ def _receipt(conn: sqlite3.Connection, existing: sqlite3.Row) -> Receipt:
                    existing["dispatch"], existing["length"])
 
 
-def append_quietly(root: Any, stream: str, row: Dict[str, Any], **kwargs: Any) -> Optional[Receipt]:
-    """Try once without waiting; retain failures for content-addressed retry.
+def _progress_placement_matches(root: Any, placed: Receipt) -> bool:
+    """Check one proposed coordinate and its whole row from a single existing-store snapshot."""
+    from ouroboros.chat_chain import source_row_id
 
-    Progress reaches the live sink even under contention. Retry never emits it again.
-    Required inbound/terminal writers use ``append`` and never enter this buffer.
-    """
-    from ouroboros import dialogue_retry
-
-    dialogue_retry.before_append()
-    try:
-        with store.acquisition_budget(0):
-            return append(root, stream, row, **kwargs)
-    except (StoreError, OSError, ValueError):
-        if stream == "progress":
-            _stream_live(row)
-        dialogue_retry.retain(root, stream, row, feed=kwargs.get("feed", False), **{
-            key: list(kwargs[key]) if key != "room_revisions" and kwargs[key] is not None else kwargs[key]
-            for key in ("also_feed", "room_revisions", "appearances", "shown_in") if key in kwargs})
-        return None
+    with transaction(root, write=False, existing_only=True) as conn:
+        found = conn.execute(f"{_SELECT} WHERE stream='progress' AND seq=?", (placed.seq,)).fetchone()
+        return found is not None and found["length"] == placed.length and source_row_id(
+            whole_body(conn, body_text(found))) == source_row_id(placed.row)
 
 
 def _stream_live(row: Dict[str, Any]) -> None:
@@ -841,6 +840,26 @@ def _stream_live(row: Dict[str, Any]) -> None:
 
 # --- the dispatch obligation -----------------------------------------------------------------
 
+_NAMED_INBOUND = "stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in'"
+
+
+def _dispatch_update(root: Any, chat_id: Optional[int], client_message_id: str, change: str,
+                     values: tuple, guard: str, *checks: Any, reply: bool = False,
+                     require_id: bool = True) -> tuple[int, Optional[Dict[str, Any]]]:
+    """One indexed mutation of an accepted address; optionally capture only its original Reply, not inline media."""
+    if (require_id and not client_message_id) or not present(root):
+        return 0, None  # no named dispatch exists without its persisted acceptance
+    returning = (" RETURNING json_quote(json_extract(dispatch_input, '$.message.task_metadata.reply_reference'))"
+                 if reply else "")
+    with transaction(root, write=True) as conn:
+        cursor = conn.execute(f"UPDATE dialogue INDEXED BY dialogue_named SET {change} "
+                              f"WHERE {_NAMED_INBOUND} AND {guard}{returning}",
+                              (*values, client_message_id, chat_id, *checks))
+        rows = cursor.fetchall() if reply else ()
+        snapshot = json.loads(rows[0][0]) if len(rows) == 1 else None
+        return cursor.rowcount, snapshot if isinstance(snapshot, dict) else None
+
+
 def dispatch_facts(root: Any, chat_id: Optional[int], client_message_id: str) -> Optional[Dict[str, Any]]:
     """The accepted row's dispatch facts: ``state`` and, once handed over, the ``process`` (the
     custody session that took it) and ``dispatcher``; ``None`` for no row, an imported row or
@@ -848,9 +867,9 @@ def dispatch_facts(root: Any, chat_id: Optional[int], client_message_id: str) ->
     if not client_message_id or not present(root):
         return None
     with transaction(root, write=False) as conn:
-        record = conn.execute(
-            "SELECT dispatch, dispatch_input FROM dialogue INDEXED BY dialogue_named WHERE stream='chat' AND client_message_id=? "
-            "AND chat_id IS ? AND direction='in' ORDER BY seq DESC LIMIT 1", (client_message_id, chat_id)).fetchone()
+        record = conn.execute(f"SELECT dispatch, dispatch_input FROM dialogue INDEXED BY dialogue_named "
+                              f"WHERE {_NAMED_INBOUND} ORDER BY seq DESC LIMIT 1",
+                              (client_message_id, chat_id)).fetchone()
     if record is None or record["dispatch"] is None:
         return None
     recorded = json.loads(record["dispatch_input"] or "{}")
@@ -866,22 +885,11 @@ def dispatch_state(root: Any, chat_id: Optional[int], client_message_id: str) ->
 
 def _move_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, *, states: Tuple[str, ...],
                    process: str, read_reply: bool = False, claim: str = "") -> tuple[bool, Optional[Dict[str, Any]]]:
-    if not client_message_id or not present(root):
-        return False, None
-    # A pending retry takes the original reply snapshot in the same transaction as the claim. Select only the
-    # reference, not the rest of the dispatch input (which can include inline media).
-    returning = (" RETURNING json_quote(json_extract(dispatch_input, '$.message.task_metadata.reply_reference'))"
-                 if read_reply else "")
-    with transaction(root, write=True) as conn:
-        cursor = conn.execute(
-            "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='dispatched', "
-            "dispatch_input=json_patch(coalesce(dispatch_input, '{}'), ?) "
-            "WHERE stream='chat' AND client_message_id=? "
-            f"AND chat_id IS ? AND direction='in' AND dispatch IN ({','.join('?' * len(states))}){returning}",
-            (json.dumps({"process": process, **({"claim": claim} if claim else {})}), client_message_id, chat_id, *states))
-        rows = cursor.fetchall() if read_reply else []
-        reply = json.loads(rows[0][0]) if len(rows) == 1 else None
-        return cursor.rowcount == 1, reply if isinstance(reply, dict) else None
+    claim_facts = {"process": process, **({"claim": claim} if claim else {})}
+    count, reply = _dispatch_update(
+        root, chat_id, client_message_id, "dispatch='dispatched', dispatch_input=json_patch(coalesce(dispatch_input, '{}'), ?)",
+        (json.dumps(claim_facts),), f"dispatch IN ({','.join('?' * len(states))})", *states, reply=read_reply)
+    return count == 1, reply
 
 
 def claim_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, *, process: str = "", claim: str = "") -> bool:
@@ -916,47 +924,35 @@ def defer_dispatch(root: Any, chat_id: int, client_message_id: str, *, dispatche
 
 
 def complete_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, *, delivery: str = "", claim: str = "") -> bool:
-    """The handoff returned (dispatched -> completed; the recorded input shrinks to the dispatcher
-    and the process); a callback that raised after entry leaves ``dispatched``, which is
-    ambiguous and never replayed."""
-    if not client_message_id or not present(root):
-        return False
-    with transaction(root, write=True) as conn:
-        return conn.execute(
-            "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='completed', dispatch_input=json_patch("
-            "json_object('dispatcher', json_extract(dispatch_input, '$.dispatcher'), "
-            "'process', json_extract(dispatch_input, '$.process')), "
-            "json_object('refused', json_extract(dispatch_input, '$.refused'), "
-            "'delivery', coalesce(nullif(?, ''), json_extract(dispatch_input, '$.delivery')), "
-            "'claim', json_extract(dispatch_input, '$.claim'))) "
-            "WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' AND dispatch='dispatched' "
-            "AND (?='' OR json_extract(dispatch_input, '$.claim')=?)",
-            (delivery, client_message_id, chat_id, claim, claim)).rowcount == 1
+    """The handoff returned (dispatched -> completed; the input shrinks to dispatcher and process, with any
+    refusal, delivery and claim). A callback that raised after entry leaves ``dispatched``: ambiguous,
+    never replayed."""
+    return _dispatch_update(
+        root, chat_id, client_message_id, "dispatch='completed', dispatch_input=json_patch("
+        "json_object('dispatcher', json_extract(dispatch_input, '$.dispatcher'), "
+        "'process', json_extract(dispatch_input, '$.process')), "
+        "json_object('refused', json_extract(dispatch_input, '$.refused'), "
+        "'delivery', coalesce(nullif(?, ''), json_extract(dispatch_input, '$.delivery')), "
+        "'claim', json_extract(dispatch_input, '$.claim')))",
+        (delivery,), "dispatch='dispatched' AND (?='' OR json_extract(dispatch_input, '$.claim')=?)", claim, claim)[0] == 1
 
 
 def refuse_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, cause: str) -> bool:
     """The owner router refused the accepted row's message before any work began: its typed end (``cause``, the
     owner-facing sentence its notice said), kept on the row's own dispatch record as ``dispatch_facts``' ``refused``
     (``complete_dispatch`` keeps it), so the named operation answers it after any restart."""
-    if not client_message_id or not cause or not present(root):
+    if not cause:
         return False
-    with transaction(root, write=True) as conn:
-        return conn.execute(
-            "UPDATE dialogue INDEXED BY dialogue_named SET dispatch_input=json_set(coalesce(dispatch_input, '{}'), "
-            "'$.refused', ?) WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' "
-            "AND dispatch IN ('dispatched', 'completed')", (cause, client_message_id, chat_id)).rowcount >= 1
+    return _dispatch_update(root, chat_id, client_message_id,
+                            "dispatch_input=json_set(coalesce(dispatch_input, '{}'), '$.refused', ?)",
+                            (cause,), "dispatch IN ('dispatched', 'completed')")[0] >= 1
 
 
 def abandon_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, reason: str) -> bool:
     """A pending obligation nobody can dispatch (its inputs are gone): the typed outcome."""
-    if not present(root):
-        return False
-    with transaction(root, write=True) as conn:
-        return conn.execute(
-            "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='abandoned', "
-            "dispatch_input=json_set(coalesce(dispatch_input, '{}'), '$.abandoned', ?) "
-            "WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' AND dispatch='pending'",
-            (reason, client_message_id, chat_id)).rowcount == 1
+    return _dispatch_update(root, chat_id, client_message_id,
+                            "dispatch='abandoned', dispatch_input=json_set(coalesce(dispatch_input, '{}'), '$.abandoned', ?)",
+                            (reason,), "dispatch='pending'", require_id=False)[0] == 1
 
 
 def pending_dispatches(root: Any) -> List[Tuple[Row, Dict[str, Any]]]:
@@ -1237,35 +1233,31 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
     if limit is not None:
         tail += f" ORDER BY seq {'DESC' if newest_first else 'ASC'} LIMIT ?"
         bounds += (limit,)
-    tail += ")"
-    for column, listed in values.items() if limit is None or limit > 0 else ():
-        if column == "telegram_inbound_chat":
-            # Older stores use the ordinary inbound index only until the next appearance maintenance pass.
-            index = "dialogue_telegram_inbound" if has_telegram_inbound_index(conn) else "dialogue_inbound"
-            found.update(json.loads(conn.execute(
-                f"SELECT json_group_array(seq) FROM (SELECT seq FROM dialogue INDEXED BY {index} "
-                f"WHERE stream=? AND chat_id IN (SELECT +value FROM json_each(?)) AND {_TELEGRAM_INBOUND}"
-                + tail, (stream, json.dumps(listed), *bounds)).fetchone()[0]))
-            continue
-        select = (f"SELECT json_group_array(seq) FROM (SELECT seq FROM dialogue INDEXED BY {_PROBE_INDEX[column]} "
-                  f"WHERE stream=? AND {column} ")
+        if limit <= 0:
+            return found
+
+    def take(select, *parameters):
+        found.update(json.loads(conn.execute(f"SELECT json_group_array(seq) FROM ({select}{tail})",
+                                            (stream, *parameters, *bounds)).fetchone()[0]))
+
+    for column, listed in values.items():
         if column == "appearance":  # one seek per key of the derived index; absent before its first row
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'").fetchone():
                 source = "room_appearances" + (" JOIN dialogue USING (stream, seq)" if kind is not None else "")
-                found.update(json.loads(conn.execute(
-                    f"SELECT json_group_array(seq) FROM (SELECT DISTINCT seq FROM {source} WHERE stream=? AND key IN "
-                    "(SELECT value FROM json_each(?))" + tail, (stream, json.dumps(listed), *bounds)).fetchone()[0]))
+                take(f"SELECT DISTINCT seq FROM {source} WHERE stream=? AND key IN (SELECT value FROM json_each(?))",
+                     json.dumps(listed))
             continue
+        index, extra = _PROBE_INDEX[column], ""
+        if column == "telegram_inbound_chat":  # older stores use the ordinary inbound index until maintenance
+            index = "dialogue_telegram_inbound" if has_telegram_inbound_index(conn) else "dialogue_inbound"
+            column, extra = "chat_id", f" AND {_TELEGRAM_INBOUND}"
+        seek = f"SELECT seq FROM dialogue INDEXED BY {index} WHERE stream=? AND {column}"
         if None in listed:  # the chat-less rows, through the full room index
-            found.update(json.loads(conn.execute(select + "IS NULL" + tail, (stream, *bounds)).fetchone()[0]))
-        if any(value is not None for value in listed):
-            found.update(json.loads(conn.execute(
-                select + "IN (SELECT +value FROM json_each(?))" + tail,  # unary + keeps the column's affinity
-                (stream, json.dumps([value for value in listed if value is not None]), *bounds)).fetchone()[0]))
-    if seqs and (limit is None or limit > 0):
-        found.update(json.loads(conn.execute(
-            "SELECT json_group_array(seq) FROM (SELECT seq FROM dialogue WHERE stream=? AND seq IN "
-            "(SELECT value FROM json_each(?))" + tail, (stream, json.dumps(list(seqs)), *bounds)).fetchone()[0]))
+            take(seek + " IS NULL")
+        if nonnull := [value for value in listed if value is not None]:
+            take(seek + " IN (SELECT +value FROM json_each(?))" + extra, json.dumps(nonnull))  # column affinity
+    if seqs:
+        take("SELECT seq FROM dialogue WHERE stream=? AND seq IN (SELECT value FROM json_each(?))", json.dumps(list(seqs)))
     return found
 
 

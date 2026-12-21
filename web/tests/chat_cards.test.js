@@ -512,6 +512,7 @@ test('the live card frame and its history row are one row; replay draws it befor
     const server = serve({ 'GET /api/cards/card_r1': json(200, componentsBody('card_r1')) });
     try {
         const root = document.createElement('div');
+        document.body.append(root);
         const media = createChatMedia({
             chatSessionId: 's', durableChatMediaUrl: () => '', formatMsgTime: () => null, senderLabel: () => 'Owner',
             insertMessageNode: (node) => root.append(node), stampNodeTimestamp,
@@ -525,19 +526,34 @@ test('the live card frame and its history row are one row; replay draws it befor
         });
         assert.equal(typeof handlers.card, 'function');
         assert.equal(typeof handlers.card_state, 'function');
-        handlers.card(identity('card_r1', 'components', { row_address: 'chat:1:abc' }));
+        const ts = '2026-10-17T10:00:00Z';
+        const address = `row:1@${ts}#123456789abc`;
+        const live = identity('card_r1', 'components', { row_address: address, chat_id: 1, ts });
+        handlers.card(live);
         assert.equal(root.children.length, 1);
+        const [editor] = root.children;
+        assert.equal(editor.isConnected, true);
         // A new card is a message the owner has not read: the server counts it (card_delivery.py feeds its room).
-        assert.equal(root.children[0].dataset.rowAddress, 'chat:1:abc');
-        assert.equal(messageRow(root.children[0]).text, 'Basic 9 · Pro 19', 'a message action reads the card\'s words');
-        const row = { ...identity('card_r1', 'components'), type: undefined, msg_type: 'card', system_type: 'card', text: 'Basic 9 · Pro 19',
-            history_id: 'chat:7', history_position: { source: 'chat', offset: 700 } };
-        assert.equal(delivery.appendDelivery(row), true, 'a card row is a delivery');
-        assert.equal(root.children.length, 1, 'the same card: one row');
-        assert.equal(root.children[0].dataset.historyId, 'chat:7');
+        assert.equal(editor.dataset.rowAddress, address);
+        assert.equal(messageRow(editor).text, 'Basic 9 · Pro 19', 'a message action reads the card\'s words');
+        const row = { msg_type: 'card', system_type: 'card', role: live.role, card: live.card, text: live.fallback_text };
+        const replay = (offset, ts, row_address) => delivery.appendDelivery({ ...row, ts, row_address,
+            history_id: `chat:${offset}`, history_position: { source: 'chat', offset } });
+        assert.equal(replay(7, ts, address), true, 'a card row is a delivery');
+        assert.deepEqual(root.children, [editor], 'the same saved publication keeps its editor');
+        assert.equal(editor.dataset.historyId, 'chat:7');
+
+        const next = '2026-10-17T10:00:01Z', nextAddress = `row:1@${next}#fedcba987654`;
+        replay(8, next, nextAddress);
+        replay(9, '2026-10-17T10:00:02Z'); // An unaddressable history row still has its own physical id.
+        replay(9, '2026-10-17T10:00:02Z');
+        assert.deepEqual(root.children.map(({ dataset }) => [dataset.historyId, dataset.rowAddress]),
+            [['chat:7', address], ['chat:8', nextAddress], ['chat:9', undefined]], 'a shared card body does not join distinct rows');
+        assert.equal(root.children[0], editor);
+        assert.equal(root.querySelectorAll('.chat-card').length, 1);
         assert.equal(delivery.appendDelivery({ msg_type: undefined, text: 'hi' }), false, 'an ordinary row is not');
         await flush();
-        media.release(root.children[0]);
+        media.release(editor);
         handlers.card_state({ card: { card_id: 'card_r1', revision: 1 }, submissions_summary: [] });
         media.destroy();
     } finally {
@@ -767,6 +783,8 @@ test('a healthy document show recovers only interrupted body and widget reads, e
         await flush();
         assert.ok(row.querySelector('[data-card-open]'));
         assert.equal(steadyRow.querySelector('[data-widget-action]').textContent, 'Choose Pro');
+        assert.deepEqual([row.dataset.rowWords, row.dataset.publicationWords], ['10:00', 'Basic 9 · Pro 19'],
+            'a recovered visit loads the current widget without rewriting the published words');
         show();
         await flush();
         assert.deepEqual(server.calls, [steadyUrl, url, url, widgetUrl, widgetUrl], 'an uneventful show touches no card or widget endpoint');
@@ -1695,7 +1713,8 @@ test('a replaced card shows its new title and words: heading, label, Copy, a mes
         assert.equal(bubble.querySelector('.chat-card-title').textContent, 'Prices', 'the new title, not only the new body');
         assert.equal(bubble.querySelector('.chat-card').getAttribute('aria-label'), 'Prices');
         assert.equal(bubble.querySelector('.chat-card-face').querySelector('.chat-card-fallback').textContent, 'Basic 10 · Pro 20');
-        assert.equal(messageRow(bubble).text, 'Basic 10 · Pro 20', 'Reply and message actions read the new words');
+        assert.equal(messageRow(bubble).text, 'Basic 10 · Pro 20', 'message actions read the new words');
+        assert.equal(bubble.dataset.publicationWords, 'Basic 9 · Pro 19', 'Reply still has the saved publication');
         bubble.querySelector('.chat-message-copy').click();
         await flush();
         assert.deepEqual(copied, ['Basic 10 · Pro 20'], 'Copy takes the new words');

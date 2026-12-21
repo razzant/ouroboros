@@ -638,15 +638,22 @@ def _public_held_rows(held: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _public_mailbox_row(line: Any) -> Any:
-    """Project ``quiz_delivery.answer_snapshot`` on one serialized ordinary ``quiz_answer`` mailbox line,
-    keeping its string wire type and leaving every other line byte-for-byte untouched."""
+    """Project an ordinary quiz snapshot or drop an owner letter's private live-ingress copy. Keep the serialized
+    string type and every unaffected line byte for byte."""
     if not isinstance(line, str):
         return line
     try:
         entry = json.loads(line)
     except (ValueError, TypeError):
         return line
-    if not isinstance(entry, dict) or entry.get("kind") != "quiz_answer":
+    if not isinstance(entry, dict):
+        return line
+    from ouroboros.utils import machine_json
+
+    if entry.get("kind") == "owner_text" and "origin_message_row" in entry:
+        entry.pop("origin_message_row")  # the public letter keeps its exact source reference
+        return machine_json(entry)
+    if entry.get("kind") != "quiz_answer":
         return line
     delivery = entry.get("quiz_delivery")
     snapshot = delivery.get("answer_snapshot") if isinstance(delivery, dict) else None
@@ -655,13 +662,11 @@ def _public_mailbox_row(line: Any) -> Any:
     projected = public_quiz_block(snapshot)
     if projected == snapshot:
         return line
-    from ouroboros.utils import machine_json
-
     return machine_json({**entry, "quiz_delivery": {**delivery, "answer_snapshot": projected}})
 
 
 def _public_mailbox_capture(capture: Any) -> Any:
-    """Project serialized ``quiz_answer`` lines inside a mailbox capture dict without mutating ``capture``."""
+    """Project the affected serialized lines inside a mailbox capture without mutating ``capture``."""
     rows = capture.get("rows") if isinstance(capture, dict) else None
     if not isinstance(rows, list):
         return capture
@@ -675,11 +680,11 @@ def public_quiz_copies(payload: Dict[str, Any]) -> None:
     """Project all named public task-result and task-event carriers of quiz answer files in place on ``payload``:
     a task-scoped ``quiz_answer`` event row's top-level ``quiz`` (and ``attachments`` if present),
     ``owner_quiz``, top-level ``held_owner_messages`` (both ``quiz`` rows and held inbound ``late_answer`` rows),
-    serialized ``quiz_answer`` rows inside ``owner_mailbox.rows`` / ``unread_mailbox.rows``,
+    serialized ``quiz_answer`` rows and ``owner_text`` private copies inside ``owner_mailbox.rows`` / ``unread_mailbox.rows``,
     ``metadata.late_answer.answer_snapshot.quiz`` (plus sibling ``metadata.chat_attachments`` and transport-only
     ``metadata.chat_attachment_uploads`` when ``metadata.late_answer`` establishes a typed late ordinary quiz file
     snapshot) and ``metadata.continuation.owner_sources.held_owner_messages``. Only these named carriers are touched —
-    never a walk of the whole document, and non-quiz rows stay verbatim — shallow-copying touched containers so the
+    never a walk of the whole document — shallow-copying touched containers so the
     stored result, the canonical chat row, exact owner reads and every other carrier keep their own bytes."""
     if not isinstance(payload, dict):
         return

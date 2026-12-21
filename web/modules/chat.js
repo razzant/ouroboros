@@ -34,7 +34,7 @@ import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, member
 import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
-import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, noteHandoverAttempt, readCardDetail, readMissingCardDetail, refreshSettledCardDetail, replayedTerminalRecords, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
+import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, grantStop, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, lateEnding, markBusy, newerSince, noteHandoverAttempt, outlivesStop, readCardDetail, readLineFull, readMissingCardDetail, refreshSettledCardDetail, releaseStop, replayedTerminalRecords, revokeStop, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
 import { noteOrigin, paintOrigin, resayOrigin } from './task_origin.js';
 import { createChatReadingPosition } from './chat_reading_position.js';
 import { createRowSleep } from './chat_row_sleep.js';
@@ -47,8 +47,8 @@ import { apiClient, apiFetch, fetchTaskDetailStrict, isStoreMigrating } from './
 import { readStateSnapshot } from './state_snapshots.js';
 import { syncHistoryRetentionItem } from './history_retention.js';
 import {
-    childCauseFacts,
     getLogTaskGroupId,
+    isChatProgressCompanion,
     isGroupedTaskEvent,
     isTerminalTaskDetail,
     lateOutcomeIsCurrent,
@@ -76,6 +76,7 @@ import { createChatReplies } from './chat_reply.js';
 import { createHistoryReveal, protectedHistoryRows } from './chat_history_reveal.js';
 import { createChatRowMenu } from './chat_row_menu.js';
 import { clearTransientRoutingAnnotations } from './routing_receipt.js';
+import { createRowReceipts } from './chat_row_receipts.js';
 import { attestedOutcome, takeExecution } from './standard_retry.js';
 import {
     captureLiveCardPhaseState,
@@ -87,7 +88,6 @@ import {
     observeChildPhase,
     replayTerminalPhase,
     resayLiveCardPhase,
-    restoreLiveCardPhaseState,
     setLiveCardPhase,
     setHistoricalUnavailable,
     setHistoricalUnconfirmed,
@@ -167,7 +167,6 @@ import {
     rootProgressSummary,
     renderCollapsedActivity,
     syncCandidateRemainderItem,
-    readCandidateRemainder,
     renderLiveCardMeta as renderCardMeta,
     ensureLiveActionsEl,
     dockChildParts,
@@ -192,7 +191,7 @@ export function createChatInstance({
     // defers its first hydration to it (bounded by an unconditional deadline).
     isProjectOpening = null,
     onHistoryRetry = null,
-    onReadingLatest, revealQuotedSource, isReadExposed = () => true,
+    onNavigate, onReadingLatest, revealQuotedSource, isReadExposed = () => true,
 }) {
     const container = mountEl || document.getElementById('content');
     const chatSessionId = getOrCreateChatSessionId(sessionStorage, globalThis.crypto);
@@ -253,12 +252,14 @@ export function createChatInstance({
 
     // Destroyed instances ignore late async work and animation frames.
     let destroyed = false;
-    // Every ws.on subscription's disposer, released together in destroy().
+    // Every ws.on subscription's disposer, released together in destroy(); a frame its receipt preceded is that row.
     const wsDisposers = [];
-    const onWs = (event, fn) => wsDisposers.push(ws.on(event, fn));
+    let rowReceipts = null;
+    const onWs = (event, fn) => wsDisposers.push(ws.on(event, msg => fn(rowReceipts?.complete(msg) ?? msg)));
     const wsUp = () => ws.isConnected?.() !== false;
     const replies = createChatReplies({ chatId, feed: messagesDiv, input, composerArea: inputArea, key: storeKey('ouro_chat_reply'),
         reading: () => reading, onDomWrite: withStableViewport, history: () => historyReveal,
+        onAdopt: node => rowMenu.refresh(node),
         navigate: revealQuotedSource, present: () => !destroyed && isInstanceVisible(), onDraftChange: () => composer?.invalidateDraft() });
     const chatMedia = createChatMedia({
         durableChatMediaUrl,
@@ -267,7 +268,11 @@ export function createChatInstance({
         senderLabel,
         stampNodeTimestamp,
         onDomWrite: withStableViewport,
-        replies, composer: () => composer,
+        replies, composer: () => composer, knownReceipt: row => rowReceipts?.knownReceipt(row),
+        retainedRanges: () => self?.keptRanges,
+        afterRelease: () => rowReceipts?.interactionReleased(),
+        reconcileMedia: row => rowReceipts?.mediaDrawn(row),
+        removeMessageNode: releaseMessageNode,
     });
     const liveCardRecords = new Map();
     // A text row as its bubble and doors (chat_text_bubble.js); addMessage keeps its identity and its place.
@@ -360,7 +365,14 @@ export function createChatInstance({
         onChange: (id) => { ensureLiveCardVisible(liveCardRecords.get(id)); syncChatStatus(); mainWaiting?.refresh(id); },
     });
     const cardRowAnchors = createPlacedCardAnchors({ repaint: record => renderLiveCardTimeline(record),
-        updateCount: updateLiveCardCount, withStableViewport });
+        updateCount: updateLiveCardCount, withStableViewport, get: id => liveCardRecords.get(id),
+        mint: (msg, id) => (learnSubagentLineage(msg), getLiveCardRecord(id)),
+        leaveFallback: msg => { const old = childBubbles.fallback(msg); return !old?.isConnected || leaveBubble(msg, old); },
+        show: (record, ts, opts) => { reanchorTaskCard(record, ts, opts); ensureLiveCardVisible(record, opts); },
+        watchPending: (record, key) => rowReceipts?.cardPending(record, key),
+        observeCancel: (id, msg) => !_historyReplayActive && markTaskCancelable(id, attemptOf(msg)),
+        readReviews: hydrateCardReviews, syncHistory: () => scheduleHistorySync('settled') });
+    const attachCardRow = cardRowAnchors.attach;
     // A card let go for good: its node and per-card facts beside it (a reusable slot keeps them: disposeLiveCard).
     function forgetLiveCard(id) {
         disposeLiveCard(id);
@@ -370,7 +382,7 @@ export function createChatInstance({
         if (!preserveWaits) modelWaits.forget(id);
         const record = liveCardRecords.get(id);
         record?.timelineDispose?.();
-        if (record) releaseTimeline(record);
+        if (record) { rowReceipts?.releaseCard(record); releaseTimeline(record); }
         record?.reviewController?.destroy();
         if (record) reviewHydrator.invalidateApplied(id);
         record?.regions?.forEach((dispose) => dispose());
@@ -392,9 +404,9 @@ export function createChatInstance({
     const reviewHydrator = createReviewHydrator({
         fetchDetail: cardDetailReader(liveCardRecords, fetchTaskDetailStrict),
         onSettled: () => !destroyed && reading.position(),
-        applyDetail: (id, detail) => !destroyed && attachTaskDetailReviews(id, detail, true),
-        onState: (id, status) => !destroyed
-            && (liveCardRecords.get(id)?.reviewController?.setHydrateStatus?.(status) ?? false),
+        applyDetail: (id, d) => !destroyed && attachTaskDetailReviews(id, d, true, activeDirectActivities.has(id)),
+        onState: (id, s) => !destroyed
+            && (liveCardRecords.get(id)?.reviewController?.setHydrateStatus?.(s) ?? false),
     });
     // Buffer task_named frames that precede their card.
     const pendingSuggestedNames = new Map();
@@ -536,7 +548,8 @@ export function createChatInstance({
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const flowTop = (node) => reading.flowTop(node);
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
-        readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow, flowTop });
+        readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow, flowTop,
+        checkPending: row => rowReceipts?.checkPending(row), afterRelease: () => { rowReceipts?.interactionReleased(); reading.releaseHold(); } });
 
     let childHoldRead = false;
     async function refreshChildProjectHolds() {
@@ -626,9 +639,9 @@ export function createChatInstance({
     // Text fitting changes layout a frame later; a follower lands again.
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
     const reading = createChatReadingPosition({
-        feed: messagesDiv, alive: () => !destroyed, band, wakeRow: node => rowSleep.wake(node),
+        feed: messagesDiv, alive: () => !destroyed, band, wakeRow: node => rowSleep.wake(node), menuAnchor: () => rowMenu.anchor,
         afterWrite: () => { rowSleep.flush(); updateRoomWork(); }, activity: () => { _hasNewActivity = true; },
-        updateButton: updateScrollButton,
+        updateButton: updateScrollButton, onNavigate,
         visible: () => !destroyed && isInstanceVisible(),
         ready: () => historyLoaded && anchorOwnersReady(reading.target?.historyAnchor, reviewHydrator.ready),
         anchors: { serialize: serializeTimelineAnchor, restore: restoreVisibleTimelineAnchor, capture: captureVisibleTimelineAnchor },
@@ -673,6 +686,7 @@ export function createChatInstance({
         oweTimeline, drawOwedTimelines, releaseTimeline, bindHeldTimelines, replayTimelines,
     } = createLiveCardTimelineRenderer({
         withStableViewport, buildTimelineItemHtml, isReplayActive, measureTimelinePin, retainedRanges: () => self?.keptRanges,
+        addressed: node => { if (node.contains(rowMenu.anchor)) rowMenu.refresh(); },
     });
     const unbindHeldTimelines = bindHeldTimelines(messagesDiv, isInstanceVisible);
 
@@ -687,6 +701,7 @@ export function createChatInstance({
             const last = messagesDiv.lastElementChild;
             const typing = last?.classList?.contains('typing-bubble') ? last : messagesDiv.querySelector('.typing-bubble');
             insertTimelineNode(messagesDiv, node, typing, replaySelection, options.predecessor);
+            if (!isMounted && node.dataset.pendingRow) rowReceipts?.drew(node);
             if (!isMounted && historyInsertions && _historyRow && !node.classList.contains('chat-live-card')) {
                 historyInsertions.set(node, _historyRow);
             }
@@ -778,9 +793,8 @@ export function createChatInstance({
         });
     }
 
-    // P5: task ids whose progress carried supervisor's host-attested `cancelable` marker (queue
-    // tasks cancel endpoint reaches), from live frames, replay, maybe before card: kept with records.
-    const cancelableTaskIds = new Set();
+    // P5: Stop grants by task id, each with the attempt that granted it (settled_card.js grantStop).
+    const cancelableTaskIds = new Map();
 
     function queueTaskLiveUpdate(summary, taskId, rawTs) {
         return withStableViewport(() => {
@@ -849,7 +863,9 @@ export function createChatInstance({
 
     // Pending intent stays live until settled; soft stop shows Finalizing….
     function markLiveCardCancelPending(taskId = '', soft = false) {
-        return markCancelPending(liveCardRecords.get(taskKey(taskId)), soft);
+        const record = liveCardRecords.get(taskKey(taskId));
+        if (record) record.stopMark = {};
+        return markCancelPending(record, soft);
     }
 
     // Early outcome is not completion.
@@ -872,52 +888,49 @@ export function createChatInstance({
 
     // Durable cancel state wins over legacy status; only settled truth closes the card.
     function reconcileCancelCardFromDetail(record, taskId, stored) {
-        return withStableViewport(() => {
-            if (!stored || !record || record.finished && !isPortal(record)) return false;
-            if (taskCancelPending(stored)) {
-                return markLiveCardCancelPending(taskId, taskSoftStopPending(stored));
-            }
-            return taskDoneIsTerminal(stored) ? appendTaskSummaryToLiveCard({ ...stored, task_id: taskId })
-                : portals.observeDetail(record, stored);
-        });
+        if (!stored || !record || record.finished && !isPortal(record)) return false;
+        if (taskCancelPending(stored)) {
+            return markLiveCardCancelPending(taskId, taskSoftStopPending(stored));
+        }
+        if (taskDoneIsTerminal(stored)) return appendTaskSummaryToLiveCard({ ...stored, task_id: taskId, task_phase: undefined });
+        if (isPortal(record)) return portals.observeDetail(record, stored);
+        return stored.task_phase === 'finalizing' && markLiveCardFinalizing(taskId, stored);
     }
 
     async function cancelRunFromCard(record, action = '') {
         const taskId = taskKey(record?.groupId);
         if (!taskId || record.finished) return;
-        const soft = action === ACTION_FINALIZE;
-        const btn = record.cancelRunBtn;
-        const { portalProof, controlEpisode } = record;
+        const soft = action === ACTION_FINALIZE, btn = record.cancelRunBtn;
+        const { portalProof, controlEpisode } = record, moved = () => liveCardRecords.get(taskId) !== record || record.controlEpisode !== controlEpisode;
         const priorPhase = captureLiveCardPhaseState(record);
         withStableViewport(() => {
             if (btn) btn.disabled = true;
             return markLiveCardCancelPending(taskId, soft);
         });
-        let restore = false;
+        const mark = record.stopMark, newer = newerSince(record, cancelableTaskIds, currentActivity);
+        let restore;
         try {
             await requestStop(taskId, action);
         } catch (exc) {
             if (exc?.status !== 404) showToast(`Cancel failed: ${exc?.message || exc}`, 'error');
             restore = exc?.status !== 404 && !record.finished;
-            if (!restore && record.controlEpisode === controlEpisode) revokeManagedTaskCancelAuthority(taskId);
+            if (!restore && !newer()) revokeManagedTaskCancelAuthority(taskId);
         }
-        if (liveCardRecords.get(taskId) !== record || record.controlEpisode !== controlEpisode) return;
-        const stored = await readCardDetail(record, { fresh: true }).catch(() => undefined);
+        const stored = await (moved() ? undefined : readCardDetail(record, { fresh: true }).catch(() => {}));
         withStableViewport(() => {
-            if (liveCardRecords.get(taskId) !== record || record.controlEpisode !== controlEpisode) return false;
+            if (moved() || restore === false && outlivesStop(record, cancelableTaskIds.get(taskId), stored)) {
+                return restore === false && !isPortal(record) && releaseStop(record, btn, mark);
+            }
             if (btn && !record.finished && soft && record.cancelPendingPolicy === 'finalize') btn.disabled = false;
             if (!stored || isPortal(record) && !portals.acceptsDetail(record, stored)) return false;
+            if (restore === false) revokeManagedTaskCancelAuthority(taskId, stored);
             const changed = reconcileCancelCardFromDetail(record, taskId, stored);
-            if (!restore || record.finished || taskCancelPending(stored)
-                    || record.cancelPendingPolicy !== (soft ? 'finalize' : 'immediate')) return changed;
-            if (btn) btn.disabled = false;
-            const phase = restoreLiveCardPhaseState(record, record.portalProof === portalProof ? priorPhase : captureLiveCardPhaseState(record));
-            return setLiveCardPhase(record, phase.phase, phase.text, phase.className, phase.secondary) || changed;
+            return restore && releaseStop(record, btn, mark, record.portalProof === portalProof ? priorPhase : undefined) || changed;
         });
     }
 
     function restoreCardActivity(record, held = {}) {
-        if (!setHistoricalUnavailable(record, false, held)) return;
+        if (!setHistoricalUnavailable(markBusy(record), false, held)) return;
         renderLiveCardMeta(record);
         syncCancelRunButton(record);
         return true;
@@ -938,8 +951,7 @@ export function createChatInstance({
     function markTaskCancelable(taskId = '', attempt) {
         const id = taskKey(taskId);
         const record = liveCardRecords.get(id);
-        if (!id || attempt < record?.cardAttempt) return false;
-        cancelableTaskIds.add(id);
+        if (!id || !grantStop(cancelableTaskIds, record, id, attempt)) return false;
         return syncCancelRunButton(record);
     }
 
@@ -966,12 +978,12 @@ export function createChatInstance({
         return Boolean(merged || mounted);
     }
 
-    function attachTaskDetailReviews(taskId, detail, stored = false) {
+    function attachTaskDetailReviews(taskId, detail, stored = false, vouched) {
         return withStableViewport(() => {
             const id = taskKey(taskId), prior = liveCardRecords.get(id);
             if (!id || stored && !prior) return false;
             const portal = stored && isPortal(prior);
-            const stale = portal && !portals.acceptsDetail(prior, detail);
+            const stale = portal ? !portals.acceptsDetail(prior, detail) : lateEnding(prior, detail, vouched);
             if (!stale) modelWaits.observe(id, detail);
             const groups = reviewGroupsFromTaskDetail(detail, id);
             const record = liveCardRecords.get(id) || (groups.length ? getLiveCardRecord(id) : null);
@@ -1059,30 +1071,6 @@ export function createChatInstance({
         pendingHistoryUpserts.delete(row.history_id);
         releaseMessageNode(old); seenMessageKeys.delete(`history:${row.history_id}`);
         return true;
-    }
-
-    // Placement is independent of lifecycle; only a stamped early final holds the card.
-    // Reviews rehydrate; failures retain rows, unkeyed rows stay bubbles.
-    // Pass 2 uses pass-1 cards without a type allowlist.
-    function attachCardRow(msg, rawTs = '', { suppressDomInsert = false } = {}) {
-        const placed = placedCardRow(msg);
-        const record = placed && liveCardRecords.get(placed.taskId);
-        if (!record) return undefined;
-        const old = childBubbles.fallback(msg);
-        if (old?.isConnected && !leaveBubble(msg, old)) return false;
-        const { taskId, placement } = placed;
-        return withStableViewport(() => {
-            const before = captureLiveCardProjection(record);
-            const fresh = cardRowAnchors.merge(record, msg, placed, rawTs);
-            const changed = fresh ? renderLiveCardTimeline(record) : false;
-            updateLiveCardCount(record);
-            reanchorTaskCard(record, rawTs, { suppressDomInsert });
-            ensureLiveCardVisible(record, { suppressDomInsert });
-            // Only new review rows trigger a read; a live receipt on a settled card re-reads its stored line.
-            if (fresh && placement === 'reviews') hydrateCardReviews(taskId);
-            if (fresh && !msg.history_id && record.finished && msg.terminal_receipt) scheduleHistorySync('settled');
-            return Boolean(changed || liveCardProjectionChanged(before, record));
-        });
     }
 
     function admitCardMetadata(row) {
@@ -1456,16 +1444,17 @@ export function createChatInstance({
         looks.wake();
         reading.shown();
         const opened = held.replay(() => withHistoryRoomUpdate(() => chatMedia.replayCards(captureCardVisit(),
-            () => ws.release?.(back && (!lastHistorySyncSucceeded || catchUp.owed), draw => replayTimelines(draw, noteHistoryActivity)),
+            () => ws.release?.(back && (!isMain || !lastHistorySyncSucceeded || catchUp.owed), draw => replayTimelines(draw, noteHistoryActivity)),
             { refresh: isMain && back })), back, showEvent);
         if (back && !opened && canReadLive()) void roomProfile.refreshPreferences();
+        rowReceipts.shown();
         reviewHydrator.resume();
         historyControls.showNotice();
         looks.show(opened);  // after the kept frames: theirs was the look that ended
         if (!reading.pending) requestAnimationFrame(() => !destroyed && attended() && offerExposedRead());
     };
     const unwatch = looks.watch(document, window, { left: () => leaving, shown: present,
-        hidden: () => { cardHide += 1; reading.land(() => 0, reading.arriving); historyResyncScheduler.cancel(); holdHidden(); },
+        hidden: () => { rowReceipts?.suspend(); cardHide += 1; reading.land(() => 0, reading.arriving); historyResyncScheduler.cancel(); holdHidden(); },
         focused: offerExposedRead });
 
     function discloseLine(record, key, open = true) {
@@ -1480,40 +1469,9 @@ export function createChatInstance({
     }
 
     async function fetchFullLineOutput(item, record) {
-        const basis = item.childCause;
-        item.fullReadError = '';
         let changed = false;
         try {
-            const resp = await apiFetch(`/api/tasks/${encodeURIComponent(item.fullRef)}`, { cache: 'no-store' });
-            const data = resp && typeof resp.json === 'function' ? await resp.json() : resp;
-            let full = '';
-            if (item.fullField === 'candidate_remainder') {
-                full = readCandidateRemainder(item, data, resp?.ok !== false);
-                changed = true;
-            } else if (item.fullField === 'schedule_report') {
-                full = resp?.ok !== false && typeof data?.result === 'string' ? data.result : '';
-                if (!full) throw new Error('saved report unavailable');
-            } else if (data?.result || data?.trace_summary) {
-                const view = summarizeSubagentCardFrame({ ...childCauseFacts(data), subagent_event: data.status,
-                    result: data.result, trace_summary: data.trace_summary, error: data.error }, item.fullRef);
-                full = view?.fullOutput || '';
-                if (full) {
-                    item.fetchedCause = { ...basis, ...view.childCause };
-                    item.fetchedCauseBasis = basis;
-                }
-            }
-            if (full && item.fetchedFull !== full) {
-                item.fetchedFull = full;
-                changed = true;
-            }
-        } catch {
-            if (item.fullField === 'candidate_remainder') {
-                readCandidateRemainder(item, null, false);
-                changed = true;
-            } else if (item.fullField === 'schedule_report') {
-                item.fullReadError = tr('schedule.report_unavailable', 'The saved report is unavailable.');
-                changed = true;
-            }
+            changed = await readLineFull(item, summarizeSubagentCardFrame);
         } finally {
             item._fetchingFull = false;
             // Read while closed, its action turns from Show full to Details: drawn too.
@@ -1643,6 +1601,7 @@ export function createChatInstance({
         } else if (shouldRenderLine && !syntheticKey.startsWith('tools|')) {
             ({ timelineUpdate, patchIndex } = updateLiveTimelineItem(record, summary,
                 { ts, rawTs, syntheticKey, headline, inPlaceByKey }));
+            if (summary.pendingRow) rowReceipts?.cardPending(record, summary.pendingRow);
         }
         // Failures keep their row and feed the fold.
         if (foldView && !_historyRow?.history_id) {
@@ -1733,10 +1692,8 @@ export function createChatInstance({
     function appendTaskSummaryToLiveCard(msg, { suppressDomInsert = false, currentOutcome = false, drawn = true } = {}) {
         const taskId = msg?.task_id || '';
         const rawTs = msg?.ts || msg?.revision || '';
-        if (!taskId) {
-            // Unkeyed summaries keep durable/log evidence but close no card.
-            return false;
-        }
+        // Unkeyed summaries keep durable/log evidence but close no card.
+        if (!taskId) return false;
         const record = getLiveCardRecord(taskId);
         let changed = Boolean(record.reviewController?.updateMany(reviewGroupsFromTaskDetail(msg, taskId)));
         if (!acceptLiveFrame(msg, _historyReplayActive, () => record, (card, words) => { changed = noteTaskDetails(card, words) || changed; })) {
@@ -1747,17 +1704,16 @@ export function createChatInstance({
         // `currentOutcome` marks the host's composed selected ending: the count it carries is a record.
         changed = noteToolMetrics(taskId, msg, rawTs, { suppressDomInsert, recorded: currentOutcome }) || changed;
         msg = { quiet_effective: record.quietEffective ?? record.historicalTerminal?.quiet_effective, ...msg };
-        const summary = taskTerminalSummary({ ...msg, task_id: taskId });
-        const view = portals.summary(record, msg, summary);
+        const view = portals.summary(record, msg, taskTerminalSummary(msg));
         changed = noteTaskDetails(record, msg) || changed;
         if (finalizing && !record.finished) record.finalizingHold = true;
+        // Early outcome on a borrowed history row paints the chip without placing an ending.
+        const visible = drawn && (!finalizing || !_historyReplayActive || msg.system_type === 'task_summary');
         changed = applyLiveCardState(
-            { ...view, visible: drawn && summary.visible, currentOutcome, costProjection: taskCostProjection(msg, rawTs) },
+            { ...view, visible, currentOutcome, costProjection: taskCostProjection(msg, rawTs) },
             taskId, rawTs, { suppressDomInsert },
         ) || changed;
-        if (finalizing) return changed;
-        changed = finishLiveCard(taskId, view.phase) || changed;
-        return changed;
+        return (!finalizing && finishLiveCard(taskId, view.phase)) || changed;
     }
 
     // Child lineage retains model-less updates; child finality is independent.
@@ -1825,7 +1781,7 @@ export function createChatInstance({
             + (twin ? ` (${record.groupId.slice(0, 8)})` : '');
     }
 
-    function updateLiveCardFromProgressMessage(msg, { grantCancelAuthority = true } = {}) {
+    function updateLiveCardFromProgressMessage(msg, grantCancelAuthority) {
         if (msg?.system_type === 'task_checkpoint') return updateLiveCardFromLogEvent({ ...msg, type: 'task_checkpoint', is_progress: false });
         if (msg?.system_type === 'subagent_admission_notice') msg = admissionRefusalRow(msg);  // its parent's row, never the child's
         const taskId = msg?.task_id || '';
@@ -1834,7 +1790,7 @@ export function createChatInstance({
         modelWaits.observe(taskId, msg);
         let changed = !_historyReplayActive && noteToolMetrics(taskId, msg, rawTs);
         // Only host-attested progress grants Stop authority.
-        if (grantCancelAuthority && msg.cancelable === true) {
+        if (grantCancelAuthority === true && msg.cancelable === true) {
             changed = markTaskCancelable(String(taskId), attemptOf(msg)) || changed;
         }
         const lifecycleParent = taskKey(msg.parent_task_id);
@@ -1849,6 +1805,7 @@ export function createChatInstance({
         const summary = rootProgressSummary(msg);
         if (!summary) return changed;
         if (!summary.activity) Object.assign(summary, lineReplyFields(msg));
+        if (msg.refusalKey) summary.dedupeKey = summary.replyAddress || summary.pendingRow || summary.dedupeKey;
         changed = queueTaskLiveUpdate(withTaskCostMeta(summary, msg, { rawTs }), taskId, rawTs) || changed;
         changed = applySuggestedName(msg, taskId) || changed;
         // Outcome survives a lost summary even while post-work keeps controls live.
@@ -1930,6 +1887,11 @@ export function createChatInstance({
     function updateLiveCardFromLogEvent(evt) {
         if (!evt) return false;
         const eventType = evt.type || evt.event || '';
+        const progress = eventType === 'send_message' && evt.is_progress === true;
+        if (evt.system_type === 'task_checkpoint' || (progress && evt.card_row)) {
+            const placed = attachCardRow(evt, evt.ts || '');
+            if (placed !== undefined) return placed;
+        }
         if (eventType === 'history_retention' || evt.review_overrides) {
             return withStableViewport(() => noteTaskDetails(liveCardRecords.get(taskKey(evt.work_task_id || evt.task_id)), evt));
         }
@@ -1942,8 +1904,14 @@ export function createChatInstance({
         if (!taskId) return false;
         const rawTs = late?.revision || evt.ts || evt.timestamp || new Date().toISOString();
         // Skill lifecycle belongs to its explicit owner.
-        const review = attachReviewFromRow(evt, rawTs);
+        const review = attachReviewFromRow(evt, rawTs, progress);
         if (review !== undefined) return review;
+        // Preserve the legacy projection of log notes that do not name a dialogue row.
+        if (progress && evt.task_id && evt.system_type !== 'task_checkpoint'
+                && (evt.row_address || evt.pending_row || evt.stored_history_id)) {
+            learnSubagentLineage(evt);
+            return updateLiveCardFromProgressMessage(evt, false);
+        }
         let changed = false;
         const prior = liveCardRecords.get(taskId), wasFinished = prior?.finished, attempt = prior?.cardAttempt;
         const ending = late || eventType === 'task_done', previousEnd = prior?.replayedEnding?.attempt;
@@ -1986,12 +1954,13 @@ export function createChatInstance({
         const bubbles = () => [...messagesDiv.querySelectorAll('.chat-bubble')];
         const delivered = deliveryKey && seenMessageKeys.has(deliveryKey) && bubbles().find(node => node.dataset.deliveryId === opts.deliveryId);
         if (delivered) { const named = openAnswerAt(delivered, opts.projectRowAddress); return recordBubble(delivered) || named; }
-        const prior = findPriorBubble(bubbles, historyNodes, opts, replayKeys, legacyKey, chatId);
+        const prior = opts.receiptTarget || findPriorBubble(bubbles, historyNodes, opts, replayKeys, legacyKey, chatId);
         if (prior && (opts.historyId || _historyReplayActive)) {
-            rememberMessageKey(messageKey);
+            const placed = opts.receiptTarget ? recordBubble(prior) : (rememberMessageKey(messageKey), false);
             const changed = drawTextBubble.reconcile(prior, text, role, { markdown, isProgress, meta, legacyKey, opts });
+            rowReceipts?.drew(prior, arguments);
             noteBubbleKeys(prior);
-            return chatDecision.renderRoutingDecision(prior, opts.chatAnnotation) || changed;
+            return chatDecision.renderRoutingDecision(prior, opts.chatAnnotation) || changed || placed;
         }
         if (prior) {
             const revised = drawTextBubble.revise(prior, text, role, { markdown, isProgress, meta, legacyKey, opts });
@@ -2005,10 +1974,12 @@ export function createChatInstance({
             const placed = opts.reply?.version_of ? stampVersion(matched, opts.reply, opts.historyId) : recordBubble(matched);
             chatDecision.renderRoutingDecision(matched, opts.chatAnnotation);
             const changed = drawTextBubble.reconcile(matched, text, role, { markdown, isProgress, meta, legacyKey, opts, adopt: true });
+            rowReceipts?.drew(matched, arguments);
             noteBubbleKeys(matched);
             return placed || changed;
         }
         const { bubble, rich } = drawTextBubble(text, role, { markdown, ts, isProgress, meta, legacyKey, opts });
+        rowReceipts?.drew(bubble, arguments);
         insertMessageNode(bubble, { forceStick: !!opts.forceStick });
         if (role === 'assistant' && !isProgress && !_historyAppending && (historyLoaded || !_historyReplayActive)
                 && !opts.originProjected && !opts.evidenceRef && (!opts.systemType || opts.reply?.completion_answer)) reading.replyArrived(bubble);
@@ -2133,18 +2104,18 @@ export function createChatInstance({
                     if (msg.is_progress) {
                         applySuggestedName(msg, taskId);
                         const count = coverage?.spans?.chat === null ? liveCardRecords.get(taskId)?.items.length ?? 0 : Infinity;
-                        updateLiveCardFromProgressMessage(msg, { grantCancelAuthority: msg.project_mirror !== true });
-                        const historyCard = liveCardRecords.get(taskId);
+                        const ongoing = !msg.task_terminal_status && msg.task_phase !== 'finalizing';
+                        updateLiveCardFromProgressMessage(msg, ongoing && msg.project_mirror !== true);
+                        const card = liveCardRecords.get(taskId);
                         // Untyped progress is legacy narration (log_events.js).
-                        work ||= (msg.narration === true || msg.narration === undefined) && historyCard?.items.length > count;
-                        if (msg.review_overrides) noteTaskDetails(historyCard, msg);
-                        if (historyCard && !historyCard.isSubagent && !isPortal(historyCard) && !activeDirectActivities.has(taskId)
-                                && !msg.task_terminal_status && msg.task_phase !== 'finalizing'
-                                && setHistoricalUnconfirmed(historyCard)) {
-                            syncCancelRunButton(historyCard);
-                            renderLiveCardMeta(historyCard);
+                        work ||= (msg.narration === true || msg.narration === undefined) && card?.items.length > count;
+                        if (msg.review_overrides) noteTaskDetails(card, msg);
+                        if (ongoing && card && !card.isSubagent && !isPortal(card) && !activeDirectActivities.has(taskId)
+                                && setHistoricalUnconfirmed(card)) {
+                            syncCancelRunButton(card);
+                            renderLiveCardMeta(card);
                         }
-                        if (historyCard && historicalTerminals.has(taskId)) historyCard.historicalTerminal = historicalTerminals.get(taskId);
+                        if (card && historicalTerminals.has(taskId)) card.historicalTerminal = historicalTerminals.get(taskId);
                         continue;
                     }
                     if (msg.system_type === 'task_summary') {
@@ -2303,6 +2274,7 @@ export function createChatInstance({
             replayKeys = null; replaySelection = null;
             cardEvidence.replayed();
         }
+        rowReceipts?.readHistory(sourceRows);
         preview.placed(sourceRows);
         portals.refresh();
         syncChatStatus();
@@ -2459,7 +2431,7 @@ export function createChatInstance({
         openSettings, onLayout: () => updateMessagesPadding(),
         onSent: showSent, readingBack: () => !reading.stick && reading.ownMove });
 
-    // A send the composer made, shown in the feed: the bubble, its doubt until the host's saved echo, `Sending...`.
+    // Show a sent bubble as `Sending...` until the host's saved echo.
     function showSent({ text, frame, reply, result, views }) {
         const sentTs = new Date().toISOString();
         reading.cancel(); // an accepted Send supersedes any saved place
@@ -2507,9 +2479,9 @@ export function createChatInstance({
     function presentHeld() {
         return historyLoaded && !catchUp.owed && !historyWindow?.failed && !historyPager.getState().away && !historyWindow?.horizonGap;
     }
-    async function showLatest({ arrive = false, reason = 'navigate' } = {}) {
+    async function showLatest({ arrive = false, reason = 'navigate', automatic = arrive || reason === 'resume' } = {}) {
         if (reading.returning && reading.arriving === null && !arrive) { reading.followAfterLayout(); return; }
-        const here = roomVisit(), claim = reading.claim(arrive === true);
+        const here = roomVisit(), claim = reading.claim(arrive, automatic);
         const current = () => here() && claim();
         historyPager.toPresent();
         cardRowAnchors.toPresent();
@@ -2681,7 +2653,10 @@ export function createChatInstance({
         chatMedia.release(node); chatDecision.releaseViews(node); destroyChatMarkdown(node);
     }
     function releaseMessageNode(node) {
-        sharedRead.release(node); releaseMessageResources(node); node.remove();
+        rowReceipts?.released(node);
+        sharedRead.release(node);
+        if (chatMedia.retireTile?.(node)) replies.release(node);
+        else { releaseMessageResources(node); node.remove(); }
     }
 
     // Retire only after the history draw has painted typing and restored the anchor.
@@ -2903,9 +2878,8 @@ export function createChatInstance({
     }
     document.addEventListener('selectionchange', retryHistoricalUpserts);
 
-    function revokeManagedTaskCancelAuthority(taskId) {
-        cancelableTaskIds.delete(taskId);
-        syncCancelRunButton(liveCardRecords.get(taskId));
+    function revokeManagedTaskCancelAuthority(taskId, detail) {
+        syncCancelRunButton(revokeStop(cancelableTaskIds, liveCardRecords.get(taskId), taskId, detail));
     }
 
     function reconcileMissingManagedTask(taskId, onDomWrite = withStableViewport) {
@@ -2924,24 +2898,22 @@ export function createChatInstance({
                 if (record.finished || concludedDirectActivities.has(taskId)) {
                     return isTerminalTaskDetail(detail) && attachTaskDetailReviews(taskId, detail, true);
                 }
-                const vouched = !missingManagedTaskIds.has(taskId) || activeDirectActivities.has(taskId);
-                let changed = attachTaskDetailReviews(taskId, detail, true);
+                const vouched = !missingManagedTaskIds.has(taskId) || activeDirectActivities.has(taskId) || attemptOf(detail) < record.cardAttempt || lateEnding(record, detail);
                 const cancelPending = taskCancelPending(detail);
+                let changed = attachTaskDetailReviews(taskId, detail, true, vouched);
                 if (cancelPending || taskKey(detail?.status)) {
                     changed = setHistoricalUnavailable(record, false) || changed;
                     changed = markReviewAnchor(record) || changed;
                 }
-                if (!vouched && detail === null) {
-                    revokeManagedTaskCancelAuthority(taskId);
-                    return settleMissingTaskRecord(record) || changed;
+                if (!vouched) revokeManagedTaskCancelAuthority(taskId, detail);
+                if (!vouched && detail === null) return settleMissingTaskRecord(record) || changed;
+                if (!cancelPending && vouched) return changed;
+                if (!cancelPending && isTerminalTaskDetail(detail)) {
+                    recordTerminalActivity(taskId, taskTerminalPhase(detail));
+                } else if (record.isSubagent && detail?.status) {
+                    missingManagedTaskIds.delete(taskId);
                 }
-                if (cancelPending || (!vouched && !isTerminalTaskDetail(detail))) {
-                    if (record.isSubagent && detail?.status) missingManagedTaskIds.delete(taskId);
-                    return Boolean(reconcileCancelCardFromDetail(record, taskId, detail) || changed);
-                }
-                if (vouched) return changed;
-                recordTerminalActivity(taskId, taskTerminalPhase(detail));
-                return Boolean(appendTaskSummaryToLiveCard({ ...detail, task_id: taskId }) || changed);
+                return Boolean(reconcileCancelCardFromDetail(record, taskId, detail) || changed);
             });
         }, s => reviewHydrator.note(taskId, s, onDomWrite));
     }
@@ -2959,7 +2931,7 @@ export function createChatInstance({
         complete &&= connected;
         const {
             activities: nextMap,
-            departedManagedTaskIds,
+            departures,
             disappearedManagedTaskIds,
             concludedDirectActivities: settledDirectRows,
             globallyActiveActivityIds,
@@ -2997,7 +2969,7 @@ export function createChatInstance({
             }
             if (row.clientMessageId) pendingSubmissions.delete(row.clientMessageId);
         }
-        for (const taskId of departedManagedTaskIds) revokeManagedTaskCancelAuthority(taskId);
+        for (const taskId of departures) revokeManagedTaskCancelAuthority(taskId);
         for (const taskId of disappearedManagedTaskIds) {
             if (!isPortal(liveCardRecords.get(taskId))) observeMissingManagedTask(taskId);
         }
@@ -3007,11 +2979,11 @@ export function createChatInstance({
             })),
             globallyActiveActivityIds,
         )) {
-            syncCancelRunButton(liveCardRecords.get(taskId));
-            const observedAt = liveCardRecords.get(taskId)?.lastLiveObservedAt || 0;
+            const record = liveCardRecords.get(taskId), observedAt = record?.lastLiveObservedAt || 0;
+            syncCancelRunButton(record);
             if (observedAt < snapshotBarrierMs) {
-                // Census absence revokes a live card's Stop; history cards await detail.
-                if (observedAt) revokeManagedTaskCancelAuthority(taskId);
+                // Census absence revokes Stop; a history card's once it awaited detail.
+                if (observedAt || missingManagedTaskIds.has(taskId)) revokeManagedTaskCancelAuthority(taskId);
                 observeMissingManagedTask(taskId);
             }
         }
@@ -3085,8 +3057,7 @@ export function createChatInstance({
             if (msg.is_progress) {
                 showTaskIncidentToast(msg);
                 if (SUBAGENT_LIFECYCLE_EVENTS.has(String(msg.subagent_event || '').toLowerCase())) reread();  // members
-                const changed = updateLiveCardFromProgressMessage(msg, { grantCancelAuthority: true });
-                return settled(changed);
+                return settled(updateLiveCardFromProgressMessage(msg, true));
             }
 
             // Finalizing awaits task_done/census. A repeat never concludes a later legacy turn.
@@ -3141,6 +3112,14 @@ export function createChatInstance({
         }
     });
 
+    // A row the host showed before writing it takes its address in place (chat_row_receipts.js).
+    rowReceipts = createRowReceipts({ messagesDiv, chatId, ws, onWs, isMyThread,
+        gone: () => destroyed || leaving || document.hidden, withStableViewport,
+        replies, chatMedia, rowMenu, liveCardRecords, patchTimelineItemAt, retire: releaseMessageNode,
+        applyPlacedRow: row => attachCardRow(row, row.ts),
+        retainedRanges: () => self?.keptRanges,
+        adoptHistory: (node, [text, role, md, ts, progress, opts]) => addMessage(text, role, md, ts, progress, { ...opts, receiptTarget: node }) });
+
     function routingSend(msg) {
         const pending = pendingSubmissions.get(String(msg.client_message_id || ''));
         return pending && Number(msg.chat_id ?? 1) === chatId
@@ -3168,19 +3147,19 @@ export function createChatInstance({
     });
 
     onWs('log', (msg) => {
-        if (!msg?.data) return;
-        if (isMain && msg.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(msg.data.task_id))) {
+        const evt = msg?.data;
+        if (!evt || foreignProfile()) return;
+        if (isMain && evt.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(evt.task_id))) {
             portals.reflectRecoveredOutcome(msg);
             return;
         }
         // A Continue admitted anywhere names its predecessor (work_portal.js).
-        if (msg.data.type === 'owner_continue_admitted') return portals.continued(msg.data);
-        // A log frame carries its task's canonical Project chat_id: only that panel builds/animates/finalizes its
-        // card; a legacy frame without one goes to Main.
-        if (!isMyLogThread(msg)) return;
-        withRemoteActivity(() => updateLiveCardFromLogEvent({ ...msg.data, _live_tool_frame: !msg.data._historical }));
-        drawTextBubble.heard(msg.data);
-        if (!msg.data._historical && ['task_done', 'task_model_wait'].includes(msg.data.type)) reread();
+        if (evt.type === 'owner_continue_admitted') return portals.continued(evt);
+        // The independent log can be the room's only delivery. A companion already has its Chat row here.
+        if (!isMyLogThread(msg) || isChatProgressCompanion(evt)) return;
+        withRemoteActivity(() => updateLiveCardFromLogEvent({ ...rowReceipts.complete(evt), _live_tool_frame: !evt._historical }));
+        drawTextBubble.heard(evt);
+        if (!evt._historical && ['task_done', 'task_model_wait'].includes(evt.type)) reread();
     });
 
     // This broadcast names work by task_id, whether its card is mounted yet or not.
@@ -3326,11 +3305,12 @@ export function createChatInstance({
         // (another place replaces it) also pauses what plays. Staged files stay.
         closeTransient: (pause) => { archive?.close(); roomWork?.leave(); keepPlace(); chatMedia.closeTransient(pause);
             historyControls.hideNotice(); taskMaps.closeLists(); },
-        // Away keeps the place, pausing paint and reads (room_retire.js); Main also keeps what it would draw (`back`).
-        keeps: isMain ? held : null,
-        back: (showEvent) => { if (isMain && ws.holding) { returned = true; if (!document.hidden) present(showEvent); } },
+        // Main keeps its live frames; a Project keeps only pending rows and their save receipts while away.
+        keeps: isMain ? held : held.pending,
+        back: (showEvent) => { if (ws.holding) { returned = true; if (!document.hidden) present(showEvent); } },
         leave: () => {
             if (leaving) return;
+            rowReceipts.suspend();
             modelWaits.roomSnapshot(null);
             roomProfile.left();  // copies shown on the core's word leave the feed, kept (chat_preview.js)
             roomReturn.left(isMain);
@@ -3360,6 +3340,7 @@ export function createChatInstance({
         destroy() {
             if (destroyed) return;
             destroyed = true;
+            rowReceipts.destroy();
             catchUp.cancel();
             historyReadAbort?.abort();
             composer.destroy();

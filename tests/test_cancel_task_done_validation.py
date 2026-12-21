@@ -94,6 +94,7 @@ def test_nonterminal_task_done_without_an_owner_terminalizes_and_frees_the_slot(
         RUNNING=running,
         WORKERS={3: slot},
         append_jsonl=append_jsonl,
+        bridge=types.SimpleNamespace(push_log=lambda _frame: None),
         persist_queue_snapshot=lambda reason="": snapshots.append(reason),
     )
     terminal_completion({"task_id": "t11", "status": "running", "worker_id": 3}, ctx)
@@ -125,7 +126,8 @@ def test_a_lifecycle_fault_over_a_main_turn_its_worker_never_placed_keeps_only_i
                                  "executor": "worker"}}
     ctx = types.SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={"t12": {"task": task}},
                                 WORKERS={3: types.SimpleNamespace(busy_task_id="t12", reaping=False)},
-                                append_jsonl=append_jsonl, persist_queue_snapshot=lambda reason="": None)
+                                append_jsonl=append_jsonl, persist_queue_snapshot=lambda reason="": None,
+                                bridge=types.SimpleNamespace(push_log=lambda _frame: None))
     terminal_completion({"task_id": "t12", "status": "running", "worker_id": 3}, ctx)
     stored = load_task_result(tmp_path, "t12") or {}
     assert stored["reason_code"] == "task_done_lifecycle_fault" and stored[ADMITTED_OPENING_REF] == ref

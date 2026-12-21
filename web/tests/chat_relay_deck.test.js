@@ -1082,10 +1082,11 @@ test('a press owns one gesture in Main: a group the click opens folds the other 
     }
 });
 
-test('a fold after a click keeps the row the click\'s own navigation landed, and a plain press keeps the row pressed', async () => {
+test('a fold holds the navigation landing or pressed row, but a click that hides the document keeps the group open', async () => {
     const writes = [];
     let generation = 0;
     const f = fixture({ chatId: 1, reading: () => ({ generation, stick: false }),
+        present: () => !document.hidden,
         onDomWrite: (write, options) => { writes.push(options?.keep || null); return write(); } });
     const { el, doc } = f.env;
     try {
@@ -1120,7 +1121,17 @@ test('a fold after a click keeps the row the click\'s own navigation landed, and
         f.act(front).click();
         await settle();
         writes.length = 0;
-        pressOn(plain);
+        const link = el('a', { text: 'Open another tab' });
+        plain.append(link);
+        const hideDocument = () => { doc.hidden = true; };
+        link.addEventListener('click', hideDocument);
+        pressOn(link);
+        await settle();
+        assert.equal(front.dataset.deck, 'open', 'the admitted press did not fold once the document became hidden');
+        assert.deepEqual(writes, [], 'hiding the window causes no deck viewport write');
+        link.removeEventListener('click', hideDocument);
+        doc.hidden = false;
+        pressOn(link);
         await settle();
         assert.equal(front.dataset.deck, 'closed');
         assert.deepEqual(writes, [plain], 'without a navigation the pressed row holds its place');
@@ -1178,44 +1189,96 @@ test('Escape leaves a Main group open while a full note in it is drawn, and fold
 
 test('a press that takes Main off the screen folds its open groups without searching hidden history or moving focus', async () => {
     const calls = [];
-    let generation = 0, awayReads = 0;
-    const f = fixture({ chatId: 1, reading: () => ({ generation }), place: (node) => calls.push(node) });
+    let generation = 0, awayReads = 0, writes = 0, away = false, retained = false;
+    const f = fixture({ chatId: 1, present: () => !retained || !away, reading: () => ({ generation }),
+        place: (node) => calls.push(node), onDomWrite: (write) => { writes += 1; return write(); } });
     const { el, doc } = f.env;
     try {
         const page = el('div', { className: 'page' });
         doc.body.append(page);
         page.append(f.feed);
         f.feed.getBoundingClientRect = () => page.hidden ? { top: 0, bottom: 0, height: 0 } : f.feed.rect;
-        for (let i = 0; i < 40; i++) {
-            const row = f.row(`History ${i}`);
-            row.getBoundingClientRect = () => {
-                if (page.hidden) awayReads += 1;
-                return page.hidden ? { top: 0, bottom: 0, height: 0 } : row.rect;
-            };
-        }
+        for (let i = 0; i < 40; i++) f.row(`History ${i}`);
         f.note('first', { summary: 'First' });
         const front = f.note('second', { summary: 'Second' });
         f.row('A reply between groups');
         f.note('third', { summary: 'Third' });
         const other = f.note('fourth', { summary: 'Fourth' });
+        for (const row of f.feed.children) row.getBoundingClientRect = () => {
+            if (away) awayReads += 1;
+            return page.hidden ? { top: 0, bottom: 0, height: 0 } : row.rect;
+        };
         const settings = el('div', { className: 'page' }, el('h1', { text: 'Settings' }));
         settings.hidden = true;
         const nav = el('button', { className: 'nav-item', text: 'Settings' });
         doc.body.append(settings, nav);
-        nav.addEventListener('click', () => { generation += 1; page.hidden = true; settings.hidden = false; settings.children[0].focus(); });
+        nav.addEventListener('click', () => {
+            generation += 1; away = true; page.hidden = !retained; settings.hidden = false; settings.children[0].focus();
+        });
+        for (retained of [false, true]) {
+            await settle();
+            f.act(front).click();
+            f.act(other).click(); // the keyboard's click has no preceding pointer press outside the first group
+            await settle();
+            assert.deepEqual([front.dataset.deck, other.dataset.deck], ['open', 'open']);
+            calls.length = writes = awayReads = 0;
+            pressOn(nav);
+            await settle();
+            assert.deepEqual([front.dataset.deck, other.dataset.deck], ['closed', 'closed'], 'both groups fold while Main is away');
+            assert.equal(writes, 1, 'both groups share one viewport write');
+            assert.equal(f.feed.querySelector('.chat-deck-head'), null);
+            assert.equal(doc.activeElement, settings.children[0], 'the focus stays where the page shown put it');
+            assert.deepEqual(calls, [], 'nothing is placed in a room away');
+            assert.equal(awayReads, 0, 'no row measurements even when the hidden feed keeps its box');
+            away = page.hidden = false;
+            settings.hidden = true;
+        }
+    } finally { f.close(); }
+});
+
+test('a visibly retained Main cannot open or fold a deck by direct click once it is suspended', async () => {
+    let suspended = false, writes = 0, reads = 0;
+    const f = fixture({ chatId: 1, present: () => !suspended,
+        onDomWrite: (write) => { writes += 1; return write(); } });
+    const { el, doc } = f.env;
+    try {
+        const measure = f.feed.getBoundingClientRect.bind(f.feed);
+        f.feed.getBoundingClientRect = () => { if (suspended) reads += 1; return measure(); };
+        f.note('first', { summary: 'First' });
+        const note = f.note('second', { summary: 'Second' });
+        f.row('A reply between groups');
+        f.note('before background update', { summary: 'Third' });
+        const card = el('div', { className: 'chat-live-card', dataset: { bgFoldable: '1' }, text: 'Background update' });
+        f.feed.append(card);
         await settle();
-        f.act(front).click();
-        f.act(other).click(); // the keyboard's click has no preceding pointer press outside the first group
-        await settle();
-        assert.deepEqual([front.dataset.deck, other.dataset.deck], ['open', 'open']);
-        calls.length = 0;
-        pressOn(nav);
-        await settle();
-        assert.deepEqual([front.dataset.deck, other.dataset.deck], ['closed', 'closed'], 'both groups fold while Main is away');
-        assert.equal(f.feed.querySelector('.chat-deck-head'), null);
-        assert.equal(doc.activeElement, settings.children[0], 'the focus stays where the page shown put it');
-        assert.deepEqual(calls, [], 'nothing is placed in a room away');
-        assert.equal(awayReads, 0, 'no anchor search through hidden history');
+        for (const front of [note, card]) {
+            // Cold Project handover: leave already ran while Main is still drawn and not yet inert.
+            suspended = true;
+            assert.ok(f.feed.getClientRects().length > 0 && front.getClientRects().length > 0);
+            assert.equal(f.feed.closest('[inert]'), null);
+            assert.ok(!doc.hidden);
+            writes = reads = 0;
+            pressOn(front);
+            f.act(front).click(); // button activation without a pointerdown (keyboard)
+            assert.equal(front.dataset.deck, 'closed');
+            assert.equal(writes, 0, 'neither route can write the suspended deck');
+            suspended = false;
+            pressOn(front);
+            assert.equal(front.dataset.deck, 'open', 'the same face press opens a visible, active room');
+            const head = f.feed.querySelector('.chat-deck-head');
+            suspended = true;
+            writes = 0;
+            head.click();
+            assert.equal(front.dataset.deck, 'open');
+            assert.equal(writes, 0, 'the suspended head does not fold');
+            assert.equal(reads, 0, 'blocked gestures do not read feed geometry');
+            suspended = false;
+            head.click();
+            assert.equal(front.dataset.deck, 'closed', 'the same button folds after return');
+            f.act(front).click();
+            assert.equal(front.dataset.deck, 'open', 'the capsule also works after return');
+            f.feed.querySelector('.chat-deck-head').click();
+        }
     } finally { f.close(); }
 });
 

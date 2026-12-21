@@ -1003,10 +1003,8 @@ export function createRoomWork({
         if (trigger.dataset.open !== (open ? '1' : '0')) trigger.dataset.open = open ? '1' : '0';
         if (trigger.getAttribute('aria-expanded') !== String(open)) trigger.setAttribute('aria-expanded', String(open));
         if (caret.hidden !== !listed) caret.hidden = !listed;
-        // Where the bar has folded its own controls into this list (page_header.js: a narrow Main's Restart and budget;
-        // Telegram's row, its consciousness chip) its status ends in the shell's ⋯; a bar that folds nothing, as a
-        // Project's, keeps its caret. The ⋯ takes the caret's own slot (room_work.css), so the switch moves nothing and
-        // re-measures no word.
+        // Folded controls (narrow Main's Restart and budget or Telegram's chip) switch the caret to ⋯ in its own
+        // slot (room_work.css), without moving or remeasuring the word. A Project with nothing folded keeps the caret.
         const folded = listed && [...extras.children].some((node) => node !== searchRow);
         if ((caret.dataset.more === '1') !== folded) {
             if (folded) caret.dataset.more = '1'; else delete caret.dataset.more;
@@ -1168,7 +1166,7 @@ export function createRoomWork({
     }
 
     function scrollToNode(node) {
-        reading.cancel();
+        if (reading.claim) reading.claim(); else reading.cancel();
         // A row lands below the bar and its frosted edge (readBand), in Main below its error note too (the measured
         // reserve); a Project's in-flow status bar already clears the feed.
         const clear = readBand(messagesDiv, bar, null).top - messagesDiv.getBoundingClientRect().top;
@@ -1478,6 +1476,8 @@ export function createRoomWork({
     render();
     return {
         update() { schedule(); remote.update(); },
+        // After page_header.js places the returning bar, fit existing facts before resize delivery and paint.
+        fit() { if (!destroyed) { fitNeeded = true; paintTrigger(); } },
         holdsReadingEpisode: id => !backPlace?.present && readingEpisodes(backAnchor).includes(id),
         extras,
         close: () => close({ restoreFocus: false }),

@@ -27,6 +27,12 @@ const HEADER_CLEARANCE = 72;
 const ROLE_NAMES = ['user', 'assistant', 'system'];
 const ROWS = '.chat-bubble, .chat-live-card';
 
+/** A tile's words for Reply and other message actions: its caption, or its file's displayed name alone. */
+export function replyTileText(tile) {
+    const caption = tile.querySelector(':scope > figcaption, :scope > .chat-file-caption');
+    return { caption, text: askedWords(caption).trim() || askedWords(tile.querySelector('.chat-file-name, .chat-media-title')).trim() };
+}
+
 /** The row a host-derived quote would repeat: the visible row right above `node` (its own work card is part of it). */
 function rowAbove(node) {
     let row = node?.previousElementSibling;
@@ -74,6 +80,7 @@ function sayReplyControl(button) {
  * row), `key` names the sessionStorage slot of a staged reply. `reading()` is the room's reading-position owner,
  * resolved when a quote is pressed; `onDomWrite` is the instance's stable-viewport seam for a clamp's toggle and the
  * control rows' redraws; `actions` is the message-action registry (the page's own when omitted).
+ * `onAdopt(bubble)` tells the row menu that this mounted owner echo took its saved address.
  * `history()` supplies exact-node revelation through this room's pager; `navigate(address, chatId, current, locate,
  * continues)` lets app switch to the host's destination only while this claim remains current (`continues`: the claim
  * of the navigation the reveal belongs to, from `navigate.claim(press)`, app.js, or a door's that opened this room;
@@ -81,7 +88,8 @@ function sayReplyControl(button) {
  * Neither the quote's stored chat label nor its task chooses the destination.
  */
 export function createChatReplies({ chatId, feed, input, composerArea = null, key = '', reading, history = () => null,
-    navigate = null, present = () => true, onDomWrite = (write) => write(), actions = undefined, onDraftChange = () => {} }) {
+    navigate = null, present = () => true, onDomWrite = (write) => write(), actions = undefined, onDraftChange = () => {},
+    onAdopt = () => {} }) {
     // The strip is the field's first line: inside the field, right before its text row (composer.js); a bare field (a
     // test fixture) takes it itself.
     const textRow = input.closest('.chat-text-row') || input;
@@ -143,7 +151,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     // the room decides how the address reads (Main is chat 1) and lends a fanned column its reading owner and placement.
     // What of the feed a reader sees below: the composer is drawn over the feed's foot.
     const band = () => readBand(feed, null, composerArea);
-    const decks = createRelayDecks({ feed, chatId, onDomWrite, reading, clearance: headerClearance, band, place,
+    const decks = createRelayDecks({ feed, chatId, present, onDomWrite, reading, clearance: headerClearance, band, place,
         hasOlderHistory: () => Boolean(history()?.canOlder?.()) });
     // The room's search lands through the same reveal, leaving the keyboard in its field (chat_search.js). Open, it
     // covers the room as its work list does, which its bar says: the room's own news waits (room_notice.js).
@@ -177,8 +185,10 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         }
     };
 
-    const rowOf = (address) => (address ? [...feed.querySelectorAll('[data-row-address]')]
-        .find((node) => node.dataset.rowAddress === address) : null) || null;
+    const rowOf = (address) => {
+        const matches = address ? [...feed.querySelectorAll('[data-row-address]')].filter(node => node.dataset.rowAddress === address) : [];
+        return matches.find(node => node.matches('[data-reply-tile]')) || matches[0] || null;
+    };
 
     function markTarget(target, focus = true) {
         void target.offsetWidth;
@@ -423,32 +433,47 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             const title = bubble.querySelector('.chat-live-line-title')?.textContent || '';
             const words = bubble.dataset.rowWords || (role === 'assistant' ? (body || title) : (title || body));
             const rawTs = /^row:-?\d+@([^#]+)#/.exec(address)?.[1] || '';
+            const label = bubble.dataset.replyAuthor;
             return { address, chat_id: chatId, role, kind: role === 'system' ? 'system' : 'message',
-                author_label: DEFAULT_AUTHOR[role], author_default: true, snippet: replySnippet(words),
+                author_label: label || DEFAULT_AUTHOR[role], snippet: replySnippet(words),
+                ...(!label || bubble.dataset.replyAuthorDefault === '1' ? { author_default: true } : {}),
                 ts: Number.isFinite(Date.parse(rawTs)) ? rawTs : '',
                 task_id: bubble.closest?.('.chat-live-card')?.dataset?.taskId || '' };
         }
-        const caption = bubble.matches('[data-reply-caption]') ? bubble : null;
-        if (caption) bubble = bubble.closest('.chat-bubble');
+        // A caption, or a photo or file of a delivered group, is a row of its own: its words are its caption alone.
+        const part = bubble.matches('[data-reply-caption], [data-reply-tile]') ? bubble : null;
+        if (part) bubble = bubble.closest('.chat-bubble');
+        // A group's own frame quotes none of its photos or files (each is its row), nor their menus or players.
+        if (!bubble || (!part && bubble.matches('.chat-bubble.is-multiple[data-media-group]'))) return null;
+        const tiles = part ? [] : bubble.querySelectorAll(':scope > .message [data-reply-tile]');
+        const tile = part?.dataset.replyTile !== undefined ? part
+            : tiles.length === 1 && tiles[0].dataset.rowAddress === address ? tiles[0] : null;
+        const body = bubble.querySelector(':scope > .message');
+        const tileWords = tile && replyTileText(tile);
+        const caption = part?.dataset.replyCaption !== undefined ? part
+            : tileWords ? tileWords.caption
+            : body?.dataset.replyCaption !== undefined && body.dataset.rowAddress === address ? body : null;
         // A card display is still its sender's bubble: only its passages are off (`data-reply-excerpt-disabled`).
         const role = ROLE_NAMES.find((name) => bubble.classList.contains(name)) || '';
-        const words = askedWords(caption) || askedWords(bubble.querySelector(':scope > .message'))
-            || askedWords(bubble.querySelector('.chat-quiz-question')) || bubble.dataset.rowWords || '';
+        const words = tileWords ? tileWords.text : part || caption ? askedWords(caption)
+            : bubble.dataset.publicationWords ?? ((body?.querySelector('.chat-gallery-grid, .chat-file-grid, .chat-media-player')
+                ? '' : askedWords(body)) || askedWords(bubble.querySelector('.chat-quiz-question')) || bubble.dataset.rowWords || '');
         const sender = bubble.querySelector(':scope > .sender, :scope > .chat-bubble-voice > .sender');
         // A signed notice's literal display is a host receipt line followed by its program's words.
         const notice = role === 'system' && bubble.dataset.systemType === 'project_notice'
             && bubble.dataset.replyAuthor && bubble.dataset.replyAuthorDefault !== '1';
         const snippet = replyLine(notice ? words.split('\n').slice(1).join('\n') : words);
-        const sourceAuthor = caption?.dataset.sourceAuthor ? caption.dataset : null;
-        const label = sourceAuthor?.sourceAuthor || bubble.dataset.replyAuthor;
-        const defaultAuthor = sourceAuthor ? sourceAuthor.sourceAuthorDefault === '1'
+        // The quoted row's own author and time, as its caption or tile states them.
+        const source = (caption?.dataset.sourceTs !== undefined ? caption : tile)?.dataset || null;
+        const label = source?.sourceAuthor || bubble.dataset.replyAuthor;
+        const defaultAuthor = source?.sourceAuthor ? source.sourceAuthorDefault === '1'
             : bubble.dataset.replyAuthorDefault === '1' || (!label && role === 'system');
         return { address, chat_id: chatId, role,
             author_label: label || (defaultAuthor ? DEFAULT_AUTHOR[role] : sender?.textContent) || '',
             ...(defaultAuthor ? { author_default: true } : {}),
             kind: bubble.querySelector('.chat-quiz-card') ? 'question' : 'message', snippet,
             ...(notice && !snippet ? { unresolved: true } : {}),
-            ts: caption ? caption.dataset.sourceTs || '' : bubble.dataset.ts ? new Date(Number(bubble.dataset.ts)).toISOString() : '',
+            ts: source ? source.sourceTs || '' : bubble.dataset.ts ? new Date(Number(bubble.dataset.ts)).toISOString() : '',
             task_id: bubble.dataset.taskId || '' };
     }
 
@@ -537,20 +562,18 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     const directQuote = (bubble) => [...(bubble?.children || [])].find((child) => child.classList?.contains('chat-quote')) || null;
 
     /**
-     * Reconcile the host-derived question quote (`reply_to.derived_question === true`) on an already-mounted owner
-     * bubble. Only that derived quote is added, replaced or removed; an explicit owner Reply (a quote without
-     * `data-derived-question="1"`) is never touched, and an incomplete live frame (`!authoritative` or `also_rooms`)
-     * never removes a derived quote already shown. Focus inside a replaced or removed quote is preserved, and a quote
-     * that leaves releases its fades as every other leaving quote does.
+     * Reconcile the host-derived question quote on an already-mounted owner bubble. An explicit Reply already
+     * shown is left intact; the first exact history row of a confirmed append (`savedPending`) can fill an absent
+     * explicit quote as well. An incomplete live frame never removes a derived quote. A quote that leaves releases
+     * its fades and returns focus if it held it.
      */
-    function syncDerivedQuestion(bubble, row, { authoritative = false } = {}) {
+    function syncDerivedQuestion(bubble, row, { authoritative = false, savedPending = false } = {}) {
         if (!bubble?.classList?.contains('user')) return false;
         const existing = directQuote(bubble);
         const derived = row?.reply_to?.derived_question === true;
-        // An explicit Reply, or a bubble with no quote and none derived, is left as it is at once.
-        if (existing ? existing.dataset.derivedQuestion !== '1' : !derived) return false;
         const sharedLive = Array.isArray(row?.also_rooms) && row.also_rooms.length > 0;
-        const incoming = derived ? normalizeReplyRef(row.reply_to) : null;
+        const incoming = derived || (savedPending && !existing) ? normalizeReplyRef(row?.reply_to) : null;
+        if (existing ? existing.dataset.derivedQuestion !== '1' : !incoming) return false;
         const doc = bubble.ownerDocument || feed.ownerDocument || globalThis.document;
         const hadFocus = Boolean(existing && doc?.activeElement && existing.contains?.(doc.activeElement));
         if (incoming) {
@@ -648,19 +671,21 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             if (bubble && address) {
                 if (!bubble.classList?.contains('has-reply')) mountControl(bubble);
                 else bubbleActions.sync(bubble);
+                selection.refreshFor(bubble);
             }
         },
         /**
          * The host's saved row for the owner's own echo: the bubble takes its address and, with it, its Reply. A
          * canonical row the caller matched to the retained copy it already shows by that copy's exact origin
-         * (`verified`) adopts that copy, an id-less one included; a copy alone, unverified, takes none.
+         * (`verified`) adopts that copy, an id-less one included. A host-pending append learns its address only from
+         * its row-save receipt, never the owner echo's client id.
          */
         adopt(row, verified = null) {
             const cmid = String(row?.client_message_id || '');
             const address = String(row?.row_address || '');
-            if (row?.role !== 'user' || !(cmid || verified) || !address || row.origin_projected) return false;
+            if (row?.role !== 'user' || !(cmid || verified) || !address || row.origin_projected || verified?.dataset.pendingRow) return false;
             const bubble = verified || [...feed.querySelectorAll('.chat-bubble.user[data-client-message-id]')]
-                .find((node) => node.dataset.clientMessageId === cmid && !node.dataset.rowAddress
+                .find((node) => node.dataset.clientMessageId === cmid && !node.dataset.rowAddress && !node.dataset.pendingRow
                     && !node.dataset.originProjected && Number(node.dataset.ownerChatId ?? chatId) === ownerRowRoom(row, chatId));
             if (bubble && row.reply_excerpt_disabled) bubble.dataset.replyExcerptDisabled = '1';
             stampAuthor(bubble, row);
@@ -678,6 +703,8 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             }
             if (!bubble.querySelector(':scope > .chat-message-actions > .chat-message-reply')) mountControl(bubble);
             syncDerivedQuotes(bubble);
+            selection.refreshFor(bubble);
+            onAdopt(bubble);
             return true;
         },
         syncDerivedQuestion,
@@ -699,6 +726,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         frameField: (ref = staged) => (ref ? { reply_to: ref.address, ...(ref.excerpt ? { reply_excerpt: ref.excerpt } : {}) } : {}),
         canSelect: selection.canSelect,
         selectText: selection.select,
+        refreshSelection: selection.refreshFor,
         /** The local echo of a reply, shaped like a row so it draws the same quote (it has no row address yet). */
         echoRow: () => (staged ? { reply_to: staged } : null),
         clear,

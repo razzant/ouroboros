@@ -1210,6 +1210,99 @@ def test_the_lane_waits_for_the_answer_it_put_back_for_a_busy_room(tmp_path, mon
     assert not [ack for ack in _acks(frames) if ack.get("status") == "unanswered"]
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["behind-progress", "taken-restart-tail"])
+def test_registered_relay_return_transfers_ordinary_answer_coverage(tmp_path, monkeypatch, restart):
+    import threading
+    from collections import OrderedDict, deque
+
+    from ouroboros import dialogue_retry
+    from ouroboros.chat_chain import format_address
+    from ouroboros.server_event_consumers import release_delivery
+    from ouroboros.tools.owner_delivery import deliver_owner_event
+    from supervisor import events_chat_delivery, message_bus, progress_delivery, terminal_delivery
+    from supervisor.event_observation import ObservedEventQueue
+    from tests._dialogue import chat_rows
+
+    # drain() serves every root. Neither inherit another test's backlog nor leave our Restart tail for it.
+    monkeypatch.setattr(dialogue_retry, "_rows", OrderedDict())
+    monkeypatch.setattr(dialogue_retry, "_bytes", 0)
+    monkeypatch.setattr(dialogue_retry, "_requested", threading.Event())
+    # Both variants use the same relay id. They cannot share a process's send receipts.
+    monkeypatch.setattr(events_chat_delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
+    bridge, frames = _bridge(tmp_path, monkeypatch)
+    _start(tmp_path)
+    first = _deliver(tmp_path, bridge)
+    ctx = _turn(tmp_path)
+    _drain(ctx, tmp_path, "cm-2")
+    bus = _live_bus(monkeypatch, ObservedEventQueue())
+    ctx.event_queue = bus
+    did = "relay-return:held-reply"
+    event = {"type": "send_message", "chat_id": 1, "task_id": "t1", "text": "Staging it is.",
+             "system_type": "relay_reply", "delivery_id": did, "format": "markdown"}
+    assert terminal_delivery.register_pending_delivery(tmp_path, event)  # tool's original, before _answering stamps it
+    assert deliver_owner_event(ctx, event) == "live"
+    (envelope,) = bus.drain(1)
+    live = envelope[0]
+    assert live["progress_meta"]["answers_owner_rows"] == [format_address(first)]
+    assert dialogue_retry.retain_progress(tmp_path, {"chat_id": 1, "task_id": "t1", "text": "earlier step",
+                                                    "ts": "2026-01-01T00:00:00Z", "is_progress": True}, lineage=("t1",))
+    host = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, EVENT_Q=bus,
+                           send_with_budget=message_bus.send_with_budget, append_jsonl=lambda *_a, **_kw: None)
+    if restart:
+        import time
+
+        from ouroboros import owned_shutdown, server_control, server_maintenance
+
+        latch = threading.Lock()
+        monkeypatch.setattr(server_maintenance, "host_duty", lambda _: SimpleNamespace(latch=latch))
+        monkeypatch.setattr(server_control, "panic_termination_requested", lambda: False)
+        monkeypatch.setattr(owned_shutdown, "stop_deadline", lambda: None)
+        before, = terminal_delivery.pending_deliveries(tmp_path)
+        missing = {**live, "delivery_id": "relay-return:no-such-debt"}
+        server_control.finish_supervisor_progress(tmp_path, None, deadline=time.monotonic() + 2,
+                                                  taken_tail=(live, missing))
+        saved, = terminal_delivery.pending_deliveries(tmp_path)
+        assert saved == {**before, "progress_meta": {**(before.get("progress_meta") or {}),
+                                                      "answers_owner_rows": [format_address(first)]}}
+        assert not [row for row in chat_rows(tmp_path) if row.get("delivery_id") == did]
+        assert events_chat_delivery.unsaved_deferred_delivery_count(tmp_path) == 0
+    else:
+        assert not events_chat_delivery._handle_send_message(live, host)
+    release_delivery(bus, live)
+    assert not bus.answers_delivery_outstanding("t1")
+    assert progress_delivery.awaiting_owner_answer(tmp_path, "t1") is not restart
+    if restart:
+        host.EVENT_Q = bus = _live_bus(monkeypatch, ObservedEventQueue())  # the successor's own bus
+    _deliver(tmp_path, bridge, cmid="cm-3")  # a different, later correction was never covered by this answer
+    _end(tmp_path)
+    assert _settle(tmp_path, bridge, lane=True) is None and _replay(tmp_path, "cm-2")["status"] == "delivered"
+    if not restart:
+        assert terminal_delivery.replay_pending_deliveries(tmp_path, event_queue=bus) == []
+    owed, = terminal_delivery.pending_deliveries(tmp_path)
+    assert owed["progress_meta"]["answers_owner_rows"] == [format_address(first)]
+    assert not [row for row in chat_rows(tmp_path) if row.get("delivery_id") == did]
+    if restart:
+        monkeypatch.setattr(terminal_delivery, "_REPLAY_MIN_AGE_SEC", 0.0)
+    else:
+        assert dialogue_retry.drain() == 1
+    assert terminal_delivery.replay_pending_deliveries(tmp_path, event_queue=bus) == [did]
+    if restart:  # the serving generation resumes the persisted, ordinary delivery via its bus
+        assert bus.delivery_outstanding(did) and bus.answers_delivery_outstanding("t1")
+        assert not terminal_delivery.already_delivered(tmp_path, did)
+        (replayed,) = bus.drain(1)
+        assert events_chat_delivery._handle_send_message(replayed[0], host)
+        release_delivery(bus, replayed[0])
+    assert terminal_delivery.already_delivered(tmp_path, did)
+    assert terminal_delivery.replay_pending_deliveries(tmp_path, event_queue=bus) == []
+    assert not bus.delivery_outstanding(did)
+    row, = [row for row in chat_rows(tmp_path) if row.get("delivery_id") == did]
+    assert row["answers_owner_rows"] == [format_address(first)]
+    assert _settle(tmp_path, bridge, lane=True) == (0 if restart else 1)
+    assert _replay(tmp_path, "cm-2")["status"] == "delivered"
+    assert _replay(tmp_path, "cm-3")["status"] == "unanswered"
+    assert len([ack for ack in _acks(frames) if ack.get("status") == "unanswered"]) == 1
+
+
 @pytest.mark.parametrize("answers_after_recovery", [False, True], ids=["unknown-only", "known-next-send"])
 def test_a_text_whose_sender_could_not_read_the_room_never_reads_as_no_answer(
         tmp_path, monkeypatch, answers_after_recovery):

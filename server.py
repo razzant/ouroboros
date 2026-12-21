@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from functools import partial
 # Before any import resolves a path: the executing checkout is the implicit repository and the data root is
 # settled; an explicit value wins, and APP_ROOT alone never silently leaves historical memory (#1239).
 from ouroboros.launch_roots import enter_direct  # noqa: E402 — standard library only
@@ -26,9 +27,10 @@ import uvicorn
 from ouroboros.server_control import (PanicIngress, drain_display_projections, execute_panic_stop as _execute_panic_stop_impl,
                                       exit_after_shutdown, finish_display_and_socket_lines, finish_supervisor_telemetry,
                                       _half_of_the_grace_left, finish_consciousness_tick, panic_termination_requested,
+                                      SUPERVISOR_JOIN_SEC, dialogue_exit_facts, finish_supervisor_progress,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
-                                       stop_owned_work)
+                                       stop_begun, stop_owned_work)
 from ouroboros.server_auth import (
     NetworkAuthGate, recall_serving_app,
     get_network_auth_startup_warning,
@@ -41,7 +43,6 @@ from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
-from ouroboros.task_finalization import host_operation_reply_kwargs
 from ouroboros import usage_store  # the boot import of the retired journal (run_startup_phase below)
 from ouroboros.gateway import collect_routes
 from ouroboros.gateway import settings as _gateway_settings
@@ -84,7 +85,7 @@ from ouroboros.server_liveness import (  # noqa: F401
     _chat_turn_wedged,
     _start_supervisor_liveness_watchdog,
     _supervisor_loop_stalled,
-    drain_worker_events, publish_supervisor_load,
+    drain_foreground, drain_worker_events, publish_supervisor_load,
 )
 from ouroboros.server_event_consumers import rotate_worker_event_journals, start_telemetry, telemetry_in_flight
 from ouroboros.server_maintenance import (  # noqa: F401
@@ -105,7 +106,7 @@ from ouroboros.server_maintenance import (  # noqa: F401
 )
 from ouroboros.ui_translation import start_background as _start_ui_translation
 from supervisor.workspace_preparation import start_generation as _start_preparation_generation
-from supervisor.event_observation import ProgressRetryWait, pending_idle_observations
+from supervisor.event_observation import pending_idle_observations
 from ouroboros import server_restart as _restart_lifecycle
 from ouroboros.server_restart import (  # noqa: F401
     _begin_task_teardown, _live_running_task_ids, _managed_update_pending_kwargs,
@@ -254,22 +255,8 @@ def _await_extensions_ready(*stops: threading.Event | None) -> bool:
     return wait_event(_extensions_ready, _exit_signalled, _supervisor_stop, _restart_requested, *(s for s in stops if s is not None))
 
 
-def _preserve_unprocessed_updates(bridge, updates, consumed: int) -> int:
-    """Best effort, never raises: hand the tail behind the ``consumed``-th update back to the bridge, ids
-    intact, for this process's next read; what is not kept is logged as lost.
-    Memory only: it dies with process exit; accepted rows outlive it."""
-    tail, requeue, kept = list(updates[consumed:]), getattr(bridge, "requeue_updates", None), 0
-    try:
-        if tail and callable(requeue):
-            kept = int(requeue(tail) or 0)
-    except Exception as exc:
-        log.error("Bridge %s hand-back raised: %s", type(bridge).__name__, exc, exc_info=True)
-    if kept < len(tail):
-        log.error("Bridge %s cannot take back %d unprocessed update(s); they are lost", type(bridge).__name__, len(tail) - kept)
-    return kept
-
-
-def _process_bridge_updates(bridge, offset: int, ctx: Any, *, timeout: float = 1) -> int:
+def _process_bridge_updates(bridge, offset: int, ctx: Any, *, timeout: float = 1, offset_state=None) -> int:
+    from supervisor.message_bus import preserve_unprocessed_updates
     updates = bridge.get_updates(offset=offset, timeout=timeout)
     cursor = [0]  # updates taken up so far, the one in flight included
     try:
@@ -278,13 +265,18 @@ def _process_bridge_updates(bridge, offset: int, ctx: Any, *, timeout: float = 1
         # The failing update is the crash the loop accounts for; the ones behind it were
         # only dequeued, never handled, and come back next tick (the hand-back never raises).
         failed = (updates[cursor[0] - 1] if 0 < cursor[0] <= len(updates) else {}).get("update_id")
-        kept = _preserve_unprocessed_updates(bridge, updates, cursor[0])
+        if offset_state is not None and type(failed) is int:
+            offset_state[0] = failed + 1  # the failing update was taken; only the tail comes back
+        kept = preserve_unprocessed_updates(bridge, updates, cursor[0])
         log.error("Bridge update %s failed: %s; %d later update(s) handed back to the bridge", failed, exc, kept)
         raise
 
 
+_drain_foreground = partial(drain_foreground, sys.modules[__name__])
+
+
 def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: list) -> int:
-    from supervisor.message_bus import coerce_chat_identity, record_inbound_message
+    from supervisor.message_bus import coerce_chat_identity, preserve_unprocessed_updates, record_inbound_message
     from ouroboros.chat_uploads import attachment_placeholder, local_message_words
     from ouroboros.dialogue_provenance import declared_author
 
@@ -306,12 +298,9 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         source = str(msg.get("source") or "web")
         sender_session_id = str(msg.get("sender_session_id") or "")
         client_message_id = str(msg.get("client_message_id") or "")
-        transport = msg.get("transport") if isinstance(msg.get("transport"), dict) else {}
         image_base64 = str(msg.get("image_base64") or "")
         image_mime = str(msg.get("image_mime") or "image/jpeg")
         image_caption = str(msg.get("image_caption") or "")
-        task_constraint = msg.get("task_constraint") if isinstance(msg.get("task_constraint"), dict) else None
-        image_data = (image_base64, image_mime, image_caption) if image_base64 else None
         declared = declared_author(msg.get("accepted_source_row"))
         log_text = text if declared else local_message_words(source, text, image_caption) or attachment_placeholder(image_base64, msg.get("task_metadata"))
         now_iso = utc_now_iso()
@@ -331,7 +320,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                     "bridge_generation": upd.get("bridge_generation", ""),
                     "text": text,
                     "caption": image_caption,
-                    "transport": transport,
+                    "transport": msg.get("transport") if isinstance(msg.get("transport"), dict) else {},
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -356,7 +345,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         st = ctx.load_state()
         if getattr(bridge, "panic", None) is not None:
             bridge.panic.observe_owner(st)
-        from ouroboros.server_control import command_line, external_owner_binding
+        from ouroboros.server_control import command_line, command_reply_kwargs, external_owner_binding
 
         ext_known, owner_ext_id, bound_pair = external_owner_binding(st)
         bound_owner = external_identity_present and ext_known and owner_ext_id is not None and bound_pair == (user_id, chat_id)
@@ -378,7 +367,8 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 task_metadata["_host_operation"] = True
         reply_source = origin_message_ref if msg.get("accepted_source_ref") else None
         def reply(body: str, status: str = "completed", said=None) -> None:  # said: a host notice's fields (principle 7)
-            ctx.send_with_budget(chat_id, body, **host_notice.carried(host_operation_reply_kwargs(reply_source, status, client_message_id), said), role="system", system_type="command_reply")
+            kwargs = command_reply_kwargs(msg, reply_source, status, client_message_id, bound_external_owner=bound_external_owner)
+            ctx.send_with_budget(chat_id, body, **host_notice.carried(kwargs, said), role="system", system_type="command_reply")
         def bind_primary_owner(live: dict) -> None:
             # Global owner = primary chat for outbound notices (web on desktop, the first
             # transport on headless Colab), bound once — only into a slot KNOWN to be empty.
@@ -435,7 +425,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             if not ok:
                 reply(host_notice.fixed_source("restart_cancelled"), "failed", host_notice.fields("restart_cancelled", details=restart_msg))
                 continue
-            _preserve_unprocessed_updates(bridge, updates, cursor[0])  # best effort; this generation handles nothing more
+            preserve_unprocessed_updates(bridge, updates, cursor[0])  # best effort; this generation handles nothing more
             return offset  # Remaining accepted rows stay durable; no replay is promised.
         elif lowered == "/review" or lowered.startswith("/review "):
             # Target the requesting chat so the ack and results return to the
@@ -486,8 +476,8 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                     "text": text,
                     "image_caption": image_caption,
                     "client_message_id": client_message_id,
-                    "image_data": image_data,
-                    "task_constraint": task_constraint,
+                    "image_data": (image_base64, image_mime, image_caption) if image_base64 else None,
+                    "task_constraint": msg.get("task_constraint") if isinstance(msg.get("task_constraint"), dict) else None,
                     "task_metadata": task_metadata,
                     "log_text": log_text, "origin_message_ref": origin_message_ref,
                     "accepted_source_row": msg.get("accepted_source_row") if reply_source else None,
@@ -696,8 +686,8 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         ))
 
         from supervisor.message_bus import send_with_budget
+        from supervisor.progress_writer import ProgressWriter
         from ouroboros.consciousness import BackgroundConsciousness, owner_chat_of
-        import types
 
         prior_worker_pids = _startup_worker_pids(DATA_DIR)
         interrupted_running = []
@@ -763,10 +753,12 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             _consciousness.start()
             log.info("Background consciousness auto-restored from saved state.")
 
-        _event_ctx = types.SimpleNamespace(
+        dispatch_stopping = lambda: stop_begun() or stop_requested(include_restart=False)  # noqa: E731
+        progress_writer = ProgressWriter.for_bridge(DATA_DIR, bridge, stopping=dispatch_stopping)
+        _event_ctx = SimpleNamespace(
             DRIVE_ROOT=DATA_DIR, REPO_DIR=REPO_DIR,
             BRANCH_DEV=branch_dev, BRANCH_STABLE=branch_stable,
-            bridge=bridge, WORKERS=WORKERS, PENDING=PENDING, RUNNING=RUNNING,
+            bridge=bridge, progress_writer=progress_writer, WORKERS=WORKERS, PENDING=PENDING, RUNNING=RUNNING,
             send_with_budget=send_with_budget, load_state=load_state, save_state=save_state,
             update_state=update_state,
             update_budget_from_usage=update_budget_from_usage, append_jsonl=append_jsonl,
@@ -816,94 +808,98 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         BOOT.step_ended("supervisor")
     note_supervisor_ready()
 
-    offset = 0
+    offset = [0]
     crash_count = 0
     _last_custody_reap = [0.0]  # due on the first tick, off-loop: the generation's first delegated reconcile, recovered checking copies
     _last_review_job_reconcile = [time.time()]
     # The watchdog was started before startup recovery; never start another here.
-    tick_publisher_started()  # queue marks publish on this loop's tick while it lives (queue_publication)
-    start_queue_writer()  # ...and their documents are written on the publisher thread, never on this one
-    display_projections.bind(_event_ctx)  # the exit's last display pass takes a mark no tick took (drain)
-    telemetry = None
-    while not _restart_requested.is_set() and not _supervisor_stop.is_set() and not _exit_signalled.is_set():
+    try:
+        tick_publisher_started()  # queue marks publish on this loop's tick while it lives (queue_publication)
+        start_queue_writer()  # ...and their documents are written on the publisher thread, never on this one
+        display_projections.bind(_event_ctx)  # the exit's last display pass takes a mark no tick took (drain)
+        telemetry = None
+        while not _restart_requested.is_set() and not _supervisor_stop.is_set() and not _exit_signalled.is_set():
+            try:
+                _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "events", new_tick=True), time.monotonic()
+                if progress_writer is None or not progress_writer.pending:
+                    rotate_worker_event_journals(DATA_DIR)
+                if stop_requested():
+                    break
+                event_q = get_event_q()  # the bus fact first: no dead worker is handed to the reaper on a dead bus
+                if telemetry is None:
+                    telemetry = start_telemetry(event_q, _event_ctx, stopping=stop_requested)
+                if progress_writer is None or not progress_writer.pending:
+                    ensure_workers_healthy()
+                backlog = _drain_foreground(
+                    event_q, _event_ctx, _loop_liveness, offset, on_restart=_handle_restart_in_supervisor,
+                    stopping=dispatch_stopping,
+                    restart_requested=lambda: _restart_requested.is_set() or _restart_lifecycle._OWNER_STOP_BEGAN.is_set(),
+                    split_telemetry=telemetry is not None and telemetry.splitting(),
+                )
+                if stop_requested():
+                    break  # drained usage reaches state.json in the generation's last display pass
+
+                _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "maintenance"), time.monotonic()
+                enforce_due_task_timeouts(lambda **window: pending_idle_observations(event_q, **window))
+                _periodic_supervisor_maintenance(  # starts the off-loop duties, the turn's display projections last
+                    _last_custody_reap, _last_review_job_reconcile, stop_event=_watchdog_stop, ctx=_event_ctx,
+                )
+                _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "assign"), time.monotonic()
+                # The requester's finalization starts the drain; its accepted intent
+                # already holds independent starts. Existing trees still finish.
+                draining = _check_pending_restart_drain(_event_ctx)
+                if not draining and not _restart_lifecycle.agent_restart_pending():
+                    try:
+                        from ouroboros.post_task_evolution import apply_pending_request
+                        from supervisor import state as _pte_state
+
+                        apply_pending_request(_pte_state.DRIVE_ROOT)
+                    except Exception:
+                        log.debug("Post-task evolution apply failed", exc_info=True)
+                    enqueue_evolution_task_if_needed()
+                if _restart_requested.is_set():
+                    break  # restart just triggered (drain done) — exit without assigning new work (bridge intake already ran early this iteration)
+                assign_tasks()
+                if publish_queue_changes() is False:  # captured here, written by the publisher thread; None: a saved queue kept as it is
+                    raise RuntimeError("queue publication failed")
+                if (clock := _consciousness) is not None and not draining and not _restart_lifecycle.agent_restart_pending():
+                    try:
+                        clock.tick_background(time.time(), stopping=lambda clock=clock: _consciousness is not clock or stop_requested())
+                    except Exception:
+                        log.warning("Consciousness alarm tick failed", exc_info=True)
+
+                crash_count = 0
+                publish_supervisor_load(event_q, DATA_DIR)  # one row a minute, never under Q; never raises
+                if not backlog:
+                    time.sleep(0.5)  # a turn that hit its events bound drains the backlog at full speed
+
+            except Exception as exc:
+                if _supervisor_stop.is_set() or _restart_requested.is_set() or _exit_signalled.is_set() or panic_termination_requested():
+                    # A shutdown-torn Manager proxy is not a supervisor crash; nor is the bus Panic itself killed.
+                    log.info("Supervisor loop exiting on shutdown: %s", exc)
+                    break
+                # Two causes, one door (end_generation_on_fault): the core is lost (the bus fact, confirmed for a proxy error too; no retries) or the third consecutive failure on a live bus.
+                bus_exitcode = exc.exitcode if isinstance(exc, EventBusLost) else event_bus_exitcode()
+                if bus_exitcode is not None:
+                    _supervisor_ready.clear()
+                    end_generation_on_fault(FAULT_BUS_LOST, exitcode=bus_exitcode, error=exc)
+                    break
+                crash_count += 1
+                log.error("Supervisor loop crash #%d: %s", crash_count, exc, exc_info=True)
+                if crash_count >= 3:
+                    _supervisor_ready.clear()
+                    end_generation_on_fault(FAULT_LOOP_FAILED, error=exc)
+                    break
+                # Backoff on the stop event, not time.sleep, so a shutdown is prompt.
+                _supervisor_stop.wait(min(30, 2 ** crash_count))
+    finally:
+        progress_deadline = time.monotonic() + SUPERVISOR_JOIN_SEC if stop_requested() and not fault_cancel_reason() else None
+        _watchdog_stop.set()
         try:
-            _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "events", new_tick=True), time.monotonic()
-            rotate_worker_event_journals(DATA_DIR)
-            if stop_requested():
-                break
-            event_q = get_event_q()  # the bus fact first: no dead worker is handed to the reaper on a dead bus
-            if telemetry is None:
-                telemetry = start_telemetry(event_q, _event_ctx, stopping=stop_requested)
-            ensure_workers_healthy()
-            backlog = drain_worker_events(
-                event_q, _event_ctx, _loop_liveness, on_restart=_handle_restart_in_supervisor,
-                inbox_pending=getattr(bridge, "has_pending_inbox", None),
-                stopping=lambda: stop_requested(include_restart=False), restart_requested=_restart_requested.is_set,
-                split_telemetry=telemetry is not None and telemetry.splitting(),
-            )
-            if stop_requested():
-                break  # drained usage reaches state.json in the generation's last display pass
-
-            # Poll with ready work; a blocked progress retry waits here so inbox input can wake it.
-            wait = backlog.seconds if isinstance(backlog, ProgressRetryWait) else (0 if backlog else 1)
-            offset = _process_bridge_updates(bridge, offset, _event_ctx, timeout=wait)
-
-            _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "maintenance"), time.monotonic()
-            enforce_due_task_timeouts(lambda **window: pending_idle_observations(event_q, **window))
-            _periodic_supervisor_maintenance(  # starts the off-loop duties, the turn's display projections last
-                _last_custody_reap, _last_review_job_reconcile, stop_event=_watchdog_stop, ctx=_event_ctx,
-            )
-            _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "assign"), time.monotonic()
-            # The requester's finalization starts the drain; its accepted intent
-            # already holds independent starts. Existing trees still finish.
-            draining = _check_pending_restart_drain(_event_ctx)
-            if not draining and not _restart_lifecycle.agent_restart_pending():
-                try:
-                    from ouroboros.post_task_evolution import apply_pending_request
-                    from supervisor import state as _pte_state
-
-                    apply_pending_request(_pte_state.DRIVE_ROOT)
-                except Exception:
-                    log.debug("Post-task evolution apply failed", exc_info=True)
-                enqueue_evolution_task_if_needed()
-            if _restart_requested.is_set():
-                break  # restart just triggered (drain done) — exit without assigning new work (bridge intake already ran early this iteration)
-            assign_tasks()
-            if publish_queue_changes() is False:  # captured here, written by the publisher thread; None: a saved queue kept as it is
-                raise RuntimeError("queue publication failed")
-            if (clock := _consciousness) is not None and not draining and not _restart_lifecycle.agent_restart_pending():
-                try:
-                    clock.tick_background(time.time(), stopping=lambda clock=clock: _consciousness is not clock or stop_requested())
-                except Exception:
-                    log.warning("Consciousness alarm tick failed", exc_info=True)
-
-            crash_count = 0
-            publish_supervisor_load(event_q, DATA_DIR)  # one row a minute, never under Q; never raises
-            if not backlog:
-                time.sleep(0.5)  # a turn that hit its events bound drains the backlog at full speed
-
-        except Exception as exc:
-            if _supervisor_stop.is_set() or _restart_requested.is_set() or _exit_signalled.is_set() or panic_termination_requested():
-                # A shutdown-torn Manager proxy is not a supervisor crash; nor is the bus Panic itself killed.
-                log.info("Supervisor loop exiting on shutdown: %s", exc)
-                break
-            # Two causes, one door (end_generation_on_fault): the core is lost (the bus fact, confirmed for a proxy error too; no retries) or the third consecutive failure on a live bus.
-            bus_exitcode = exc.exitcode if isinstance(exc, EventBusLost) else event_bus_exitcode()
-            if bus_exitcode is not None:
-                _supervisor_ready.clear()
-                end_generation_on_fault(FAULT_BUS_LOST, exitcode=bus_exitcode, error=exc)
-                break
-            crash_count += 1
-            log.error("Supervisor loop crash #%d: %s", crash_count, exc, exc_info=True)
-            if crash_count >= 3:
-                _supervisor_ready.clear()
-                end_generation_on_fault(FAULT_LOOP_FAILED, error=exc)
-                break
-            # Backoff on the stop event, not time.sleep, so a shutdown is prompt.
-            _supervisor_stop.wait(min(30, 2 ** crash_count))
-    _watchdog_stop.set()  # every ordinary exit (restart, shutdown, crash death) stops this generation's watchdog
-    stop_queue_writer()  # ...and its queue writer: the doors after the loop publish synchronously where they stand
-    _supervisor_thread = None
+            stop_queue_writer()  # the doors after the loop publish synchronously where they stand
+        finally:
+            finish_supervisor_progress(DATA_DIR, progress_writer, deadline=progress_deadline, taken_tail=_event_ctx.__dict__.pop("taken_restart_tail", ()))
+            _supervisor_thread = None
 
 
 # Re-check deferred restarts each tick; sleeping here would block task_done.
@@ -924,8 +920,8 @@ def _perform_supervisor_restart(ctx: Any, *, restart_reason="agent_restart_reque
 
 
 def _boot_stopping(*, include_restart=True) -> bool:
-    return (panic_termination_requested() or (include_restart and _restart_requested.is_set())
-            or _supervisor_stop.is_set() or _exit_signalled.is_set() or _restart_lifecycle._OWNER_STOP_BEGAN.is_set())
+    return (panic_termination_requested() or _supervisor_stop.is_set() or _exit_signalled.is_set()
+            or (include_restart and (_restart_requested.is_set() or _restart_lifecycle._OWNER_STOP_BEGAN.is_set())))
 
 
 def _wait_for_supervisor_update_finalize(*, stopping=None) -> Optional[bool]:
@@ -1016,7 +1012,6 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
                                              chat_id=chat_id, **(send_kwargs or {}))
             return True
         from supervisor import state, git_ops
-        from types import SimpleNamespace
         state.init(DATA_DIR)
         branch_dev, branch_stable = _runtime_branch_defaults()
         git_ops.init(REPO_DIR, DATA_DIR, "", branch_dev, branch_stable)
@@ -1257,7 +1252,7 @@ async def lifespan(app):
         # a killed worker or meet EOF. Bounded inside the force-exit budget; stop suppresses crash counting.
         supervisor_thread = _supervisor_thread
         if supervisor_thread is not None and supervisor_thread.is_alive():
-            supervisor_thread.join(timeout=2)
+            supervisor_thread.join(timeout=SUPERVISOR_JOIN_SEC)
         # Terminal custody FIRST: this is the teardown's one irreversible durable
         # write and every wait below it is best effort (ARCHITECTURE, Shutdown).
         try:
@@ -1417,9 +1412,11 @@ def _emergency_process_cleanup() -> dict:
         panic_kill_all()
     except Exception:
         pass
+    supervisor = _supervisor_thread  # includes final dialogue handoff after a timed-out join
     clock = sys.modules.get("ouroboros.consciousness")  # no cold import on teardown
     return {"worker_exits": worker_exits, "owned_stop": owned_stop, "display_pass_alive": not drain_display_projections(share),
             "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight()),
+            "supervisor_alive": supervisor is not None and supervisor.is_alive(), **dialogue_exit_facts(DATA_DIR),
             "live_children": multiprocessing.active_children() + live_background_children(background)}
 
 def main() -> int:

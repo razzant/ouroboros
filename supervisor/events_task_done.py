@@ -409,12 +409,170 @@ def _stored_child(task_id: Any, result: Dict[str, Any]) -> bool:
 
 
 def _push_terminal_log(ctx: Any, event: dict, result: dict) -> None:
+    _push_terminal_frame(ctx.DRIVE_ROOT, ctx.bridge, event, result)
+
+
+def _push_terminal_frame(root: Any, bridge: Any, event: dict, result: dict) -> None:
     from ouroboros.terminal_projection import live_terminal_event
 
     try:
-        ctx.bridge.push_log(live_terminal_event(ctx.DRIVE_ROOT, event, result or {}))
+        bridge.push_log(live_terminal_event(root, event, result or {}))
     except Exception:
         log.warning("Failed to forward task_done to live logs (card may not finalize)", exc_info=True)
+
+
+def _append_terminal_log(ctx: Any, event: dict) -> None:
+    try:
+        event["logged_at"] = utc_now_iso()  # the append observation; ts keeps completion time
+        append_jsonl(ctx.DRIVE_ROOT / "logs" / "events.jsonl", event)
+    except Exception:
+        log.warning("Failed to log task_done to events.jsonl", exc_info=True)
+
+
+def _terminal_log_options(ctx: Any, task: dict, result: dict, event: dict, writer: Any) -> dict:
+    from ouroboros.terminal_projection import terminal_answer_publication_pending
+    from supervisor.ended_work_helpers import WORK_FINISHED
+
+    tid = str(event.get("task_id") or "")
+    child = task.get("delegation_role") == "subagent" or (
+        not task and (result.get("cancel_origin") or {}).get("source") == WORK_FINISHED)
+    if not child and tid and terminal_answer_publication_pending(ctx.DRIVE_ROOT, tid, event):
+        child = _stored_child(tid, result)  # a reaped child can have a held final after leaving RUNNING
+        if not child:
+            # The lifecycle source remains factual. Both projections keep the already observed hold
+            # even if later settlement cannot take the publication lock.
+            event.update(task_phase="finalizing", outcome_final=False)
+    # The lifecycle source survives a lost optional child notice. Enrichment is still live-only.
+    _append_terminal_log(ctx, event)
+    return {"progress_writer": writer} if child and writer is not None else {}
+
+
+def _publish_task_done_projections(ctx, evt, task_id, task, result, done, *, waits=None) -> None:
+    """Publish the canonical Project row and its one Main continuation; the latter waits for synthesis."""
+    from ouroboros.post_task_checkpoint import settle_terminal_projection
+    from ouroboros.project_dialogue import append_terminal_task_projection
+
+    done = {**done, "_live_task_done": True}
+    append_terminal_task_projection(ctx.DRIVE_ROOT, str(task_id or ""), task, result, done)
+    # #1154: the early answer stays in the Project; Main hears once after the run really finished.
+    # The post-task callback re-enters the same continuation; a child or an already settled root owes nothing to Main.
+    settle_terminal_projection(ctx.DRIVE_ROOT, str(task_id or ""), task=task,
+                               event={**(evt if isinstance(evt, dict) else {}), **done}, waits=waits)
+
+
+def _defer_task_done_publication(writer, notice, root, bridge, task_id, task, done, result, answer_id="") -> None:
+    """Offer an ordinary notice on the foreground slot; a held answer owns both publications instead.
+
+    The ending carries the result task_done validated: a busy optional reread costs neither its summary nor its view."""
+    identity = {key: task[key] for key in ("chat_id", "project_id", "parent_task_id", "root_task_id", "delegation_role", "role")
+                if key in task}
+    validated = dict(result) if isinstance(result, dict) else {}
+
+    if answer_id or _stored_child(task_id, validated):
+        from ouroboros.project_completion_facts import recorded_attempt
+        from supervisor.progress_delivery import follow_child_answer
+
+        attempt = recorded_attempt(validated)
+        ending = {"task_attempt": attempt, "chat_id": done["chat_id"]}
+        status, answer = validated.get("status"), validated.get("result")
+        offered = False
+
+        def after_answer(disposition, *, may_send=None, saving=None):
+            nonlocal offered
+            allowed = saving or may_send or writer.may_publish
+            with acquisition_budget(0):
+                current = load_task_result(root, task_id, strict=True) or {}
+                if current and (recorded_attempt(current), current.get("status"), current.get("result")) != (attempt, status, answer):
+                    return True  # the validated ending no longer describes the current result
+                if not current or not allowed():
+                    return False
+                if notice is not None and saving is None and not offered:
+                    offered = True  # this optional live notice has no second send, even after an ambiguous commit
+                    notice(may_send=allowed)
+                return _continue_child_projection(root, task_id, identity, done, current, disposition,
+                                                  allowed=allowed, bridge=bridge if saving is None else None)
+
+        from ouroboros.store import acquisition_budget
+        from supervisor.event_observation import progress_ancestors
+
+        # The admitted chain, then the direct edges a legacy row keeps: these tasks' own answers follow this ending.
+        edges = (str(source.get(name) or "").strip() for source in (identity, validated)
+                 for name in ("parent_task_id", "root_task_id"))
+        ancestors = tuple(dict.fromkeys(
+            ancestor for ancestor in (*progress_ancestors(task), *edges) if ancestor and ancestor != str(task_id)))
+        if follow_child_answer(root, task_id, answer_id, ending, after_answer, ancestors=ancestors):
+            return  # the reply's existing owner releases the child's terminal publication, off the foreground lane
+
+    def publish_after_notice(*, saving=None) -> None:
+        from ouroboros.store import acquisition_budget
+        from ouroboros.terminal_projection import append_terminal_projection
+
+        with acquisition_budget(0):
+            try:
+                append_terminal_projection(root, task_id, identity, done, result=validated,
+                                           may_save=saving or writer.may_publish)
+            except Exception:
+                log.warning("Could not confirm the child's terminal projection for %s", task_id, exc_info=True)
+            if saving is None and writer.may_publish():
+                _push_terminal_frame(root, bridge, done, validated)
+
+    if notice is not None:
+        notice(offer_progress=writer.offer)
+    writer.after_publication(publish_after_notice)
+
+
+def _continue_child_projection(root, tid, task, done, result, disposition, *, allowed, bridge=None) -> bool:
+    """The local or Restart continuation is keyed to one previously validated terminal."""
+    from ouroboros.terminal_projection import _attempt, append_terminal_projection
+
+    def published(row):
+        marker = row.get("canonical_terminal_projection") or {}
+        return marker.get("attempt") == _attempt(result) and marker.get("summary_id") == f"task-terminal:{tid}"
+
+    if published(result):
+        return True  # a refused outbox acknowledgment can retry settlement, not a live Done
+    event = {**done, "terminal_delivery": disposition}
+    append_terminal_projection(root, tid, task, {**event, "_resume_child_projection": True},
+                               result=result, may_save=allowed)
+    # The append and the result receipt are separate. A retry heals the same row
+    # and only its own attempt's marker; a store refusal keeps this continuation.
+    current = load_task_result(root, tid, strict=True) or {}
+    if not published(current):
+        return False
+    if bridge is not None and allowed():
+        _push_terminal_frame(root, bridge, event, result)
+    return True
+
+
+def complete_saved_child_ending(root, tid, ending, disposition, *, may_send=None, saving=None) -> bool:
+    """After Restart, the outbox keeps only a locator; the same durable result supplies the card.
+
+    An exiting generation (``saving``) saves the card as the local continuation does, with no live frame."""
+    from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.store import acquisition_budget
+    from supervisor.message_bus import try_get_bridge
+
+    allowed = saving or may_send or (lambda: True)
+    if not allowed():
+        return False
+    with acquisition_budget(0):
+        result = load_task_result(root, tid, strict=True) or {}
+        if not result:
+            return False
+        attempt = recorded_attempt(result)
+        if attempt != ending.get("task_attempt") or not _stored_child(tid, result):
+            return True  # readable different source; this obligation has no authority there
+        done = {**carry_cost_meta(result), **{key: result[key] for key in (
+                    "parent_task_id", "root_task_id", "execution_owner", "artifact_status",
+                    "review_projection", "model_execution", "delegated_runs_unreconciled") if key in result},
+                "task_type": str(result.get("task_type") or ""), "reason_code": result.get("reason_code"),
+                "type": "task_done", "task_id": tid, "chat_id": ending["chat_id"], "status": result["status"],
+                "task_attempt": attempt, "outcome_axes": result.get("outcome_axes") or {}, "ts": utc_now_iso()}
+        from supervisor.subagent_task_truth import enrich_task_done_event
+
+        enrich_task_done_event(done, result)
+        return _continue_child_projection(root, tid, {}, done, result, disposition,
+                                          allowed=allowed, bridge=try_get_bridge() if saving is None else None)
 
 
 def _finish_task_done_dispatch(
@@ -426,11 +584,10 @@ def _finish_task_done_dispatch(
     task: Dict[str, Any],
     final_task_result: Dict[str, Any],
     task_done_event: Dict[str, Any],
+    progress_writer=None,
 ) -> None:
     """Notify lineage, release queue state, and preserve terminal compatibility."""
 
-    from ouroboros.post_task_checkpoint import settle_terminal_projection
-    from ouroboros.project_dialogue import append_terminal_task_projection
     from ouroboros.terminal_projection import provider_completion_fields
     from supervisor.ended_work_helpers import WORK_FINISHED, stored_helper_lineage
 
@@ -468,24 +625,17 @@ def _finish_task_done_dispatch(
 
     deliver_owed(ctx.DRIVE_ROOT, str(task_id), record=final_task_result)
 
-    append_terminal_task_projection(
-        ctx.DRIVE_ROOT, str(task_id or ""), task, final_task_result, task_done_event,
-    )
-
-    # #1154: ONE continuation owns both halves of a root's owed terminal
-    # projection — the canonical Project row and Main's single mirror. It defers
-    # while post-task synthesis is still open, so the early answer stays in the
-    # Project thread and Main hears once, after the run has really finished; the
-    # post-task callback re-enters the same continuation. A run that owes nothing
-    # (a child, or a root already settled) returns immediately.
-    settle_terminal_projection(
-        ctx.DRIVE_ROOT, str(task_id or ""), task=task,
-        event={**(evt if isinstance(evt, dict) else {}), **task_done_event},
-    )
+    if progress_writer is None:
+        waits = {}
+        _publish_task_done_projections(ctx, evt, task_id, task, final_task_result, task_done_event, waits=waits)
+        if (task_done_event.get("status") in (STATUS_COMPLETED, STATUS_FAILED)
+                and waits.get("on") in ("live_terminal_answer", "terminal_delivery")):
+            task_done_event.update(task_phase="finalizing", outcome_final=False)
 
     # A child that left RUNNING first (cancelled while queued, or popped by its cancel) has ``task`` {}: its stored
     # result names it, so its pushed frame still carries selection and evidence; only a RUNNING child's notice is sent.
     running_child = str(task.get("delegation_role") or "") == "subagent"
+    foreground_notice = None
     if task_id and (running_child or _stored_child(task_id, final_task_result)):
         effective_result = final_task_result or load_task_result(ctx.DRIVE_ROOT, str(task_id or "")) or {}
         from supervisor.subagent_task_truth import enrich_task_done_event, terminal_executor_route
@@ -604,13 +754,18 @@ def _finish_task_done_dispatch(
             text, said = phrase("subagent_finished", f"Subagent {verb} ({{role}})." if role_suffix else f"Subagent {verb}.",
                                 details=f"task {task_id}", **slots)
             progress_meta.update(said)
-            ctx.send_with_budget(
-                chat_id,
-                text,
-                is_progress=True,
-                task_id=str(task_id or ""),
-                progress_meta=progress_meta,
-                role="system", system_type="subagent_terminal_notice")
+            from supervisor.event_observation import progress_ancestors
+
+            def notice(*, offer_progress=None, may_send=None):
+                ctx.send_with_budget(chat_id, text, is_progress=True, task_id=str(task_id or ""),
+                    progress_meta=progress_meta, role="system", system_type="subagent_terminal_notice",
+                    **({"offer_progress": offer_progress, "progress_lineage": progress_ancestors(task)}
+                       if offer_progress is not None else {}), **({"may_send": may_send} if may_send is not None else {}))
+
+            if progress_writer is None:
+                notice()
+            else:
+                foreground_notice = notice
 
     from ouroboros.obligations import drive_finished
     drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
@@ -661,7 +816,8 @@ def _finish_task_done_dispatch(
             )
         _settle_terminal_tree_controls(task_id, task, task_done_event, final_task_result)
     ctx.persist_queue_snapshot(reason="task_done")
-    _push_terminal_log(ctx, task_done_event, final_task_result)
+    if progress_writer is None:
+        _push_terminal_log(ctx, task_done_event, final_task_result)
 
     _events()._maybe_notify_provider_death(ctx, task_id, task, final_task_result, task_done_event)
     try:
@@ -694,6 +850,11 @@ def _finish_task_done_dispatch(
         log.warning("Failed to store task result in events: %s", exc)
     if task_id:
         _settle_unanswered_owner_mail(ctx, task_id, task)
+    if progress_writer is not None:
+        # The preceding cleanup can itself consult dialogue. Do not start our append until it returns.
+        _defer_task_done_publication(progress_writer, foreground_notice, ctx.DRIVE_ROOT, ctx.bridge,
+                                     str(task_id or ""), task, task_done_event, final_task_result,
+                                     str(evt.get("_child_answer_id") or ""))
 
 
 def _settle_terminal_tree_controls(
@@ -752,7 +913,7 @@ def _settle_unanswered_owner_mail(ctx: Any, task_id: Any, task: Dict[str, Any]) 
 
 
 def _resolve_lifecycle_fault(
-    evt: Dict[str, Any], ctx: Any, evt_status: str, *, detail: str = "",
+    evt: Dict[str, Any], ctx: Any, evt_status: str, *, detail: str = "", progress_writer=None,
 ) -> None:
     """Give a refused ``task_done`` an OWNER, or the worker slot wedges.
 
@@ -914,11 +1075,7 @@ def _resolve_lifecycle_fault(
         ))
     except Exception:
         log.debug("lifecycle-fault cost projection failed for %s", task_id, exc_info=True)
-    try:
-        task_done_event["logged_at"] = utc_now_iso()  # the append observation; ts keeps completion time
-        append_jsonl(ctx.DRIVE_ROOT / "logs" / "events.jsonl", task_done_event)
-    except Exception:
-        log.warning("Failed to log lifecycle-fault task_done to events.jsonl", exc_info=True)
+    log_options = _terminal_log_options(ctx, task_row, stored, task_done_event, progress_writer)
     if task_type == "evolution":
         _events()._handle_evolution_task_done(
             ctx, evt=evt, task_id=task_id, task=task_row,
@@ -940,6 +1097,7 @@ def _resolve_lifecycle_fault(
         evt, ctx,
         task_id=task_id, worker_id=evt.get("worker_id"),
         task=task_row, final_task_result=stored, task_done_event=task_done_event,
+        **log_options,
     )
     try:
         if task_row and str(task_row.get("delegation_role") or "") == "subagent":
@@ -948,7 +1106,7 @@ def _resolve_lifecycle_fault(
         log.debug("coop quiescence checkpoint failed (lifecycle fault)", exc_info=True)
 
 
-def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> bool:
+def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any, *, progress_writer=None) -> bool:
     """AR2-3 / GR2-3 (§8-A1): validate ``task_done`` through the DURABLE result.
 
     UNCONDITIONAL for every task_done: the durable post-copy-back
@@ -1026,6 +1184,7 @@ def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> boo
                 "and no cancellation owns this task; the supervisor terminalized it so the "
                 "slot is not wedged."
             ),
+            **({"progress_writer": progress_writer} if progress_writer is not None else {}),
         )
         return True
     except Exception:
@@ -1033,9 +1192,10 @@ def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> boo
         return True
 
 
-def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
+def _handle_task_done(evt: Dict[str, Any], ctx: Any, *, progress_writer=None) -> None:
     task_id = evt.get("task_id")
     wid = evt.get("worker_id")
+    notice_options = {"progress_writer": progress_writer} if progress_writer is not None else {}
     # Stop already took this exact row and told its waiting Host. A late event still
     # publishes the terminal, but must not treat a later intake of the id as its own.
     meta = ctx.RUNNING.get(str(task_id or ""), {}) if task_id and not evt.get("_presence_waiter_retired") else {}
@@ -1082,7 +1242,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
                 )
             except Exception:
                 log.debug("task_done_invalid_status record failed", exc_info=True)
-            _events()._resolve_lifecycle_fault(evt, ctx, _evt_status)
+            _events()._resolve_lifecycle_fault(evt, ctx, _evt_status, **notice_options)
             return
     recovery = meta.get("_terminal_file_recovery") or {}
     from ouroboros.task_carrier import conversation_origin
@@ -1115,7 +1275,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
     if task_id:
         # Every real file operation has ended on its worker or reaper. The
         # internal stamp proves only that attempt; CURRENT disk is authority.
-        if _events()._task_done_durable_fault(evt, ctx, task_id):
+        if _events()._task_done_durable_fault(evt, ctx, task_id, **notice_options):
             return
         try:
             final_task_result = load_task_result(ctx.DRIVE_ROOT, str(task_id), strict=True) or {}
@@ -1210,11 +1370,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
     model_execution = final_task_result.get("model_execution")  # its Standard retry too (``keep_standard_retry``)
     if isinstance(model_execution, dict):
         task_done_event["model_execution"] = model_execution
-    try:
-        task_done_event["logged_at"] = utc_now_iso()  # the append observation; ts keeps completion time
-        append_jsonl(ctx.DRIVE_ROOT / "logs" / "events.jsonl", task_done_event)
-    except Exception:
-        log.warning("Failed to log task_done to events.jsonl", exc_info=True)
+    log_options = _terminal_log_options(ctx, task, final_task_result, task_done_event, progress_writer)
 
     if task_type == "evolution":
         _events()._handle_evolution_task_done(
@@ -1236,6 +1392,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         task=task,
         final_task_result=final_task_result,
         task_done_event=task_done_event,
+        **log_options,
     )
     # v6.91 tree-quiescence coop checkpoint: MUST run after the dispatch
     # bookkeeping above removed this terminal child from RUNNING, or the

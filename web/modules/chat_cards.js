@@ -43,6 +43,8 @@ const fetchCardBody = (url) => withinRequestLifetime((signal) => fetchJson(url, 
 const CARD_PATH = '/api/cards/';
 const cardUrl = (cardId) => `${CARD_PATH}${encodeURIComponent(cardId)}`;
 const cardOf = (url) => decodeURIComponent(url.slice(CARD_PATH.length));
+// History names the saved text; a live publication carries the same words as its fallback.
+export const cardPublicationWords = (msg) => String(msg.text ?? msg.fallback_text ?? '');
 // A `card_state` can leave the declaration's revision as it was (a press recorded or read), so a body read before it
 // is found by receipts: `signals` counts a card's frames, each once however many rooms hear it (`counted`: a room away
 // hears it again on its return). Each dispatched GET has one stamp, shared by all readers joining it: the count at
@@ -554,8 +556,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         }
     }
 
-    // A replaced card (`show_card replace`) brings its own title and words: the heading, the card's label, the words
-    // Copy, Reply and message actions take, and every fallback face follow them.
+    // Copy, Share and the card's face follow the current body. Reply still names the original publication.
     function retitle(record, body) {
         const title = String(body?.title ?? record.title);
         const fallback = String(body?.fallback_text ?? record.fallback);
@@ -682,7 +683,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         const id = String(card.card_id || '');
         if (destroyed || !id) return null;
         const title = String(card.title || '');
-        const fallback = String(msg.fallback_text ?? msg.text ?? '');
+        const fallback = cardPublicationWords(msg);
         const node = document.createElement('section');
         node.className = 'chat-card';
         node.dataset.cardId = id;
@@ -696,8 +697,9 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         const bubble = frameNode(msg, node);
         bubble.classList.add('chat-card-bubble');
         bubble.dataset.cardId = id;
-        // A card has no `.message`: its plain words are what Reply quotes and a message action reads.
-        bubble.dataset.rowWords = fallback;
+        // A card shown before its row was written takes the address its receipt names in place (chat_row_receipts.js).
+        if (typeof msg.pending_row === 'string') bubble.dataset.pendingRow = msg.pending_row;
+        bubble.dataset.rowWords = bubble.dataset.publicationWords = fallback;
         const prior = records.get(id);
         if (prior) release(prior.bubble);
         const record = {

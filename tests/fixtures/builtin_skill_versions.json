@@ -12,8 +12,8 @@
   "version": "1.0.0"
  },
  "desktop_agents": {
-  "content_hash": "30d175911b8991be21946cb7676fc22cc77c7af79b90ff2ce1ecb88f9bb4c1c9",
-  "version": "1.1.0"
+  "content_hash": "6151b3df1843bd2d9cc524c929a640ab9c84c180a68355df58366a759fed79ab",
+  "version": "1.1.1"
  },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
@@ -36,8 +36,8 @@
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "2a7c479c3c2652200bc8ddbabcd4f7ab019560c0a72d4e39f6923c846c074310",
-  "version": "1.6.10"
+  "content_hash": "c4143ededd07a681affc1ce602383a2242ab1a691938c4ba34c22c0c485f3a43",
+  "version": "1.6.12"
  },
  "templates": {
   "content_hash": "618fdf09134e2700d1a7fd2aefe51dde4d23e0c1ec30db7824852bbcb2016f62",

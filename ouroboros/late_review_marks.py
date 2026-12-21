@@ -532,11 +532,10 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.project_dialogue import outcome_phase  # D15->D17 is lazy-only
     from ouroboros.task_finalization import quiet_finish, resource_refusal_cause
-    from ouroboros.terminal_projection import provider_completion_fields
+    from ouroboros.terminal_projection import provider_completion_fields, terminal_delivery_card_fields
     from ouroboros.terminal_time import terminal_time_fact
 
-    delivery = {key: value for key, value in (delivery or {}).items()
-                if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope", "registry")}
+    delivery = terminal_delivery_card_fields(delivery)
     if delivery.get("state") in ("exhausted", "unknown"):
         stored = dict(row.get("outcome_axes") or {}) if isinstance(row.get("outcome_axes"), dict) else {}
         objective = dict(stored.get("objective") or {}) if isinstance(stored.get("objective"), dict) else {}

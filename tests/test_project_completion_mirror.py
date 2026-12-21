@@ -518,9 +518,8 @@ def test_an_answer_names_its_row_only_once_nothing_older_still_imports(tmp_path,
     'Done\\n' this copy trimmed, and the current answer's own id may have a second delivery there: neither names its
     row, and its door lands on its work, until the import ends. Two rows saved already are unknown at once."""
     from ouroboros import dialogue_store
-    from ouroboros.project_completion_facts import answer_row, copied_answer_row
+    from ouroboros.project_completion_facts import answer_row, copied_answer_row, delivered_answer_address
     from ouroboros.projects_registry import create_project
-    from ouroboros.terminal_projection import delivered_answer_address
 
     dialogue_test.confirm_first_use(tmp_path)
     project = create_project(tmp_path, "launch", name="Launch")

@@ -15,7 +15,7 @@ import { room } from './work_fixture.js';
 // edge.
 const SETTLE_FRAMES = 3, GLIDE_FRAMES = 13, APEX_FRAMES = 8, LONG_APEX = 40;
 
-function fixture(t, exact = true, restoreTo = 80) {
+function fixture(t, exact = true, restoreTo = 80, onNavigate) {
     const previous = globalThis.requestAnimationFrame;
     const frames = [];
     globalThis.requestAnimationFrame = callback => frames.push(callback);
@@ -33,7 +33,7 @@ function fixture(t, exact = true, restoreTo = 80) {
         ownerDocument.listeners.get(event.type)?.(event);
     };
     const bookmark = { scrollTop: 2400, stick: false, historyAnchor: { historyId: 'chat:old', offset: 80 } };
-    const reading = createChatReadingPosition({ feed, visible: () => visible,
+    const reading = createChatReadingPosition({ feed, visible: () => visible, onNavigate,
         alive: () => true, ready: () => ready, anchors: { serialize: () => bookmark.historyAnchor, capture: () => null,
             restore: () => { restored++; if (restoreTo !== null) feed.scrollTop = restoreTo; return typeof exact === 'function' ? exact() : exact; } },
         changed() { changes++; }, afterWrite() {}, activity() {}, updateButton() {},
@@ -53,6 +53,17 @@ test('explicit navigation clears approximate position and immediately republishe
     f.reading.cancel();
     assert.equal(f.reading.approximate, false);
     assert.equal(f.changed(), 2, 'the persistent notice clears without waiting for another history read');
+});
+
+test('explicit navigation supersedes even an unread opening still waiting for its cursor', t => {
+    let moves = 0;
+    const { reading } = fixture(t, true, 80, () => moves++);
+    reading.claim(false, true);  // return or notification before the read cursor is known
+    const arrival = reading.claim(true);
+    assert.equal(moves, 0, 'neither automatic landing is a move by the reader');
+    reading.claim();  // both the work list and the question button claim their landing
+    assert.equal(moves, 1);
+    assert.equal(arrival(), false);
 });
 
 test('a jump keeps its own reading intent when a later visit moves the same room', t => {
@@ -2007,7 +2018,7 @@ function observersFor(defaultView) {
 // scrollBy; `observers`: the window has ResizeObserver and MutationObserver, delivered by the test (observersFor);
 // `measured`: the bookmark is handed the reading owner's measure, as chat.js hands it.
 function growthRoom(t, { anchoring = 'none', scrollTop = 1000, afterScroll = () => {}, observers = false,
-    measured = true, band = undefined, wakeRow, alive = () => true } = {}) {
+    measured = true, band = undefined, wakeRow, alive = () => true, menuAnchor } = {}) {
     let shown = true;
     const previous = globalThis.requestAnimationFrame, frames = [];
     globalThis.requestAnimationFrame = fn => frames.push(fn);
@@ -2026,7 +2037,7 @@ function growthRoom(t, { anchoring = 'none', scrollTop = 1000, afterScroll = () 
     const row = addRow({ historyId: 'chat:read', y: scrollTop + 390, height: 100 });
     const writes = [], by = feed.scrollBy, searched = { count: 0 };
     feed.scrollBy = (x, y) => { writes.push(y); by(x, y); };
-    const reading = createChatReadingPosition({ feed, visible: () => shown, alive, wakeRow, ready: () => true,
+    const reading = createChatReadingPosition({ feed, visible: () => shown, alive, wakeRow, menuAnchor, ready: () => true,
         anchors: { serialize: () => null, restore: anchors.restoreVisibleTimelineAnchor,
             capture: (...args) => { searched.count++; return anchors.captureVisibleTimelineAnchor(...args); } },
         changed() {}, afterWrite() {}, activity() {}, updateButton() {}, afterScroll, ...(band ? { band } : {}) });
@@ -2384,6 +2395,32 @@ test('a reply written while a finger or a held press holds a follower keeps the 
         frame(); frame(); frame();
         assert.deepEqual([end(), reading.stick], [0, true], `${hold}: the end followed once it lets go`);
     }
+});
+
+test('a row menu holds its exact opener across growth, then resumes following on a quiet feed', t => {
+    let opener = null;
+    const { feed, reading, frame, addRow, heard } = growthRoom(t, { observers: true, menuAnchor: () => opener });
+    const earlier = addRow({ historyId: 'chat:earlier', y: 3050, height: 100 });
+    const selected = addRow({ historyId: 'chat:selected', y: 3300, height: 200 });
+    const end = () => feed.scrollHeight - feed.clientHeight;
+    feed.scrollTop = end(); reading.stick = true; reading.scroll(); frame();
+    opener = selected;
+    const top = selected.getBoundingClientRect().top;
+    reading.mutate(() => {
+        selected.y += 80;
+        feed.scrollHeight += 240;  // 80 before the opener and 160 after it
+    });
+    assert.deepEqual([feed.scrollTop, selected.getBoundingClientRect().top, reading.stick, reading.ownMove],
+        [end() - 160, top, true, false]);
+    frame(); frame();
+    // An image above the menu loads between writes: the reading owner's observer also keeps the opener.
+    earlier.height += 40; selected.y += 40; feed.scrollHeight += 40;
+    heard.resized(); frame();
+    assert.deepEqual([feed.scrollTop, selected.getBoundingClientRect().top], [end() - 160, top]);
+    opener = null;
+    reading.releaseHold();
+    for (let i = 0; i < SETTLE_FRAMES; i++) frame();
+    assert.deepEqual([feed.scrollTop, reading.stick, reading.ownMove], [end(), true, false]);
 });
 
 test('a press on the feed\'s own background or scrollbar that moved nothing ends at its rest: growth after it is taken back, a follower kept at the end', t => {

@@ -15,6 +15,9 @@ import pathlib
 import queue
 import time
 from types import SimpleNamespace
+
+import pytest
+
 from tests._store_shared import read_result
 
 
@@ -243,17 +246,14 @@ class TestLiveFinalAnswerDelivery:
         assert live["delivery_id"].startswith("final:nomatch1:")
         assert "delivery_id" not in events[0]
 
-    def test_failed_live_send_does_not_suppress_buffered_copy(self, tmp_path):
-        """Regression (review CRITICAL): the delivery_id used to be registered
-        in _DELIVERED_MESSAGE_IDS BEFORE send_with_budget, so a raising live
-        send suppressed the buffered copy later — the answer was LOST. The id
-        is now registered only AFTER a successful send: first send raises →
-        the buffered copy delivers exactly once (and only then is a further
-        duplicate suppressed)."""
+    @pytest.mark.parametrize("rollback", [True, False], ids=["proven-rollback", "unknown-after-effect"])
+    def test_failed_live_send_does_not_suppress_buffered_copy(self, tmp_path, rollback):
+        """A live copy may lose its reply. Only a proven refusal frees its send for the buffered copy."""
+        from ouroboros.store import StoreBusy
         from supervisor.events import _handle_send_message
+        from supervisor.terminal_delivery import delivery_id_for
 
-        sent = []
-        state = {"raise_next": True}
+        calls, sent = [], []
 
         class SupCtx:
             RUNNING = {}
@@ -261,23 +261,28 @@ class TestLiveFinalAnswerDelivery:
 
             @staticmethod
             def send_with_budget(chat_id, text, **kwargs):
-                if state["raise_next"]:
-                    state["raise_next"] = False
-                    raise RuntimeError("bridge down")
+                calls.append(text)
+                if len(calls) == 1 and rollback:
+                    error = StoreBusy("chat transaction rolled back", reason="contention")
+                    error.rollback_confirmed = True
+                    raise RuntimeError("canonical message acceptance could not be persisted") from error
                 sent.append(text)
+                if len(calls) == 1:
+                    raise RuntimeError("send did not return its outcome")
 
             @staticmethod
             def append_jsonl(path, data):
                 pass
 
+        task = f"sendfail-{rollback}"
         evt = {"type": "send_message", "chat_id": 1, "text": "Final answer",
-               "task_id": "sendfail1", "delivery_id": "final:sendfail1:cafe0123"}
-        _handle_send_message(dict(evt), SupCtx())  # live copy: send raises
-        assert sent == []
-        _handle_send_message(dict(evt), SupCtx())  # buffered copy must flow
+               "task_id": task, "delivery_id": delivery_id_for(task, "Final answer")}
+        assert not _handle_send_message(dict(evt), SupCtx())
+        assert sent == ([] if rollback else ["Final answer"])
+        _handle_send_message(dict(evt), SupCtx())  # direct buffered delivery after rollback
         assert sent == ["Final answer"]
-        _handle_send_message(dict(evt), SupCtx())  # registered now → suppressed
-        assert sent == ["Final answer"]
+        _handle_send_message(dict(evt), SupCtx())  # successful or unconfirmed: never send a third copy
+        assert sent == ["Final answer"] and len(calls) == (2 if rollback else 1)
 
     def test_live_transport_failure_falls_back_to_buffered_path(
         self, tmp_path, monkeypatch,

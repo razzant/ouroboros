@@ -66,7 +66,12 @@ def test_required_append_returns_to_control_and_duty_finishes_off_consumer(tmp_p
         elapsed = consume(ctx, bus, monkeypatch)
         assert elapsed < 1.25  # a few acquisition slices including cold routing/receipt setup
         if mode == "PERSIST":
-            assert frames == [] and td.pending_deliveries(tmp_path)[0]["delivery_deferred"]
+            # A proven pre-effect refusal (no lease was yielded): the first-send right
+            # is retained, the original row keeps its exact debt with no defer marker,
+            # and nothing leaks into the volatile retry buffer.
+            [pending] = td.pending_deliveries(tmp_path)
+            assert frames == [] and not pending.get("emitted") and not pending.get("delivery_deferred")
+            assert td._dispatch_attempts(pending) == 0
             assert .2 <= elapsed
             assert dialogue_retry.snapshot()["rows"] == 0
         else:
@@ -120,17 +125,27 @@ def test_remembered_final_attests_only_the_first_send(tmp_path, monkeypatch, sen
     pending, = td.pending_deliveries(tmp_path)
     assert len(frames) == 1 and not pending.get("emitted")
 
-    # Neither the replay's text nor the pending view agrees with the first send.
+    # A substituted pending view is not a byte source: the retained first-send
+    # envelope repairs the receipt with the FIRST send's exact bytes, routing and
+    # attempt, and the substituted words never reach the chat.
     with monkeypatch.context() as changed:
         changed.setattr(td, "pending_deliveries", lambda *_a, **_kw: [{**pending, "text": "different bytes"}])
-        assert td.replay_pending_deliveries(tmp_path, event_queue=bus) == []
-    assert len(frames) == 1 and not td.already_delivered(tmp_path, event["delivery_id"])
+        assert td.replay_pending_deliveries(tmp_path, event_queue=bus) == [event["delivery_id"]]
+    assert len(frames) == 1 and td.already_delivered(tmp_path, event["delivery_id"])
+    assert sum(row.get("text") == "different bytes" for row in chat_rows(tmp_path)) == 0
+    repaired, = td.terminal_answer_receipts(tmp_path, "remembered")["delivered"]
+    assert (repaired["chat_id"], repaired["task_attempt"]) == (1, 7)
+    assert repaired["text_sha256"] == hashlib.sha256(event["text"].encode()).hexdigest()
 
     # An exact buffered copy is safe to use for text, but its routing and attempt are not evidence.
     assert delivery._handle_send_message({**event, "chat_id": 0, "task_attempt": 9}, ctx)
     receipt, = td.terminal_answer_receipts(tmp_path, "remembered")["delivered"]
     assert (receipt["chat_id"], receipt["task_attempt"]) == (1, 7)
     assert receipt["text_sha256"] == hashlib.sha256(event["text"].encode()).hexdigest()
+    assert len(frames) == 1 and td.pending_deliveries(tmp_path) == [] and bus.empty()
+    # With no envelope outstanding, a copy whose bytes disagree with the remembered
+    # first send is deferred: never resent, never attested.
+    assert not delivery._handle_send_message({**event, "text": "different bytes"}, ctx)
     assert len(frames) == 1 and td.pending_deliveries(tmp_path) == [] and bus.empty()
 
 
@@ -328,7 +343,12 @@ def test_physical_failure_retains_existing_backoff_and_spends_no_busy_retries(tm
     sends = []
     monkeypatch.setattr(transport, "send_message", lambda *_a, **_k: sends.append(True) or failed_receipt)
     td.replay_pending_deliveries(tmp_path, event_queue=bus)
-    assert len(sends) == 1 and td.pending_deliveries(tmp_path)[0]["dispatch_attempts"] == 1
+    # The transport refused after the required chat row landed: a registered transport
+    # retry. The first send stays free (no dispatch charge); the ordinary retry clock
+    # owns the next try, and the retained backoff keeps it until the row ages due.
+    [registered] = td.pending_deliveries(tmp_path)
+    assert len(sends) == 1 and registered.get("transport_failed") is True and not registered.get("emitted")
+    assert td._dispatch_attempts(registered) == 0
     for _ in range(3):
         td.replay_pending_deliveries(tmp_path, event_queue=bus)
     assert len(sends) == 1
@@ -336,10 +356,13 @@ def test_physical_failure_retains_existing_backoff_and_spends_no_busy_retries(tm
     monkeypatch.setattr(transport, "send_message", actual)
     assert td.replay_pending_deliveries(tmp_path, event_queue=bus) == [event["delivery_id"]]
     assert len(frames) == 1 and len(chat_rows(tmp_path)) == 2
+    assert td.terminal_answer_receipts(tmp_path, "turn")["state"] == "delivered"
 
 
 def test_required_uncertain_commit_does_not_duplicate_its_durable_row(tmp_path, monkeypatch, sender):
     from ouroboros import dialogue_store as ds
+    from ouroboros.terminal_outbox import FIRST_SEND_UNCONFIRMED
+    from supervisor import progress_delivery
 
     seed(tmp_path, monkeypatch)
     ctx, frames, bus = sender
@@ -358,8 +381,18 @@ def test_required_uncertain_commit_does_not_duplicate_its_durable_row(tmp_path, 
     monkeypatch.setattr(ds, "transaction", uncertain)
     assert not delivery._handle_send_message(event, ctx)
     assert not frames and len(chat_rows(tmp_path)) == 2
-    assert td.replay_pending_deliveries(tmp_path, event_queue=bus) == [event["delivery_id"]]
-    assert len(frames) == 1 and len(chat_rows(tmp_path)) == 2
+    # The COMMIT succeeded but its outcome is unknown to the sender: the effect is
+    # closed unconfirmed and never resent — neither the sweep nor a direct copy.
+    assert td.replay_pending_deliveries(tmp_path, event_queue=bus) == []
+    assert not delivery._handle_send_message(event, ctx)
+    progress_delivery._unconfirmed.clear()  # the durable unconfirmed disposition alone bars a retry
+    assert td.replay_pending_deliveries(tmp_path, event_queue=bus) == []
+    assert not delivery._handle_send_message(event, ctx)
+    assert not frames and len(chat_rows(tmp_path)) == 2  # the committed row stays the only durable copy
+    kept = td._read_registry(tmp_path)["exhausted"][event["delivery_id"]]
+    assert kept["reason"] == FIRST_SEND_UNCONFIRMED and kept["dispatch_attempts"] == 0
+    assert not kept.get("emitted") and not td.already_delivered(tmp_path, event["delivery_id"])
+    assert td.pending_deliveries(tmp_path) == []
 
 
 def test_main_ack_wait_keeps_sent_obligation_until_background_recovery(main_owed, monkeypatch, sender):
@@ -408,8 +441,8 @@ def test_buffer_wakes_existing_single_flight_duty_before_regular_cadence(quiet_t
     assert len(starts) == 1, "an active existing duty is not replaced"
     target, args = starts[0]
     calls = []
-    monkeypatch.setattr(dialogue_retry, "drain", lambda: calls.append("buffer"))
-    monkeypatch.setattr(td, "replay_pending_deliveries", lambda *_: calls.append("required"))
+    monkeypatch.setattr(dialogue_retry, "drain", lambda *, may_continue, after_progress: calls.append("buffer"))
+    monkeypatch.setattr(td, "replay_pending_deliveries", lambda _root, *, may_send: calls.append("required"))
     target(*args)
     assert calls == ["buffer", "required"] and not sm._DELIVERY_SWEEP_LOCK.locked()
 

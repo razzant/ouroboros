@@ -23,6 +23,29 @@ from ouroboros.context_budget import (HOST_TEXT_SHA_KEY, OWNER_REPLY_CITATION_KE
 WHOLE_REPLY_CHARS, WHOLE_REPLY_HEAD, WHOLE_REPLY_TAIL = 8192, 2048, 4096  # a replied row whole, else its two ends
 
 
+def captured_selection(drive_root, row: dict, reply=None) -> dict:
+    """A selected passage's source, carried by the accepting host or read at its exact address without waiting."""
+    from ouroboros.chat_references import delivery_reply, has_source, reply_target
+    from ouroboros.store import acquisition_budget
+
+    stored = row.get("reply_to")
+    if not (isinstance(stored, dict) and stored.get("excerpt")):
+        return {}
+    reference = delivery_reply(stored, reply)
+    if reference.get("source_author") and reference.get("row_sha256") and reference.get("text"):
+        # The delivery captured the canonical author with these bytes, not the preview's role label.
+        target = reply_target(None, {**reference, "author": reference["source_author"]})
+    else:
+        if reference.get("author_default"):
+            reference = {key: value for key, value in reference.items() if key != "author_label"}
+        with acquisition_budget(0):
+            target = reply_target(drive_root, reference)
+    # A captured source is available by value. A reader renders these bytes without rereading the dialogue.
+    from ouroboros.owner_relay import SOURCE_AVAILABLE
+
+    return {**target, SOURCE_AVAILABLE: True} if has_source(target) else {}
+
+
 def _row_chat(address: str) -> Optional[str]:
     """The room an exact row address names (``row:<chat>@<ts>#<digest>``); None for any other address."""
     from ouroboros.chat_chain import parse_address
@@ -77,6 +100,7 @@ def source_reader(ctx: Any, target: Mapping[str, Any], room: Any = None) -> Opti
     text, address = target.get("text"), str(target.get("address") or "")
     if not (ctx is not None and isinstance(text, str) and len(text) > WHOLE_REPLY_CHARS and _row_chat(address)):
         return None
+    from ouroboros.chat_chain import source_row_id
     from ouroboros.chat_references import project_answer_text
     from ouroboros.tools.arg_feedback import repair_call_available
 
@@ -86,7 +110,7 @@ def source_reader(ctx: Any, target: Mapping[str, Any], room: Any = None) -> Opti
     middle = text[WHOLE_REPLY_HEAD:len(text) - WHOLE_REPLY_TAIL]
     for chat in dict.fromkeys(str(chat) for chat in (room, _row_chat(address)) if chat not in (None, "")):
         row, words = _read_row(ctx, chat, address)
-        if row is None:
+        if row is None or (target.get("row_sha256") and source_row_id(row) != target["row_sha256"]):
             continue
         if middle in words:
             return chat, address
@@ -132,10 +156,12 @@ def shown_target(target: Mapping[str, Any], root: Any) -> Mapping[str, Any]:
     from ouroboros.store import StoreError
 
     try:
-        row = resolve_row(root, str(target.get("address") or ""))[0]
+        row, found = resolve_row(root, str(target.get("address") or ""))
     except (StoreError, OSError, ValueError, TypeError):
         return target
-    answer = project_answer_text(row) if row else ""
+    if not row or (target.get("row_sha256") and found["address"]["row_sha256"] != target["row_sha256"]):
+        return target  # a stored progress source's full identity outvotes a chat-only short-address match
+    answer = project_answer_text(row)
     return {**target, "author": "Ouroboros", "text": answer} if answer else target
 
 
@@ -347,6 +373,9 @@ def append_reply_source(messages: list, ctx: Any, target: Any, root: Any = None,
     if program := program_reply_text(target, root=root, owner_row=owner_row, room=room):
         return None if quoted else append_reply_citation(messages, program, owner=owner)
     citation = excerpt_citation(target)
+    if not target.get("excerpt") and target.get("source_available") is False and (address := target.get("address")):
+        messages.append({"role": "user", "content": f"[Host fact: Reply source unavailable at {address}.]"})
+        return None  # a locator alone did not deliver a source row
     if not (citation or owner and listed or _lost_file(target)):
         return None
     target = shown_target(target, root)
@@ -372,12 +401,14 @@ def carried_passage(ctx: Any, row: Mapping[str, Any], root: Any) -> tuple:
     this model. "" otherwise: the source rides by value in the quote."""
     from ouroboros.chat_chain import _row_chat_id
     from ouroboros.owner_relay import SOURCE_AVAILABLE, with_reply_source
+    from ouroboros.store import acquisition_budget
 
-    row = with_reply_source(row, root)
-    target = row.get("_owner_reply_target")
-    if not (isinstance(target, Mapping) and target.get("excerpt") and target.get(SOURCE_AVAILABLE) is True):
-        return row, ""
-    reader = source_reader(ctx, target, _row_chat_id(row))
+    with acquisition_budget(0):
+        row = with_reply_source(row, root)
+        target = row.get("_owner_reply_target")
+        if not (isinstance(target, Mapping) and target.get("excerpt") and target.get(SOURCE_AVAILABLE) is True):
+            return row, ""
+        reader = source_reader(ctx, target, _row_chat_id(row))
     return row, reply_source_text(target, reader=reader) if reader else ""
 
 
@@ -402,6 +433,7 @@ def append_carried_reply(messages: list, ctx: Any, row: Mapping[str, Any], entry
     nowhere, else the chat row its Reply answers, read from the store the row came from, else this work's."""
     from ouroboros.answer_facts import answered_card_reply, answered_card_source, card_input, card_reference_view
     from ouroboros.chat_references import reply_target
+    from ouroboros.store import acquisition_budget
 
     if not (row.get("_owner_reply_target") or row.get("reply_to")):
         return None
@@ -411,8 +443,9 @@ def append_carried_reply(messages: list, ctx: Any, row: Mapping[str, Any], entry
     if (card_input(row, root).get("reply_to") or answered_card_reply(*answered_card_source(row, root))
             or card_reference_view(row.get("_owner_corpus_card") or answer.get("reply_to") or {})):
         return None
-    target = row.get("_owner_reply_target") or reply_target(root, row.get("reply_to"))
-    return append_reply_source(messages, ctx, target, root, owner=True, quoted=row)
+    with acquisition_budget(0):
+        target = row.get("_owner_reply_target") or reply_target(root, row.get("reply_to"), with_source=True)
+        return append_reply_source(messages, ctx, target, root, owner=True, quoted=row)
 
 
 def owner_opening(ctx: Any, metadata: Any) -> bool:

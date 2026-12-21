@@ -2,7 +2,7 @@ import { backrefs } from './dom_backrefs.js';
 
 // A small DOM double for row-level chat modules (chat_reply.js, chat_row_menu.js): bubbling events, focus,
 // geometry, and the selector grammar those modules use — tags, classes, attributes ([a], [a="v"], [a^="v"]),
-// :not(…), :disabled, :scope, the descendant and child combinators and selector lists. Real engines, hit
+// (values may be quoted or bare identifiers), :not(…), :disabled, :scope, the descendant and child combinators and selector lists. Real engines, hit
 // testing and layout are checked in the browser lane. `appendHtml` builds a module's markup into nodes.
 // A passive listener cannot cancel its event, as in a browser: its preventDefault() does nothing.
 function call(listener, event, passive) {
@@ -47,7 +47,8 @@ function compound(part) {
     return {
         tag: text.match(/^[a-z][a-z0-9]*/i)?.[0]?.toLowerCase() || '',
         classes: [...text.matchAll(/\.([\w-]+)/g)].map((m) => m[1]),
-        attrs: [...text.matchAll(/\[([^=\]^]+)(\^?=)?(?:"([^"]*)")?\]/g)].map(([, key, op, value]) => ({ key, op, value })),
+        attrs: [...text.matchAll(/\[([^=\]^]+)(?:(\^?=)(?:"([^"]*)"|([\w-]+)))?\]/g)]
+            .map(([, key, op, quoted, bare]) => ({ key, op, value: quoted ?? bare })),
         disabled: text.includes(':disabled'),
         not,
     };

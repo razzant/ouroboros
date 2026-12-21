@@ -194,7 +194,11 @@ def test_a_registered_answer_survives_the_crash_without_a_contradicting_notice(q
     assert "the application stopped" in seen.effective["terminal_host_notice"]
     assert "cancel_origin" not in seen.effective
     progress = seen.history[0]
-    assert progress["task_terminal_status"] == STATUS_FAILED and progress["outcome_final"] is True
+    if answer == "owed":  # the boot replay queued the registered answer: its card waits behind it (Finalizing…)
+        assert "task_terminal_status" not in progress
+        assert (progress["task_phase"], progress["outcome_final"]) == ("finalizing", False)
+    else:
+        assert progress["task_terminal_status"] == STATUS_FAILED and progress["outcome_final"] is True
     assert all(row.get("task_phase") != "unfinished" for row in seen.history)
     # The original delivery keeps its own state; no cancellation receipt is added beside it.
     assert seen.receipts["owed_delivery_ids"] == before["owed_delivery_ids"]
@@ -208,6 +212,23 @@ def test_a_registered_answer_survives_the_crash_without_a_contradicting_notice(q
     # The boot replay sends an owed answer itself, once; nothing is sent for one already settled.
     assert [(e["delivery_id"], e["text"]) for e in bus.events if e.get("type") == "send_message"] == (
         [(final_id, ANSWER)] if answer == "owed" else [])
+    if answer == "owed":  # the bus consumer sends that queued copy through the real sender; once it lands, Done/failed
+        from collections import deque
+
+        from ouroboros.utils import append_jsonl
+        from supervisor import events_chat_delivery as sender
+        from supervisor import message_bus
+
+        monkeypatch.setattr(sender, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
+        (queued,) = [e for e in bus.events if e.get("type") == "send_message"]
+        host = SimpleNamespace(DRIVE_ROOT=qenv.drive, RUNNING={}, EVENT_Q=bus, append_jsonl=append_jsonl,
+                               send_with_budget=message_bus.send_with_budget)  # _bus's stand-in transport
+        sends = len(sent)
+        assert sender._handle_send_message(dict(queued), host)
+        assert [(row.get("progress_meta") or {}).get("delivery_id") for row in sent[sends:]] == [final_id]
+        assert td.terminal_answer_receipts(qenv.drive, TID)["state"] == "delivered"
+        progress = _history(qenv.drive, answered=True)[0]
+        assert progress["task_terminal_status"] == STATUS_FAILED and progress["outcome_final"] is True
 
 
 def test_an_unreadable_delivery_registry_keeps_the_ordinary_interruption(qenv, monkeypatch):

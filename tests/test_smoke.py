@@ -57,6 +57,7 @@ TOOL_MODULES = [
     "ouroboros.tools.git_rollback",
     "ouroboros.tools.git_pr",
     "ouroboros.tools.github",
+    "ouroboros.tools.video_tools",
     "ouroboros.tools.verify",
 ]
 
@@ -129,6 +130,7 @@ EXPECTED_TOOLS = [
     "send_photo", "send_video", "send_file", "send_links", "show_card", "search_code", "query_code", "query_data", "escalate",
         "forward_to_worker",
     "generate_image", "list_image_models", "recover_image",
+    "generate_video", "list_video_models", "recover_video",
     "commit_reviewed", "vcs_read",
     "vcs_pull_ff", "vcs_restore", "vcs_revert",
     "fetch_pr_ref", "create_integration_branch", "cherry_pick_pr_commits",

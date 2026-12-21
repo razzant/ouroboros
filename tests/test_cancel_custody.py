@@ -1750,6 +1750,7 @@ def test_lifecycle_fault_never_frees_a_reaping_slot(tmp_path, monkeypatch):
         RUNNING=running,
         WORKERS={0: slot},
         append_jsonl=append_jsonl,
+        bridge=types.SimpleNamespace(push_log=lambda _frame: None),
         persist_queue_snapshot=lambda **_kw: True,
     )
     _handle_task_done({"task_id": "t12", "status": "running", "worker_id": 0}, ctx)

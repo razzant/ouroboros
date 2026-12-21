@@ -175,7 +175,7 @@ def test_pending_observation_defers_attention_but_only_folded_progress_resolves(
     assert host.meta["silence_attention"]["episode_id"] == episode
     assert host.meta["silence_attention"]["state"] == "pending_attention"
     assert host.meta["last_progress_at"] == 1000.0
-    monkeypatch.setattr("supervisor.events_chat_delivery.time", SimpleNamespace(time=lambda: host.clock[0]))
+    monkeypatch.setattr("supervisor.events_worker_reports.time", SimpleNamespace(time=lambda: host.clock[0]))
     host.drain()
     host.tick()
     assert host.meta["last_progress_at"] == host.clock[0]

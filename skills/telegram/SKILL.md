@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.10
+version: 1.6.12
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -80,8 +80,12 @@ is available in every command mode, including strict: it sends once through the 
 never queues or replays. Telegram dates before the host's whole-second import time are refused;
 their previous outcome is unknown. This assumes aligned clocks: a host ahead rejects fresh Panic
 until Telegram reaches that second; a host behind can accept retained commands. Dates in the
-boundary second are accepted. Other slash commands keep their command-mode rules even in replies; quote a literal command
-as code or include it inside an explanation to send it as a quiz answer.
+boundary second are accepted. The owner's Panic cancels earlier commands and Mind presses in that
+batch that would start work. If the app exits before saving the poll position, that cancellation still
+holds when Telegram delivers the same unconfirmed batch after relaunch. Ordinary pending replies can
+still arrive. Other slash commands keep their command-mode rules even in replies. Allowed global commands such as
+`/status` still run without a quote if the Project target is unavailable. Quote a literal command as code or
+include it inside an explanation to send it as a quiz answer.
 
 The native Consciousness panel opens on published Dashboard status and reads the switch
 preview at the press. Its UI words, fixed state lines and ordinary preview sentences use the
@@ -104,8 +108,17 @@ Quizzes keep the label through answers and edits.
 The bridge remembers every mirrored part, including media, completion notices
 and helper cards (also after an edit), in a bounded durable message map. A Reply
 to any message of a Project opens its own turn in that Project; one whose Project
-is gone or retired is refused and never lands in Main. Every other Reply stays an
-ordinary turn here: to the owner's own words, Main or this conversation, a question's
+is gone or retired is refused and never lands in Main. If an ordinary copy arrived
+before its original was saved, a new Reply finds the original once saved without
+another copy. Until then a verified Project and its work can open a separate turn
+there with the work as a reference, including its messages mirrored from Main or
+Telegram and progress once the host proves the work's move from a hidden room. A busy store or
+an import defers an ordinary Reply that needs that source or route; a Project target that cannot
+be proved is refused. A non-Project copy, including one from another connector conversation,
+uses a verified work reference when available. Without one, the Reply opens an ordinary turn here unquoted.
+A repeated Reply to a pending or editable progress copy
+keeps its already accepted quote and card by bot, chat and owner message id, even after an edit.
+Every other Reply stays an ordinary turn here: to the owner's own words, Main or this conversation, a question's
 earlier parts, a row the store cannot read now, quoted as a reference Ouroboros
 interprets; to a bot message no map knows (evicted, older, /help), unquoted. Answers to
 an earlier owner message from this Telegram chat use a native reply; answers to its
@@ -117,7 +130,8 @@ do not reuse the anchor. The turn answers with a strict native reply on the card
 however old, else on the card of the helper the replied notice is about, else on his
 message; its parts keep that anchor, and only when Telegram definitely says the card
 is gone before any part arrived does the owner's own message take its place, once.
-A deferred update keeps its original quote and card for that bot, even if the server URL changes.
+A deferred update keeps the observed source and card if Silent mode edits the mirrored message,
+the server URL changes, or the same bot rotates its token before delivery. Another bot does not inherit it.
 Relay success stays silent; a host-reported failure arrives as one line. A relayed row quotes the owner's words verbatim as
 plain text, under where he wrote them and with the file names, above the note; a
 note between works that quotes none of his words stays in its room.

@@ -28,7 +28,7 @@ import {
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
 import { renderSkillIcon } from './page_icons.js';
-import { keepSelection, restoreSelection, ownFootEnd, ownLiveActionsEl, paintCardFactMarkup, paintCardFactRows } from './chat_render_batch.js';
+import { keepSelection, restoreSelection, ownFootEnd, ownLiveActionsEl, paintCardFactMarkup, paintCardFactRows, timelineReplyAttrs } from './chat_render_batch.js';
 export { ownLiveActionsEl, resayLiveCard } from './chat_render_batch.js';
 
 // The work card's chevron, the shared control glyph as an element (::after stays the touch hit area): chat.js draws it
@@ -208,7 +208,7 @@ export function buildTimelineItemHtml(item, record) {
             ${item.historyId ? `data-history-id="${escapeHtmlAttr(item.historyId)}"`
         : item.sourceHistoryId ? `data-source-history-id="${escapeHtmlAttr(item.sourceHistoryId)}"` : ''}
             data-expanded="${expanded ? '1' : '0'}"
-            ${item.replyAddress ? `data-work-reply-row="${item.replyRole || 'system'}"${expandable ? '' : ' tabindex="0"'} data-row-address="${escapeHtmlAttr(item.replyAddress)}"${replyWords ? ` data-row-words="${escapeHtmlAttr(replyWords)}"` : ''}` : ''}
+            ${timelineReplyAttrs(item, expandable, replyWords)}
         >
             ${headHtml}
             ${delegated ? `<div class="chat-live-line-body chat-delegated-activity" id="${escapeHtmlAttr(bodyId)}">${delegatedActivityBodyHtml(delegated, { expanded })}</div>`
@@ -1126,9 +1126,8 @@ export function computeHydratedDirectActivities(existingMap, turnsList, chatId, 
  * narrower event that can wake durable task-detail convergence: a host-stamped
  * managed root the client held, now absent from the GLOBAL snapshot. A root
  * still listed under another chat merely departed locally. Direct/ephemeral
- * removals carry no task-detail/card authority, but they ARE conclusions
- * (#369): the caller records them so a late frame cannot resurrect the
- * turn, and clears the linked Sending... submission.
+ * removals carry no task-detail/card authority, but they ARE conclusions (#369): the caller records them so a late
+ * frame cannot resurrect the turn, clears the linked Sending... submission and retires their Stop (`departures`).
  */
 export function reconcileHydratedDirectActivities(
     existingMap,
@@ -1171,6 +1170,7 @@ export function reconcileHydratedDirectActivities(
     return {
         activities,
         departedManagedTaskIds,
+        departures: [...departedManagedTaskIds, ...concludedDirectActivities.map(row => row.activityId)],
         disappearedManagedTaskIds,
         concludedDirectActivities,
         globallyActiveActivityIds,
@@ -1359,7 +1359,7 @@ const CARD_META_KEYS = [
     'coordinator_route', 'coordinator_billing', 'coordinator_provenance', 'use_local_model',
     'executor_observation', 'model_execution', 'tool_calls', 'model', 'ts', 'task_attempt', 'initiator', 'continue_requester', 'cancel_origin',
     'delegated_activity', 'outcome_axes', 'delegated_runs_unreconciled', 'task_completion', 'effort_level', 'effort_requested', 'effort_source', 'reasoning', 'place_origin', 'notice',
-    'convertible_to_project', 'main_message_sent', 'schedule_report_only', 'schedule_name', 'provenance', 'declared_author', 'refusalExecutor', 'refusalKey',
+    'convertible_to_project', 'main_message_sent', 'schedule_report_only', 'schedule_name', 'provenance', 'declared_author', 'refusalExecutor', 'refusalKey', 'stored_history_id',
 ];
 export function cardMetaKeys(src) {
     return Object.fromEntries(CARD_META_KEYS.map((key) => [key, src?.[key]]));
