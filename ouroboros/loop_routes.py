@@ -54,10 +54,14 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     seen, candidates = {route_binding(active_model, active_use_local, role, overrides=overrides)}, []
     choice = getattr(tool_ctx, "route_choice", None) or {}
     trial = choice.get("overload_trial")
+    if trial and trial.get("cut"):
+        seen.discard(tuple(trial["spare"]))  # on restore its frame is acting, but the informed send is still owed
     if pending := choice.get("overload_return") or trial:
         # A failed spare must not cut ahead of the scheduled ordinary round, even via a duplicate slot.
         seen.add(tuple(pending["primary"]))
     for model, row_role, use_local, is_primary in rows:
+        if trial and is_primary:
+            continue  # the original request was already made; no new primary, even if Settings moved
         binding = route_binding(model, use_local, row_role, overrides=overrides)
         if binding not in seen:
             seen.add(binding)
@@ -542,7 +546,8 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
     # An ordinary switch to a server engine sends in the role it was judged in (``control_runtime``), never a held
     # fallback's; unlike a return it records no request and keeps the route's own account.
     switched, ctx._switch_role = (None if role else getattr(ctx, "_switch_role", None)), None
-    if role and getattr(ctx, "primary_route", None) and not getattr(ctx, "_owner_model_primary_changed", False):
+    if (role and getattr(ctx, "primary_route", None) and not getattr(ctx, "_owner_model_primary_changed", False)
+            and not ((getattr(ctx, "route_choice", None) or {}).get("overload_trial") or {}).get("cut")):
         from ouroboros.primary_route_observation import record_primary_return_request
         record_primary_return_request(ctx, model, use_local, role)
     if model != previous[0]:

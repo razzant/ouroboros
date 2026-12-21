@@ -632,6 +632,9 @@ def _output_exhausted_notice(facts: Any) -> str:
     Byte-stable apart from those numbers; how to continue stays Ouroboros's decision (BIBLE P5).
     """
     facts = facts if isinstance(facts, dict) else {}
+    if facts.get("trial_cut"):
+        return ("[SYSTEM NOTICE]\nThe primary's return trial reached its output limit. Its partial reply was not "
+                f"accepted. Tool calls NOT STARTED: {facts['not_started']}. Raw reply: {facts['raw_reply']}.")
     sent, reasoning = facts.get("sent_allowance_tokens"), facts.get("reasoning_tokens")
     return ("[SYSTEM NOTICE]\nThe provider ended your previous reply on its length limit before any "
             "visible text or tool call; nothing from it was kept."
@@ -930,6 +933,50 @@ def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: 
     working_checkpoint.save_ready(limit)  # then the content mail it holds is ACKed
 
 
+def _ordinary_call(limit, plan, mode, preferred, episode):
+    """Prepare after the ordinary input is sealed. Keep the spare's own projection until a return answers."""
+    ctx = limit.tools._ctx
+    if request_due_return(limit, episode):
+        from ouroboros.project_placement import append_placement_notice
+
+        append_placement_notice(ctx, limit.messages)  # a one-shot placement belongs to both projections
+        limit.return_source = (plan, list(limit.messages), list(limit.tool_schemas), mode, limit.active_model)
+        # A distinct binding may be the very same model on a different account. No spare replay goes there.
+        limit.messages[:] = [{k: v for k, v in row.items() if k != "nativeContinuation"}
+                             if "nativeContinuation" in row else row for row in limit.messages]
+        _, _, _, plan, mode = rebind_limit(limit, plan, mode, preferred)
+    trial = bool((ctx.route_choice or {}).get("overload_trial"))
+    call = _RoundModelCallContext(
+        llm=limit.llm, messages=limit.messages, tools=limit.tools, context_fit_plan=plan,
+        active_model=limit.active_model, tool_schemas=limit.tool_schemas, active_effort=limit.active_effort,
+        max_retries=limit.max_retries, drive_logs=limit.drive_logs, task_id=limit.task_id, round_idx=limit.round_idx,
+        event_queue=limit.event_queue, accumulated_usage=limit.accumulated_usage, task_type=limit.task_type,
+        active_use_local=limit.active_use_local, active_context_mode=mode, drive_root=limit.drive_root,
+        emit_progress=limit.emit_progress, overload_trial=trial)
+    call.transport_continuation = stamp_transport_wait_redial_flags(limit.accumulated_usage, episode, PRIMARY_REFUSAL_KINDS)
+    return call
+
+
+def _send_ordinary_call(limit, call):
+    """The primary trial has a fresh live turn. A refusal leaves the spare's own turn and history together."""
+    ctx = limit.tools._ctx
+    spare = getattr(limit, "return_source", None)
+    prior = ctx.model_turn_state
+    accepted = False
+    if spare:
+        ctx.model_turn_state = ModelTurnState()
+    try:
+        with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit):
+            result = _call_round_model(call)
+            accepted = result[0] is not None
+            if spare and not accepted and output_recovery.ready_for_fallback(limit.accumulated_usage):
+                output_recovery.save_return_cut(call, spare)
+        return result
+    finally:
+        if spare and not accepted:
+            ctx.model_turn_state = prior
+
+
 @avoid_profiles_scoped
 @task_timing_scope(reuse=True)
 def run_llm_loop(
@@ -1088,10 +1135,6 @@ def run_llm_loop(
                     msg, cost = None, 0.0
                 else:
                     deliver_owed_task_wait(limit_ctx)  # a woken native task wait answers in this very request
-                    returning = request_due_return(limit_ctx, transport_wait)
-                    if returning:
-                        active_model, active_use_local, active_effort, context_fit_plan, active_context_mode = rebind_limit(
-                            limit_ctx, context_fit_plan, active_context_mode, _preferred_context_mode)
                     _inject_round_checkpoints(
                         round_idx=round_idx, messages=messages, accumulated_usage=accumulated_usage, tools=tools,
                         event_queue=event_queue, task_id=task_id, drive_logs=drive_logs,
@@ -1104,17 +1147,8 @@ def run_llm_loop(
                             emit_progress=emit_progress, tool_schemas=tool_schemas))
                     _seal_decision_input(limit_ctx, messages, opening=round_idx == 1 and not continuation)
 
-                    model_call = _RoundModelCallContext(
-                        llm=llm, messages=messages, tools=tools, context_fit_plan=context_fit_plan,
-                        active_model=active_model, tool_schemas=tool_schemas,
-                        active_effort=active_effort, max_retries=max_retries,
-                        drive_logs=drive_logs, task_id=task_id, round_idx=round_idx,
-                        event_queue=event_queue, accumulated_usage=accumulated_usage, task_type=task_type,
-                        active_use_local=active_use_local, active_context_mode=active_context_mode,
-                        drive_root=drive_root, emit_progress=emit_progress, overload_trial=bool((ctx.route_choice or {}).get("overload_trial")))
-                    model_call.transport_continuation = stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
-                    with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
-                        msg, cost, active_context_mode = _call_round_model(model_call)
+                    model_call = _ordinary_call(limit_ctx, context_fit_plan, active_context_mode, _preferred_context_mode, transport_wait)
+                    msg, cost, active_context_mode = _send_ordinary_call(limit_ctx, model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan = model_call.context_fit_plan
                 last_error_kind = str(accumulated_usage.get("_last_llm_error_kind") or "")

@@ -14,6 +14,7 @@ from tests._native_model_testing import (
     MODEL,
     ROUTE,
     SIBLING,
+    SIBLING_C,
     THIRD,
     A,
     B,
@@ -190,6 +191,88 @@ def test_trial_cut_informs_the_spare_not_another_primary_request(main_call, monk
         A: [_overload(), _cut, _says("unexpected")], B: [_step(clock, 400), _says("continued")]})
     assert run.models == [A, B, A, B] and run.text == "continued"
     assert "length limit before any visible text" in str(run.uploads[-1][0]["messages"])
+
+
+@pytest.mark.parametrize("calls", [False, True])
+def test_partial_trial_never_transfers_authorship_or_executes_calls(main_call, monkeypatch, clock, calls):
+    row, state = _cut()
+    row["message"]["content"] = "partial text from A"
+    if calls:
+        row["message"]["tool_calls"] = [{"id": "cut-call", "type": "function", "function": {
+            "name": "switch_model", "arguments": '{"primary":"return"}'}}]
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), (row, state), _says("unexpected")], B: [_step(clock, 400), _says("continued")]})
+    assert run.models == [A, B, A, B] and run.text == "continued"
+    assert run.usage["primary_return_results"][0]["status"] == "no_accepted_response"
+    assert [r["to_binding"][0] for r in run.usage["accepted_routes"]] == [SIBLING]
+    sent = str(run.uploads[-1][0]["messages"])
+    assert "partial reply was not accepted" in sent and ("cut-call" in sent) == calls
+    assert "partial text from A" not in sent
+
+
+@pytest.mark.parametrize("same_model", [True, False])
+def test_refused_trial_keeps_spare_native_bytes_off_primary_and_on_spare(main_call, monkeypatch, clock, same_model):
+    from ouroboros import config, llm_claudexor
+
+    monkeypatch.setattr(llm_claudexor, "owned_engine_version", lambda: config.CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION)
+    route = {**SIBLING_C, "model": A if same_model else B}
+    live = {"route": route, "format": "codex.turn.v1", "payload": {"turnState": "spare-only-live"}}
+
+    def spare():
+        row, state = _step(clock, 400)()
+        native = result()["message"]["nativeContinuation"]
+        native["route"] = route
+        native["payload"][0]["encrypted_content"] = "only-for-spare"
+        row["message"]["nativeContinuation"] = native
+        row["nativeContinuation"] = live
+        return row, state
+
+    steps = {A: [_overload(), spare, _overload(), _says("stayed")]} if same_model else {
+        A: [_overload(), _overload()], B: [spare, _says("stayed")]}
+    run = _scripted_round(main_call, monkeypatch, [MODEL if same_model else SIBLING], steps, accounts=("account-c",))
+    assert run.sent == [(A, "account-a"), (route["model"], "account-c")] * 2
+    assert run.uploads[2][0].get("nativeContinuation") is None
+    assert run.uploads[3][0]["nativeContinuation"] == live
+    assert "only-for-spare" not in str(run.uploads[2][0])
+    assert "only-for-spare" in str(run.uploads[3][0])
+
+
+def test_placement_is_visible_on_both_projections(main_call, monkeypatch, clock):
+    from ouroboros import projects_registry
+
+    monkeypatch.setattr(projects_registry, "project_binding_for_task", lambda *a, **k: {
+        "placement_admission": True, "bound_at": "moved", "project_id": "new-room"} if clock[0] else {})
+    monkeypatch.setattr(projects_registry, "get_project", lambda *a, **k: {"name": "New room"})
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _overload()], B: [_step(clock, 400), _says("stayed")]})
+    assert run.models == [A, B, A, B]
+    assert all(str(payload["messages"]).count("[PROJECT_PLACEMENT moved]") == 1 for payload, _ in run.uploads[2:])
+
+
+def test_cut_checkpoint_resumes_spare_walk_without_replaying_primary(main_call, monkeypatch, clock):
+    from ouroboros import working_checkpoint
+
+    saved = []
+    write = working_checkpoint.save_model_call
+
+    def watch(**kwargs):
+        write(**kwargs)
+        if not saved and getattr(kwargs.get("model_call"), "overload_trial", False):
+            saved.append(working_checkpoint.read_working(main_call[0].drive_root, "task-one", 1)[1])
+
+    monkeypatch.setattr(working_checkpoint, "save_model_call", watch)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _cut, _says("unexpected")], B: [_step(clock, 400), _says("continued")]})
+    assert run.models == [A, B, A, B] and "_return_claim" not in saved[0]["usage"]
+    assert saved[0]["route"]["active_model"] == SIBLING
+    ctx, gateway, owner, events, *_ = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    tools._ctx.task_attempt = 2
+    saved[0]["_working_handoff"] = {"source_task_id": "task-one", "from_attempt": 1, "boundary": "ready", "cause": "worker_crash"}
+    monkeypatch.setattr("ouroboros.loop._load_working_recovery", lambda *_: saved[0])
+    text, _, _, _ = _run_sibling_loop(ctx, tools, events)
+    assert text == "continued" and [payload["model"] for payload, _ in gateway.uploads[4:]] == [B]
+    assert "length limit before any visible text" in str(gateway.uploads[-1][0]["messages"])
 
 
 @pytest.mark.parametrize("lost", [True, False])

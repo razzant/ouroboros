@@ -71,7 +71,8 @@ def _adopt_fallback_route(ctx: Any, candidate: _RoundModelCallContext, messages:
     from ouroboros.context_renewal import retain_adopted_native_sources
 
     slot = candidate.tools._ctx
-    retain_adopted_native_sources(messages, candidate.messages,
+    basis = getattr(candidate, "fallback_source", None)
+    retain_adopted_native_sources(basis[1] if basis else messages, candidate.messages,
                               source_target=(getattr(slot, "drive_root", None), getattr(slot, "task_id", "")))
     ctx.active_model, ctx.active_use_local = candidate.active_model, candidate.active_use_local
     messages[:] = candidate.messages  # the selection's sent facts are history, distinct from the adopted route
@@ -99,7 +100,7 @@ def _run_cross_model_fallback_chain(
     *, llm, ctx, tools, messages, active_model, active_use_local, tool_schemas,
     active_effort, max_retries, drive_logs, task_id, round_idx, event_queue,
     accumulated_usage, task_type, emit_progress, context_fit_plan,
-    active_context_mode,
+    active_context_mode, return_source=None,
 ) -> tuple:
     """Try the configured routes other than the acting binding ahead of any further wait. An eligible unknown
     outcome moves on with facts-only recovery input (a real, possibly charged generation); an ineligible
@@ -151,7 +152,7 @@ def _run_cross_model_fallback_chain(
     if entry_kind == "context_overflow" and entry_failure:  # the round's verdict (a recognition at the seam), not the first filing
         entry_failure = {**entry_failure, "failure_code": entry_kind}
     facts = failed_attempt_facts(accumulated_usage, active_model, active_use_local)  # each candidate reads its own predecessor's
-    slot, source = tools._ctx, (context_fit_plan, messages, tool_schemas, active_context_mode, active_model)
+    slot, source = tools._ctx, return_source or (context_fit_plan, messages, tool_schemas, active_context_mode, active_model)
     quota_held = [(slot._deferred_resource_refusal, None)] if getattr(slot, "_deferred_resource_refusal", None) else []
     slot._deferred_resource_refusal = None  # every kept refusal in walk order, each with the call that refused it
     accumulated_usage.pop(RESOURCE_REFUSAL_KEY, None)  # provisional until the walk knows which request ended it
@@ -422,7 +423,7 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
             max_retries=limit_ctx.max_retries, drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id,
             round_idx=limit_ctx.round_idx, event_queue=limit_ctx.event_queue, accumulated_usage=usage,
             task_type=limit_ctx.task_type, emit_progress=emit_progress, context_fit_plan=context_fit_plan,
-            active_context_mode=active_context_mode)
+            active_context_mode=active_context_mode, return_source=getattr(limit_ctx, "return_source", None))
         outstanding = usage.get("_pending_transport_outcome") or pending
         exhausted = usage.get("_last_llm_error_kind") == "llm_output_exhausted"
         if (msg is None and not _walk_fenced(ctx, usage) and (outstanding or not exhausted)
@@ -966,6 +967,7 @@ def _dispatch_round_model(
             refitted_api=hint.api_moved[1] if hint.api_moved else refitted_api,
             replacing_max=replacement)
     capture = _loop().last_physical_attempt_capture()  # the answer's own receipt, as ``send_clock`` reads it
+    result = output_recovery.trial_result(ctx, result)
     if result[0] is not None:  # an accepted request is this conversation's next size anchor: the bytes it answered
         for key in (CONTEXT_REFUSAL_ROUND_KEY, SIZE_REFUSAL_KEY, REQUIRED_BOOK_UNFIT_KEY):  # an answer ends the refusal
             ctx.accumulated_usage.pop(key, None)

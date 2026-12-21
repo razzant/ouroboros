@@ -600,9 +600,40 @@ def _invoke(ctx: Any, send: Any, step: str, key: str = KEY) -> Any:
     return result
 
 
+def trial_result(ctx, result):
+    """Keep a partial primary reply in its own response record. No cut tool batch or prose transfers authorship."""
+    msg, cost = result
+    if not getattr(ctx, "overload_trial", False) or not msg or not _reply_cut(ctx.tools._ctx, msg):
+        return result
+    usage = ctx.accumulated_usage
+    row = usage["_last_llm_call_meta"]
+    row.update(failure_code=KIND, error="The primary return reply ended unfinished.", reply_returned=True)
+    calls = [call["id"] for call in _whole_calls(msg)] if msg.get("tool_calls") else []
+    usage.update(_last_llm_error_kind=KIND, _last_llm_failure=row, _last_llm_output_exhausted={
+        "trial_cut": True, "not_started": calls, "raw_reply": row.get("response_ref")})
+    return None, cost
+
+
+def save_return_cut(ctx, spare):
+    """The primary answered but was cut. A restart owes only the informed walk from the spare's projection."""
+    from dataclasses import replace
+
+    usage = ctx.accumulated_usage
+    trial = ctx.tools._ctx.route_choice["overload_trial"]
+    _, rows, schemas, mode, model = spare
+    _loop()._append_or_merge_user_message(rows, _loop()._output_exhausted_notice(usage[KEY]["first"]))
+    usage.pop("_return_claim", None)
+    trial["cut"] = True
+    _save(replace(ctx, messages=rows, tool_schemas=schemas, active_context_mode=mode, active_model=model,
+                  active_use_local=trial["spare"][1], model_role=trial["spare_role"]))
+
+
 def call(ctx: Any, ordinary_call: Any) -> tuple:
     """Wrap the ordinary call; preserve transport, unknown and control ownership."""
     usage = ctx.accumulated_usage
+    if getattr(ctx, "overload_trial", False) and ctx.tools._ctx.route_choice["overload_trial"].get("cut"):
+        usage["_last_llm_error_kind"] = KIND
+        return None, None, ctx.active_context_mode  # restore into the walk, even with new words
     for key in RECORD_KEYS:  # new owner words end an episode; never a claimed send's unconfirmed outcome
         if (stale := usage.get(key)) and not stale.get("pending") and stale["owner_revision"] < _owner_revision(ctx):
             usage.pop(key)
@@ -638,7 +669,8 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
                       "tried": [binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
         _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
-        _save_step(ctx)  # facts and allowance are one saved transition
+        if stage != "fallback":  # a return saves the answering spare's projection in save_return_cut
+            _save_step(ctx)
         return msg, cost, mode
     if fallback:
         _save_step(ctx)

@@ -926,6 +926,8 @@ def overload_account(call, role, waiter):
     with live_route_scope():
         if (trial and trial["role"] == role and not following_moved(owner) and _overload_enabled(owner)
                 and trial["primary"][:2] == [call.active_model, call.active_use_local] and trial["primary"] == _home(owner, waiter)):
+            if not getattr(owner, "_primary_return_requested", None):  # restored before a proved-unsent dispatch
+                record_primary_return_request(owner, call.active_model, call.active_use_local, role)
             return trial["primary"][2]
     call.accumulated_usage["_last_llm_error_kind"] = ROUTE_MOVED_WAKE
     record_round_route_result(call, role, accepted=False)

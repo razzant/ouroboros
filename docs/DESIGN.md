@@ -3032,10 +3032,10 @@ claiming quota exhaustion or guaranteed availability. It never offers sign-in.
 Only confirmed quota pauses the execution clock; authentication and unconfirmed
 availability waits consume it. Calendar deadlines remain fixed. Configured
 fallback routes are tried before a wait card is shown. Work continuing on a
-fallback is not a wait: nothing claims the primary recovered, the mind or the
-owner returns it (the owner from the card's amber model fact: Return, Wait or
-Keep), and only the primary's own accepted reply
-counts as a return.
+fallback is not a wait. The mind or owner may request a return (the owner from
+the card's amber model fact: Return, Wait or Keep). The owner may also opt into
+one trial after a dated overload (§6.2 of ARCHITECTURE). Only the primary's own
+accepted reply counts as a return.
 
 A pending action awaits application, shown separately from its Settings save.
 A losing press explains its refusal beside the winner until it applies or is retired;
