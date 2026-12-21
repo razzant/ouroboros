@@ -2615,7 +2615,7 @@ def test_the_watchers_reads_use_the_state_index(skill, seam):
                           (store._CODEX_HOLDER_SQL, {"sid": SID, "body": "new-body", "turn": "turn-2",
                               "lifecycle": "busy", "boundary": 100, "path": "rollout.jsonl",
                               "workspace": "/example/project", "source": "vscode", "dev": 1, "ino": 2,
-                              "now": store.now_iso(), "steer": True, "defer": False})):
+                              "now": store.now_iso(), "steer": True, "successor": True, "defer": False})):
             plan = " ".join(str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, args))
             assert "SEARCH corr USING INDEX corr_holders" in plan and "TEMP B-TREE" not in plan, plan
     finally:
