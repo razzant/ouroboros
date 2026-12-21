@@ -61,7 +61,7 @@ class _Race:
         self.candidate = server["candidate_identity"]
         self.chat_id, self.initial = _backlog(self.data, project_id)
         self.question = _question(self.data, project_id, self.chat_id) if question else None
-        self.room = opening._Room(browser, server["url"], project_id, hold=5,
+        self.room = opening._Room(browser, server["url"], project_id, hold=(1, 5),
                                   init=(opening._read_receipts(LATEST),))
         self.recent, self.arrivals, self.history, self.returning = [], [], [], []
         # The room's newest reads its reconnect named (`reason=reconnect`), and how many newest reads were asked.
@@ -121,7 +121,14 @@ class _Race:
         it; None leaves it to the browser."""
         room = self.room
         room.open()
+        # Pin the opening viewport before the first prepend. Otherwise a fast page can win the two-frame
+        # restore and protect a different middle page. Keep the fifth read outstanding across the race.
         assert _wait_for(room.page, lambda: len(room.held) == 1, attempts=250), room.older
+        assert len(room.older) == 1
+        room.page.evaluate(_SETTLE_RESTORE_FRAMES)
+        room.held.pop().continue_()
+        assert _wait_for(room.page, lambda: len(room.held) == 1, attempts=250), room.older
+        assert len(room.older) == 5
         self.original_window = self.recent[-1]["window"]
         # Page zero remains protected by the viewport after page one has been evicted: canNewer.
         assert room.messages.locator(".chat-bubble").filter(has_text="Owner backlog note 900:").count() == 0
