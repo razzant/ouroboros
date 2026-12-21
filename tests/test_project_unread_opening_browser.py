@@ -75,17 +75,18 @@ def _cursor_kind(url):
 
 
 class _Room:
-    """One client opening the unread room; older page requests are recorded, and one may be held or failed.
+    """One client opening the unread room; selected older requests may be held, or one failed.
     Every other history read with a cursor (an ``after`` read of new arrivals) is recorded in ``reads``."""
 
     def __init__(self, browser, url, project_id, hold=None, fail=None, init=()):
         self.acks, self.older, self.held, self.reads = [], [], [], []
         self.page, self.row = _client(browser, url, project_id, self.acks, init)
         self.project_id = project_id
+        holds = hold if isinstance(hold, tuple) else (hold,)
 
         def route(route):
             self.older.append(route.request.url)
-            if len(self.older) == hold:
+            if len(self.older) in holds:
                 self.held.append(route)
             elif len(self.older) == fail:
                 route.fulfill(status=503, content_type="application/json", body='{"error": "unavailable"}')
@@ -442,10 +443,18 @@ def test_a_reply_arriving_while_the_opening_proves_a_quiet_start_is_reached_afte
             url = direct_server_with_data["url"]
             room = _Room(browser, url, "late-room", hold=3, init=(_read_receipts(REPLY),))
             # How far the walk had asked when a refresh's read of what arrived brought the reply (#1954).
-            brought = []
-            room.page.on("response", lambda response: brought.append(len(room.older))
-                         if _cursor_kind(response.url) == "after" and _OLDER in response.url
-                         and REPLY in _texts(response) else None)
+            brought, returned = [], []
+
+            def arrival(response):
+                if _OLDER not in response.url:
+                    return
+                token = _cursor(response.url)
+                if token and token["kind"] == "after" and REPLY in _texts(response):
+                    brought.append(len(room.older))
+                elif token and token["kind"] == "older" and not token["quiet"] and REPLY in _texts(response):
+                    returned.append(response.url)
+
+            room.page.on("response", arrival)
             room.open()
             assert _wait_for(room.page, lambda: len(room.held) == 1, attempts=200), room.older
             _chat_id, newer = _buried_room(data, monkeypatch, "late-room", 160, chat_id=chat_id)
@@ -460,15 +469,23 @@ def test_a_reply_arriving_while_the_opening_proves_a_quiet_start_is_reached_afte
             cursor = room.page.request.get(f"{url}/api/ui/preferences").json()["project_seen_revision"]
             name = f"unread-opening-{engine}-reply-after-return"
             evidence = _evidence(data, name, landed=landed, older=room.older, reads=room.reads, acks=room.acks,
-                                 receipts=receipts, cursor=cursor, revisions=[revision, newer])
+                                 receipts=receipts, cursor=cursor, revisions=[revision, newer],
+                                 brought=brought, returned=returned)
             room.page.screenshot(path=str(evidence / f"{name}.png"))
             assert read and _on_screen(landed), ("the opening reaches the reply the return named", landed, room.acks)
-            # The walk reaches the start, eight pages down, then reads the page holding the reply; unless a state
-            # refresh's read of what arrived brings the reply first: the opening lands on it with no return and asks
-            # for no page past the one it had asked for.
-            assert len(room.older) == 9 or (brought and len(room.older) <= brought[0] + 1), \
-                ("eight pages to the start, then the page holding the reply, or a refresh brought it first",
-                 room.older, brought)
+            # A byte cut can split one logical page into several requests. Only the first starts a new batch.
+            if returned or not brought:
+                walk = [_cursor(url) for url in room.older[:-1]]
+                assert sum("pending" not in c for c in walk) == 8, walk
+                assert all(c["quiet"] and c["upper"]["chat"] == walk[0]["upper"]["chat"] and
+                           ("pending" not in c or "chat" in c["pending"]) for c in walk), walk
+                assert all(a["before"]["chat"] > b["before"]["chat"] for a, b in zip(walk, walk[1:])), walk
+                tail = _cursor(room.older[-1])
+                assert tail["upper"]["chat"] > walk[0]["upper"]["chat"] and not tail["quiet"] and "pending" not in tail
+                assert returned == room.older[-1:], ("stop on the page holding the reply", room.older, returned)
+            else:
+                # A refresh brought the reply first: no return, and no walk beyond the outstanding read.
+                assert len(room.older) <= brought[0] + 1, (room.older, brought)
             assert receipts and all(_in_band(box) for _seen, box in receipts), ("read only while shown", receipts)
             assert newest and room.seen() == sorted(room.seen()) and set(room.seen()) <= {revision, newer}, \
                 ("the newer revision is read where the reader already is", room.acks)

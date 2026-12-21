@@ -15,6 +15,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shared import answer_projects
+from tests._shell_navigation import open_nav, rest, settle
 from tests.settings_browser_helpers import HOME, walk_settings
 
 subscription_ui = setup_browser.subscription_ui
@@ -200,22 +201,6 @@ def seed_page(ui, width, height, telegram=False, touch=None):
     return page
 
 
-def settle(page):
-    page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
-
-
-# The shell at rest (shell_motion.js): no room still leaving and no animation or transition running that ends (the
-# moving marks' wave loops for good). A place picked in the phone drawer changes inside the room card over a beat and
-# the drawer's close, so what a test reads next is read once that motion is over.
-AT_REST = """() => !document.querySelector('[data-leaving]') && document.getAnimations().every((a) =>
-    a.playState !== 'running' || a.effect?.getComputedTiming?.().iterations === Infinity)"""
-
-
-def rest(page, timeout=5000):
-    page.wait_for_function(AT_REST, timeout=timeout)
-    settle(page)
-
-
 def nav_pages(page):
     # The one registry of places (web/modules/pages.js): a new page is gated here with no further edit. A place behind a
     # door (zone `door`: Extensions, owner 24.11) has no row of its own and is reached through that door (open_nav).
@@ -223,49 +208,6 @@ def nav_pages(page):
     rows = page.locator('[data-nav-page]').evaluate_all('rows => rows.map(e=>e.dataset.navPage)')
     assert sorted(id for id, door in places if not door) == sorted(rows), f'registry {places} and rendered rows {rows} disagree'
     return [id for id, _door in places]
-
-
-def open_nav(page, name):
-    door = page.evaluate("async (name) => (await import('/static/modules/pages.js')).pageById(name)?.door || ''", name)
-    if door:
-        # A place behind a door is opened as a person opens it (Extensions: Settings → Connections → Extensions): the
-        # place that holds the door, its list back in view where one column shows a page, then the door's row.
-        open_nav(page, door)
-        opener = page.locator(f'#page-{door} [data-settings-open="page:{name}"]').first
-        while not opener.is_visible():
-            if page.locator('html').get_attribute('data-telegram-back') == 'back':
-                page.evaluate('Telegram.WebApp.BackButton.callback()')
-                rest(page)
-                continue
-            back = page.locator(f'#page-{door} .app-page-header .shell-back:visible').first
-            if not back.count():
-                break
-            back.click()
-            rest(page)
-        opener.click()
-        page.locator(f'#page-{name}').wait_for(state='visible')
-        rest(page)
-        return
-    row = page.locator(f'[data-nav-page="{name}"]')
-    toggle = page.locator('[data-mobile-nav-toggle]:visible').first
-    # A one-column section page has Back in place of Places. Return through its real header controls.
-    if page.locator('html').get_attribute('data-layout') == 'stack':
-        while not toggle.count():
-            if page.locator('html').get_attribute('data-telegram-back') == 'back':
-                page.evaluate('Telegram.WebApp.BackButton.callback()')
-                rest(page)
-                continue
-            back = page.locator('.page.active .app-page-header .shell-back:visible').first
-            if not back.count():
-                break
-            back.click()
-            rest(page)
-    drawer = bool(toggle.count())
-    if drawer and toggle.get_attribute('aria-expanded') != 'true':
-        toggle.click()
-    row.click()
-    page.locator(f'#page-{name}').wait_for(state='visible')
-    rest(page)
 
 
 def sidebar_metrics(page):

@@ -6,6 +6,9 @@ render update. This is deliberately not a read in the resize event or its first 
 those precede ResizeObserver and would reject a fit that is ready before paint.
 For a text change inside rAF, the following frame samples the preceding painted state.
 The ordinary capsule suite independently covers opening/closing, gestures and RTL.
+Main pressed again after the window narrowed behind Settings is judged on its first delivery too: through the phone
+drawer, and as one press at a docked 320 px (a wide saved sidebar), where a capsule closed in the hidden Main and a
+long start status are judged as well.
 """
 from __future__ import annotations
 
@@ -14,6 +17,7 @@ import re
 
 import pytest
 
+from tests._shell_navigation import open_nav, rest
 from tests.test_composer_capsules_browser import LONG_VALUES, _observe_context, _record, _sent
 from tests.test_effort_range_browser import _launch, _open_chat, _shot
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
@@ -172,6 +176,243 @@ def test_width_show_and_translation_do_not_wait_a_painted_frame(direct_server_wi
             assert page.locator('#page-chat .chat-context-mode .chat-capsule-value').inner_text() == LONG_VALUES["ltr"][1]
         finally:
             _record(tmp_path, f"first-frame-paths-{engine}-{motion}", facts)
+            browser.close()
+
+
+# A long step of the real `Starting…` badge (host_starting_status.js START_STEPS).
+STARTING_STEP = "releasing finished work folders"
+CONTEXT = "#page-chat .chat-context-mode"
+
+# Main's bar as the observer of its size sees it. `status` is the status control's real badge in that same delivery: its
+# word, the `data-step` its ::after paints, its scroll overflow, and where its text stands against its own box (a Range
+# is not clipped by the badge's overflow). Only the first nonzero delivery and the last read are kept.
+HEADER_WATCH = """root => {
+    const bar = root.querySelector('.chat-page-header');
+    const moves = [bar.querySelector('[data-chat-command="restart"]'), bar.querySelector('.chat-budget-pill')];
+    const panic = bar.querySelector('[data-chat-command="panic"]');
+    const heights = [];
+    let first = null;
+    const status = () => {
+        const trigger = root.querySelector('.rw-trigger'), badge = trigger?.querySelector('.status-badge');
+        if (!badge) return null;
+        const box = badge.getBoundingClientRect(), range = document.createRange();
+        const shown = getComputedStyle(badge).display !== 'none' && box.width > 0;
+        range.selectNodeContents(badge);
+        const text = range.getBoundingClientRect();
+        return { text: badge.textContent, step: badge.dataset.step || '', stepOff: trigger.dataset.step === 'off',
+            wordOff: trigger.dataset.word === 'off', after: getComputedStyle(badge, '::after').content, shown,
+            width: box.width, spill: shown ? badge.scrollWidth - badge.clientWidth : 0,
+            overshoot: shown && text.width ? text.right - box.right : 0,
+            title: trigger.getAttribute('title') || '', control: trigger.getBoundingClientRect().width,
+            bar: bar.getBoundingClientRect().width };
+    };
+    const watch = new ResizeObserver(([entry]) => {
+        if (!entry.contentRect.height) return;
+        heights.push(entry.contentRect.height);
+        if (heights.length === 1) first = status();
+    });
+    window.__watchHeader = () => watch.observe(bar);
+    window.__readStatus = status;
+    window.__readHeader = () => {
+        watch.disconnect();
+        return { heights, moved: moves.every(n => n?.closest('.rw-extras')),
+            panic: bar.contains(panic) && panic.getBoundingClientRect().width > 0,
+            status: { first, last: status() } };
+    };
+}"""
+
+
+def _status_problems(phase, status, step):
+    """Drop the step or word whole rather than clipping it, retaining the title at both reads."""
+    if not (status["first"] and status["last"]):
+        return [{"phase": phase, "problem": "no status badge in the header", "status": status}]
+    problems = []
+    for read in ("first", "last"):
+        seen = status[read]
+        if seen["control"] <= 0 or seen["step"] != step or seen["shown"] == seen["wordOff"]:
+            problems.append({"phase": phase, "problem": f"missing status at the {read} read", "status": seen})
+        if seen["shown"] and (seen["spill"] > 1 or seen["overshoot"] > 1):
+            problems.append({"phase": phase, "problem": f"status text outside its box at the {read} read", "status": seen})
+        if "Starting…" not in seen["title"] or step not in seen["title"]:
+            problems.append({"phase": phase, "problem": f"status title shortened at the {read} read", "status": seen})
+    return problems
+
+
+def _settings_narrow_main(page, phase, facts, *, known, width=340, layout="stack", leave=None, ready=None, step=None):
+    """Narrow the window behind Settings and return to Main. Sample both bars before paint.
+
+    By default Settings is pressed and Main returned to through the real nav row (the phone drawer at 340 px). ``leave``
+    leaves Main another way, ``ready`` runs once Main is hidden and narrow, ``step`` also judges the status badge that
+    names that long start step, and ``known=None`` leaves what the room has read unjudged."""
+    from playwright.sync_api import expect
+
+    main = page.locator("#page-chat")
+    expect(main).to_be_visible()
+    # Keep the actual nodes: it is their placement that changes, not which buttons are mounted.
+    main.evaluate(HEADER_WATCH)
+    if leave:
+        leave()
+    else:
+        open_nav(page, "settings")
+    expect(main).to_be_hidden()
+    page.set_viewport_size({"width": width, "height": 900})
+    expect(page.locator("html")).to_have_attribute("data-layout", layout)
+    expect(main).to_be_hidden()
+    if ready:
+        ready()
+    _phase(page, phase)
+    page.evaluate("__watchHeader()")
+    open_nav(page, "chat")
+    problems, rows = _problems(page, "page-chat", observed=True, record=facts)
+    header = facts[phase]["header"] = page.evaluate("__readHeader()")
+    heights = header["heights"]
+    if not (header["moved"] and header["panic"] and heights and heights[0] == heights[-1]):
+        problems.append({"phase": phase, "problem": "header not fitted on return", "header": header})
+    if step:
+        problems += _status_problems(phase, header["status"], step)
+    if rows:
+        first = rows[0]
+        if first["source"] != "ro" or (known is not None and first["known"] != known) or first["width"] > 341:
+            problems.append({"phase": phase, "problem": f"wrong first row (expected narrow, known={known})", "first": first})
+    return problems
+
+
+# When a capsule closes in the hidden Main and Main is shown: its `data-open` turning false (the press that closes it)
+# and `#page-chat` turning `.active` (the press that shows it), each with the time and whether Main was shown by then.
+RETURN_TIMELINE = """() => {
+    const main = document.querySelector('#page-chat'), capsule = main.querySelector('.chat-context-mode');
+    const timeline = window.__capsuleReturn = { closed: null, shown: null };
+    const note = () => ({ at: performance.now(), active: main.classList.contains('active') });
+    new MutationObserver(() => { if (!timeline.closed && capsule.dataset.open === 'false') timeline.closed = note(); })
+        .observe(capsule, { attributes: true, attributeFilter: ['data-open'] });
+    new MutationObserver(() => { if (!timeline.shown && main.classList.contains('active')) timeline.shown = note(); })
+        .observe(main, { attributes: true, attributeFilter: ['class'] });
+}"""
+
+
+def _docked_capsule_return(page, facts, tmp_path, engine):
+    """The return press closes Context on pointerdown in the hidden room. Its click shows Main before the 450 ms
+    fallback for a transition the hidden strip never plays. The very first visible row must fit."""
+    from playwright.sync_api import expect
+
+    phase = "settings-narrow-main-docked-capsule"
+    capsule, head = page.locator(CONTEXT), page.locator(f"{CONTEXT} .chat-capsule-head")
+    head.focus()
+    page.keyboard.press("Enter")
+    expect(capsule).to_have_attribute("data-open", "true")
+    expect(capsule).to_have_attribute("data-fit", "inline")
+    expect(head).to_have_attribute("aria-expanded", "true")
+    page.wait_for_function("sel => !document.querySelector(sel).dataset.morph", arg=CONTEXT)
+
+    def leave():
+        page.locator('[data-nav-page="settings"]').focus()
+        page.keyboard.press("Enter")
+        page.locator("#page-settings").wait_for(state="visible")
+        rest(page)
+
+    def ready():
+        # Hidden and narrow, it is still open and inline: leaving does not close it, and with no width to measure the
+        # resize has nothing to refit. Were that to change, this precondition names it rather than passing without the race.
+        expect(capsule).to_have_attribute("data-open", "true")
+        expect(capsule).to_have_attribute("data-fit", "inline")
+        page.evaluate(RETURN_TIMELINE)
+
+    problems = _settings_narrow_main(page, phase, facts, known="true", width=800, layout="docked", leave=leave, ready=ready)
+    timeline = facts[phase]["timeline"] = page.evaluate("__capsuleReturn")
+    closed, shown = timeline["closed"], timeline["shown"]
+    main_width = facts[phase]["main"] = page.locator("#page-chat").bounding_box()["width"]
+    if not (closed and shown and not closed["active"] and 0 <= shown["at"] - closed["at"] < 450):
+        problems.append({"phase": phase, "problem": "the capsule did not close in the hidden Main just before it was shown",
+                         "timeline": timeline})
+    if abs(main_width - 320) > 1:
+        problems.append({"phase": phase, "problem": "Main is not the 320 px the phase is about", "width": main_width})
+    if capsule.get_attribute("data-open") != "false":
+        problems.append({"phase": phase, "problem": "the capsule is still open", "open": capsule.get_attribute("data-open")})
+    _shot(page, tmp_path, f"settings-narrow-main-docked-capsule-{engine}")
+    return problems
+
+
+def _docked_status_return(page, facts, tmp_path, engine):
+    """A start that goes on keeps its long status (`Starting…` and its step) unchanged while Main is hidden and narrowed to
+    a docked 320 px. On return the badge's text stands inside its own box in the bar's first delivery: the step is given up
+    for the word, the word for the mark, or all of it fits. The state is the real body with the host's start stated."""
+    from playwright.sync_api import expect
+
+    phase = "settings-narrow-main-docked-status"
+    boot = {"phase": "starting", "dialogue_ready": False, "tasks_ready": False, "jobs": {}, "error": None,
+            "steps": [{"name": "startup:prune", "state": "running"}]}
+
+    def starting(route):
+        response = route.fetch()
+        body = response.json()
+        body.update(supervisor_ready=False, boot=boot)
+        _served(facts, route, supervisor_ready=False, step=STARTING_STEP)
+        route.fulfill(response=response, json=body)
+
+    page.set_viewport_size({"width": 1800, "height": 900})
+    page.wait_for_function("document.querySelector('#page-chat').getBoundingClientRect().width > 1000")
+    page.route(STATE_READS, starting)
+    expect(page.locator("#page-chat .rw-trigger .status-badge")).to_have_attribute("data-step", STARTING_STEP, timeout=15_000)
+
+    def leave():
+        # Wide, the long status is what Main is left with: the step beside the word, whole, inside its box.
+        page.wait_for_function("""step => { const s = __readStatus();
+            return s && s.shown && s.step === step && !s.stepOff && !s.wordOff && s.spill <= 1 && s.overshoot <= 1
+                && s.title.includes(step); }""", arg=STARTING_STEP, timeout=15_000)
+        facts[f"{phase}-wide"] = page.evaluate("__readStatus()")
+        open_nav(page, "settings")
+
+    problems = _settings_narrow_main(page, phase, facts, known=None, width=800, layout="docked", leave=leave, step=STARTING_STEP)
+    main_width = facts[phase]["main"] = page.locator("#page-chat").bounding_box()["width"]
+    if abs(main_width - 320) > 1:
+        problems.append({"phase": phase, "problem": "Main is not the 320 px the phase is about", "width": main_width})
+    _shot(page, tmp_path, f"settings-narrow-main-docked-status-{engine}")
+    return problems
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_main_pressed_after_settings_narrowed_behind_it_fits_before_paint(direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """A state refresh can mask late fitting. Exercise both paths and keep all window errors, including observer loops.
+
+    Then the same return at a docked 320 px, where no drawer slows the press: with a capsule open when Main was left,
+    and with the long status of a start that goes on."""
+    from playwright.sync_api import sync_playwright
+
+    url, facts, problems = direct_server_with_data["url"], {}, []
+
+    def unavailable(route):
+        route.fulfill(status=503, json={"error": "test state unavailable"})
+        _served(facts, route, status=503)
+
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        try:
+            page.add_init_script(f"({PROBE})()")
+            page.route(STATE_READS, unavailable)
+            page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_function("__composerPaint.samples.some(s => s.room === 'page-chat')")
+            problems += _settings_narrow_main(page, "settings-narrow-main-no-state", facts, known="false")
+            assert facts.get("state_reads"), "no state read was served a 503"
+
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.unroute(STATE_READS, unavailable)
+            # The ordinary poll reaches the fixture server. Keep the mounted Main and the same error listener.
+            page.locator('#page-chat .chat-effort-range[data-known="true"]').wait_for(state="attached")
+            problems += _settings_narrow_main(page, "settings-narrow-main-state", facts, known="true")
+
+            # A saved sidebar of 440 leaves Main exactly 320 px at 800 px, docked, so there is no drawer to wait for: boot
+            # wide with it (the width is read once, at boot), then narrow behind Settings and return with one press.
+            assert page.request.post(url + "/api/ui/preferences", data={"sidebar_width": 440}).ok
+            page.set_viewport_size({"width": 1800, "height": 900})
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function("__composerPaint.samples.some(s => s.room === 'page-chat')")
+            page.locator('#page-chat .chat-effort-range[data-known="true"]').wait_for(state="attached")
+            problems += _docked_capsule_return(page, facts, tmp_path, engine)
+            problems += _docked_status_return(page, facts, tmp_path, engine)
+            assert not problems, json.dumps({"first": problems[0], "phases": [problem["phase"] for problem in problems]})
+        finally:
+            facts["problems"] = problems
+            _record(tmp_path, f"settings-narrow-main-{engine}", facts)
             browser.close()
 
 
