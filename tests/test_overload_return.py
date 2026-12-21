@@ -33,6 +33,48 @@ from tests._native_model_testing import setup as setup
 OPTION = "OUROBOROS_RETURN_AFTER_OVERLOAD"
 
 
+def test_saved_policy_wins_and_new_tasks_pick_up_the_save(tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setenv(OPTION, "true")
+
+    def save(enabled):
+        config.save_settings({OPTION: enabled})
+        settings, env = config.load_settings(strict=True), {}
+        config.apply_settings_to_env(settings, environ=env)
+        return task_settings_snapshot(settings, env)
+
+    owner = SimpleNamespace()
+    before = save(False)
+    after = save(True)
+    with task_settings_scope(before):
+        assert not observation._overload_enabled(owner)
+    with task_settings_scope(after):
+        assert observation._overload_enabled(owner)
+
+
+def test_progress_does_not_authorize_a_return():
+    from ouroboros import loop_output_exhaustion as recovery
+
+    facts = {"finish_reason_present": True, "finish_reason": "commentary", "response_status": "completed"}
+    owner = SimpleNamespace(_round_response_facts=facts)
+    msg = {"role": "assistant", "content": "Still working"}
+    receipt = {"model": SIBLING, "use_local": False, "requested_profile": ""}
+    pending = recovery.fallback_answer(owner, msg, receipt)
+    assert pending["awaiting_answer"]
+    pending["spare"] = [SIBLING, False, ""]
+    owner.route_choice = {"overload_return": pending}
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), accumulated_usage={"_last_llm_call_meta": receipt})
+    recovery.trial_result(ctx, (msg, 0))
+    assert pending["awaiting_answer"]
+    facts["finish_reason"] = "stop"
+    recovery.trial_result(ctx, (msg, 0))
+    assert "awaiting_answer" not in pending
+
+
 def _overload(ms=337000, *, cause="overload", generation="unknown", work=False):
     row = result(outcome="failed", problem={"code": "provider_failed", "retryable": False,
         "message": "Overloaded. Retry-After: 337", "context": {"vendorCode": "server_is_overloaded",
@@ -633,9 +675,17 @@ def test_trial_claim_is_durable_before_the_engine_receives_it(main_call, monkeyp
 
 
 def test_proved_release_rebuilds_trial_without_losing_spare_replay(main_call, monkeypatch, clock):
-    from ouroboros import working_checkpoint
+    from ouroboros import held_notes, working_checkpoint
 
     frozen = []
+    capture = held_notes.continuation_capture
+
+    def maps(plan, mode):
+        # Distinguishable chapter lists on the two routes, using the real continuation encoder.
+        facts = {"host_sections_addressed": [{"section_id": "body_map", "form": plan.model_role}]}
+        return capture(SimpleNamespace(low_projection=SimpleNamespace(memory_facts=facts)), mode)
+
+    monkeypatch.setattr(held_notes, "continuation_capture", maps)
 
     def spare():
         row, state = _step(clock, 400)()
@@ -652,6 +702,7 @@ def test_proved_release_rebuilds_trial_without_losing_spare_replay(main_call, mo
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {
         A: [_overload(), trial, _overload()], B: [spare, _says("stayed")]}, accounts=("account-c",))
     assert run.models == [A, B, A, B] and "spare-replay" in str(frozen[0]["messages"])
+    assert frozen[0]["held_note_capture"]["book_maps"] == [{"section_id": "body_map", "form": "fallback:0"}]
     ctx, gateway, owner, events, *_ = main_call
     tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING], accounts=("account-c",))
     tools._ctx.task_attempt = 2

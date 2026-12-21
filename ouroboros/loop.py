@@ -938,12 +938,11 @@ def _ordinary_call(limit, plan, mode, preferred, episode):
     """Prepare after the ordinary input is sealed. Keep the spare's own projection until a return answers."""
     ctx = limit.tools._ctx
     if request_due_return(limit, episode):
+        from ouroboros.lead_fact import ReturnSource
         from ouroboros.project_placement import append_placement_notice
-        from ouroboros.tool_policy import route_omitted_names, route_omitted_purposes
 
         append_placement_notice(ctx, limit.messages)  # a one-shot placement belongs to both projections
-        omissions = (route_omitted_names(ctx), dict(route_omitted_purposes(ctx)))
-        limit.return_source = (plan, list(limit.messages), list(limit.tool_schemas), mode, limit.active_model, omissions)
+        limit.return_source = ReturnSource(limit, plan, mode)
         # A distinct binding may be the very same model on a different account. No spare replay goes there.
         limit.messages[:] = [{k: v for k, v in row.items() if k != "nativeContinuation"}
                              if "nativeContinuation" in row else row for row in limit.messages]
@@ -966,26 +965,14 @@ def _ordinary_call(limit, plan, mode, preferred, episode):
 
 def _restore_spare(limit, call, *, spent=False):
     """Restore the same working frame before a Pause, a warm yield or the informed walk can see it."""
-    from ouroboros.route_choice import explicit
-    from ouroboros.tool_policy import adopt_route_omissions
-
-    ctx = limit.tools._ctx
-    plan, rows, schemas, mode, model, (names, purposes) = limit.return_source
-    adopt_route_omissions(ctx, ())  # discard the trial's guidance even for a name both routes displaced
-    adopt_route_omissions(ctx, names, purposes=purposes)
-    trial = ctx.route_choice["overload_trial"]
-    limit.messages[:], limit.tool_schemas[:] = rows, schemas
-    ctx.messages, ctx.context_fit_plan, ctx.active_context_mode = limit.messages, plan, mode
-    ctx.active_model = limit.active_model = model
-    ctx.active_use_local = limit.active_use_local = trial["spare"][1]
-    ctx.active_role_override = ctx.active_model_override = ctx.active_use_local_override = None
-    ctx._lead_return_from = ctx._pending_handover_reason = ctx._primary_return_requested = None
-    ctx._lead_role = trial["spare_role"]
-    ctx.route_choice = explicit("fallback")
-    ctx.route_choice["overload_trial" if spent else "overload_return"] = trial
+    ctx, spare = limit.tools._ctx, limit.return_source
+    spare.restore(ctx, limit.llm_trace, limit.accumulated_usage, spent=spent)
+    limit.messages[:], limit.tool_schemas[:] = spare.rows, spare.schemas
+    ctx.messages = limit.messages
+    limit.active_model, limit.active_use_local = ctx.active_model, ctx.active_use_local
     if call is not None:
-        call.active_model, call.active_use_local = model, limit.active_use_local
-        call.context_fit_plan, call.active_context_mode, call.model_role = plan, mode, trial["spare_role"]
+        call.active_model, call.active_use_local = spare.model, limit.active_use_local
+        call.context_fit_plan, call.active_context_mode, call.model_role = spare.plan, spare.mode, ctx._lead_role
     limit.return_source = None
 
 

@@ -168,23 +168,53 @@ def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict
     return route_choice.after_fallback(ctx, bool(getattr(model_call, "fallback_is_primary", False)))
 
 
-def checkpoint_projection(state, ctx, call, spare):
-    """The working view to resume before route adoption. Save one projection, never the active-turn token."""
+class ReturnSource:
+    """One provisional handover. The cold writer and live rollback use the same spare projection."""
+
+    def __init__(self, limit, plan, mode):
+        from ouroboros.context_anchor import _snapshot_context_fit_usage
+        from ouroboros.tool_policy import route_omitted_names, route_omitted_purposes
+
+        ctx = limit.tools._ctx
+        self.trial = ctx.route_choice["overload_trial"]
+        self.rows, self.schemas = list(limit.messages), list(limit.tool_schemas)
+        self.plan, self.mode, self.model = plan, mode, limit.active_model
+        self.names, self.purposes = route_omitted_names(ctx), dict(route_omitted_purposes(ctx))
+        self.fit = _snapshot_context_fit_usage(limit.accumulated_usage)
+        self.facts = getattr(ctx, "memory_view_facts", None)
+
+    def restore(self, ctx, trace, usage, *, spent=False):
+        from ouroboros.context_anchor import _restore_context_fit_usage
+        from ouroboros.memory_inventory import VIEW_TRACE_KEY
+        from ouroboros.tool_policy import adopt_route_omissions
+
+        adopt_route_omissions(ctx, ())
+        adopt_route_omissions(ctx, self.names, purposes=self.purposes)
+        _restore_context_fit_usage(usage, self.fit)
+        ctx.memory_view_facts = self.facts
+        if self.facts is None:
+            trace.pop(VIEW_TRACE_KEY, None)
+        else:
+            trace[VIEW_TRACE_KEY] = dict(self.facts)
+        ctx.context_fit_plan, ctx.active_context_mode = self.plan, self.mode
+        ctx.active_model, ctx.active_use_local = self.model, self.trial["spare"][1]
+        ctx.active_role_override = ctx.active_model_override = ctx.active_use_local_override = None
+        ctx._lead_return_from = ctx._pending_handover_reason = ctx._primary_return_requested = None
+        ctx._lead_role = self.trial["spare_role"]
+        ctx.route_choice = route_choice.explicit("fallback")
+        ctx.route_choice["overload_trial" if spent else "overload_return"] = self.trial
+
+    def checkpoint(self, ctx, trace, usage):
+        # Select the plan before continuation_state captures its held notes, maps, lease and start.
+        saved, trace = copy.copy(ctx), dict(trace)
+        self.restore(saved, trace, usage)
+        saved.messages = self.rows
+        return saved, self.rows, trace, self.schemas
+
+
+def checkpoint_projection(state, ctx, call):
+    """An ordinary fallback candidate's checkpoint, before the walk decides on adoption."""
     route = state["route"]
-    if call is None:
-        # A claimed return has not answered. Only a proved release permits another attempt, freshly
-        # projected from the spare. Otherwise the loop stops on the original claim before any dispatch.
-        trial = (route.get("route_choice") or {}).get("overload_trial")
-        if not spare or not trial:
-            return
-        _, rows, schemas, mode, model, (names, purposes) = spare
-        state.update(route_left_out_tool_names=sorted(names), route_left_out_tool_purposes=purposes)
-        state.update(messages=list(rows), tool_schemas=list(schemas), context_model_role=trial["spare_role"])
-        route.update(active_model=model, active_use_local=trial["spare"][1], active_context_mode=mode,
-                     active_model_override=None, active_use_local_override=None, active_role_override=None,
-                     route_choice={**route_choice.explicit("fallback"), "overload_return": trial},
-                     _lead_return_from=None, _lead_role=trial["spare_role"], _pending_handover_reason=None)
-        return
     role = call.model_role or state["context_model_role"]
     state.update(messages=list(call.messages), tool_schemas=list(call.tool_schemas or []), context_model_role=role)
     route.update(active_model=call.active_model, active_model_override=call.active_model,

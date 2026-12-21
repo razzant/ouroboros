@@ -139,14 +139,17 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
     started = time.perf_counter()
     usage = limit_ctx.accumulated_usage
     seq = int(getattr(ctx, "_working_checkpoint_seq", 0) or 0) + 1
-    state = continuation_state(
-        ctx, limit_ctx.messages, limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {},
-        {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
-        int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
-    if model_call is not None or usage.get("_return_claim"):
+    view, rows, schemas = ctx, limit_ctx.messages, limit_ctx.tool_schemas
+    trace = limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {}
+    carried = {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE}
+    if model_call is None and usage.get("_return_claim") and (spare := getattr(limit_ctx, "return_source", None)):
+        view, rows, trace, schemas = spare.checkpoint(ctx, trace, carried)
+    state = continuation_state(view, rows, trace, carried, int(limit_ctx.round_idx), list(schemas or []),
+                               set(limit_ctx.owner_msg_seen or ()))
+    if model_call is not None:
         from ouroboros.lead_fact import checkpoint_projection
 
-        checkpoint_projection(state, ctx, model_call, getattr(limit_ctx, "return_source", None))
+        checkpoint_projection(state, ctx, model_call)
     if resumed_from is not None:  # before rebind on either Resume boundary; the plan is still the new worker's
         from ouroboros.context_fit import carried_start
 

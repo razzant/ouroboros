@@ -873,7 +873,7 @@ class _RoundLimitContext:
     tool_schemas: Optional[List[Dict[str, Any]]] = None
     emit_progress: Optional[Callable[..., None]] = None  # the room's progress: a forced answer shows what it displaced
     resume_candidate: bool = False
-    return_source: Optional[tuple] = None  # the spare's working projection, only while a dated return is provisional
+    return_source: Any = None  # the spare's working projection, only while a dated return is provisional
 
 
 def _best_effort_tail(*, urgent: bool = False) -> str:

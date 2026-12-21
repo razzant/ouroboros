@@ -626,7 +626,7 @@ def _return_cut(owner, msg):
 
 def fallback_answer(owner, msg, receipt):
     """An adopted cut provides a binding for the exclusion, not permission to return yet."""
-    if not receipt or (msg is not None and not _return_cut(owner, msg)):
+    if not receipt or (msg is not None and not _return_cut(owner, msg) and not _intermediate(owner, msg)):
         return receipt
     return {**receipt, "awaiting_answer": True}
 
@@ -643,7 +643,7 @@ def trial_result(ctx, result):
     if not returning(ctx):
         pending = choice.get("overload_return") or {}
         if (pending.get("awaiting_answer") and getattr(ctx, "fallback_is_primary", None) is None
-                and msg and not _return_cut(ctx.tools._ctx, msg)):
+                and msg and not _return_cut(ctx.tools._ctx, msg) and not _intermediate(ctx.tools._ctx, msg)):
             from ouroboros.primary_route_observation import _request_binding
 
             if _request_binding(ctx.accumulated_usage.get("_last_llm_call_meta") or {}) == pending["spare"]:
