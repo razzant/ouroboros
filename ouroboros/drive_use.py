@@ -3,6 +3,10 @@
 Preview and maintenance selection memoize compact facts, never the answers, per
 pass. The mover makes a fresh proof after publication; under Q and Continue's
 claim locks it compares addressed witnesses, not history or the process table.
+A witness of the family itself that moved holds the drive. The installation's
+process ledger, ownership set and pending copies are moved by every task's
+launch and exit, so when only they moved the mover leaves Q and proves the
+family again, a bounded number of times (``SHARED_MOVED``).
 """
 from __future__ import annotations
 
@@ -25,6 +29,12 @@ PROCESS_LIVE = "owner_processes_live"
 PROCESS_PENDING = "task_process_exit_unconfirmed"
 PROCESS_UNKNOWN = "task_process_custody_unreadable"
 HOLDS = frozenset({RELATED_ACTIVE, RELATED_UNKNOWN, CONTINUE_PENDING, PROCESS_LIVE, PROCESS_PENDING, PROCESS_UNKNOWN})
+# Not a hold class: under a move's proof only installation-wide process carriers moved. Their identity cannot say
+# whose launch moved them, so the family is proven again. Beside PROCESS_PENDING it is the ``detail`` of a move
+# that no bounded renewal carried past them.
+SHARED_MOVED = "shared_process_carriers_moved"
+LAUNCH_READS = 3  # reads of the custody union one move proof takes for one that no carrier moved under
+MOVE_PROOFS = 3  # proofs one move takes while shared carriers move between a proof and its last check under Q
 
 _LINEAGE = ("root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")
 
@@ -232,6 +242,7 @@ class Use:
     stamps: dict = field(default_factory=dict)
     frontier: set[str] = field(default_factory=set)
     scopes: dict = field(default_factory=dict)
+    shared: set = field(default_factory=set)  # of ``scopes``: the installation-wide carriers any task's launch moves
     execution_store: tuple | None = None
 
 
@@ -469,8 +480,9 @@ class DriveUse:
         self.families.update(dict.fromkeys(use.trees, use))
         return use
 
-    def _read_launches(self):
-        """Read the existing custody union once; remember the inputs each owner actually used."""
+    def _read_launches(self, owners=None):
+        """Read the existing custody union once; remember the inputs each owner actually used.
+        ``owners`` (a move's family) are the only tasks whose launches and records are then observed."""
         from ouroboros.launch_custody import read_custody, retained_processes
 
         stamps, common, ledgers = {}, set(), {}
@@ -491,28 +503,43 @@ class DriveUse:
         self._checkpoint()
         custody = read_custody(self.root, every_drive=True, watch=watch, ledger_reads=ledgers,
                                checkpoint=self._checkpoint)
-        found = retained_processes(self.root, custody, matches=lambda *_: True,
+        found = retained_processes(self.root, custody, matches=lambda owner, _root: owners is None or str(owner) in owners,
                                    watch=owned_path, checkpoint=self._checkpoint)
         return _LaunchUse(_process_holds(found), stamps, common, inputs, ledgers, {id(row) for row in custody.rows})
 
     def _launch_sample(self, use):
-        # Publish a replacement only after its addressed carriers agree. A probe
-        # that sees them change twice must not empty the pass's shared cache.
-        cached = launches = self._launches.get("read")
-        for _ in range(2):
+        """The custody union this proof may use, and why no read of it stood (``""`` when one did).
+
+        Selection reads it once for the pass and takes it as it is. A move may rest on that read only while every
+        carrier it used keeps the identity stamped before it was read: under Q that identity is all a move can
+        compare. Otherwise the move reads again, for this family alone and away from the pass's caches: the next
+        drive still finds them, and no earlier verdict about a process crosses into the new read. A read some
+        carrier moved under is not current however alike its answer, because stamps taken after it would also
+        cover a launch registered behind the reader; it is taken again, ``LAUNCH_READS`` in all. The last one
+        comes back with ``PROCESS_PENDING`` when a carrier of the family kept moving and with ``SHARED_MOVED``
+        when only installation-wide ones did.
+        """
+        launches = self._launches.get("read")
+        if not self.moving:
             if launches is None:
-                launches = self._read_launches()
+                launches = self._launches["read"] = self._read_launches()
+                self._drive_ledgers.clear()  # which rows the union covered may have changed
+            return launches, ""
+        reads = 0
+        while True:
+            if launches is None:
+                self._launches, self._drive_ledgers = {}, {}  # this probe's own from here on, never the pass's
+                launches, reads = self._read_launches(use.stamps), reads + 1
             # Other ledgers are rechecked only for the work that their ownership rows name.
-            paths = launches.common.union(*(launches.inputs.get(task, ()) for task in use.stamps)) if self.moving else ()
-            if not self.moving or all(_scope_stamp(path) == launches.stamps[path] for path in paths):
-                if self.moving:
-                    use.scopes.update((path, launches.stamps[path]) for path in paths)
-                if launches is not cached:
-                    self._launches["read"] = launches
-                    self._drive_ledgers.clear()  # which rows the union covered may have changed
-                return launches
+            paths = launches.common.union(*(launches.inputs.get(task, ()) for task in use.stamps))
+            moved = {path for path in paths if _scope_stamp(path) != launches.stamps[path]}
+            if not moved:
+                use.scopes.update((path, launches.stamps[path]) for path in paths)
+                use.shared.update(launches.common)
+                return launches, ""
+            if reads == LAUNCH_READS:
+                return launches, SHARED_MOVED if moved <= launches.common else PROCESS_PENDING
             launches = None
-        return None
 
     def _execution_ledger(self, drive, owners, use):
         """The addressed ledger may be the only recorder of an ordinary launch (#4443)."""
@@ -602,10 +629,10 @@ class DriveUse:
                     if owner in use.stamps:
                         addresses[drive].update((owner, task))  # physical retries can share their predecessor's store
             holds.append(_denied_hold(denied))
-            launches = self._launch_sample(use)
-            if launches is None:  # a carrier was changing on both off-Q reads
-                return _strongest((*holds, PROCESS_PENDING))
+            launches, overtaken = self._launch_sample(use)
             holds.extend(launches.holds.get(task, "") for task in use.stamps)
+            if overtaken:  # no off-Q read stood; what the last one says this family holds is still said
+                return _strongest((*holds, overtaken))
             holds.extend(self._execution_processes(path, owners, use, ledger_owners=use.stamps)[0]
                          for path, owners in sorted(addresses.items()))
             return _strongest(holds)
@@ -690,8 +717,10 @@ class DriveUse:
                     proof.trees.update(family.trees)
                     proof.stamps.update(family.stamps)
                     proof.frontier.update(family.frontier)
-                    if any(proof.scopes.setdefault(path, stamp) != stamp for path, stamp in family.scopes.items()):
-                        return Use(reason=PROCESS_PENDING)
+                    moved = {path for path, stamp in family.scopes.items() if proof.scopes.setdefault(path, stamp) != stamp}
+                    if moved:  # between the reads of two families of this one drive
+                        return Use(reason=SHARED_MOVED if moved <= family.shared else PROCESS_PENDING)
+                    proof.shared.update(family.shared)
             if self.moving and (set(occupants) - proof.stamps.keys()):
                 return Use(reason=RELATED_UNKNOWN)
             return self._target_processes(drive, occupants, proof) if drive != self.root else proof
@@ -721,11 +750,24 @@ class DriveUse:
         return ""
 
 
-def process_sources_changed(stamps):
-    """Only addressed file identities here; a move never observes processes under Q."""
+def process_sources_changed(stamps, shared=()):
+    """Only addressed file identities here; a move never observes processes under Q. A moved carrier of the
+    family holds. When only installation-wide ones moved (``shared``) the answer is ``SHARED_MOVED``: the mover
+    leaves Q and proves the family again."""
     try:
-        return PROCESS_PENDING if any(_scope_stamp(path) != stamp for path, stamp in stamps.items()) else ""
+        moved = {path for path, stamp in stamps.items() if _scope_stamp(path) != stamp}
     except OSError:
+        return PROCESS_UNKNOWN
+    return "" if not moved else SHARED_MOVED if moved.issubset(shared) else PROCESS_PENDING
+
+
+def execution_store_hold(drive, occupants, proof):
+    """At the mover's own census, off Q: the drive's store still attests the scope outcomes the proof read."""
+    try:
+        return "" if execution_scope_witness(drive, occupants) == proof.execution_store else PROCESS_PENDING
+    except StoreBusy:
+        raise
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, StoreError):
         return PROCESS_UNKNOWN
 
 
@@ -734,7 +776,8 @@ class _Hold(Exception):
 
 
 _PROCESS_REASONS = {"": "", "pending": PROCESS_PENDING, "live": PROCESS_LIVE, "unreadable": PROCESS_UNKNOWN}
-_PROCESS_ORDER = {reason: rank for rank, reason in enumerate(_PROCESS_REASONS.values())}
+# Weakest first. ``SHARED_MOVED`` ranks below every hold: what a read says the family holds is said before "again".
+_PROCESS_ORDER = {reason: rank for rank, reason in enumerate(("", SHARED_MOVED, *list(_PROCESS_REASONS.values())[1:]))}
 
 
 def _strongest(reasons):
