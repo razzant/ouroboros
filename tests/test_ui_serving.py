@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import pathlib
 import re
@@ -748,6 +749,125 @@ def test_the_server_composes_the_served_interface_and_applies_it_in_the_lifespan
     lifespan = source[source.index("async def lifespan(app):"):]
     # Applied after the settings read and env projection, before any extension or supervisor work.
     assert re.search(r"_apply_settings_to_env\(settings\)\n\s+served_ui\.apply\(app, settings\)", lifespan)
+
+
+# --- the public interface configuration (GET /api/ui/config) --------------------------------
+
+PUBLIC = "OUROBOROS_UI_PUBLIC_"
+
+
+def _config_app(drive_root: pathlib.Path) -> Starlette:
+    """The real handler alone; ``ServedUI.apply`` attaches the generation to ``app.state`` as the lifespan does."""
+    app = Starlette(routes=[Route("/api/ui/config", endpoint=server_web.api_ui_config, methods=["GET"])])
+    app.state.drive_root = drive_root
+    return app
+
+
+def test_public_names_lose_the_exact_prefix_once_and_keep_the_rest_as_given():
+    assert server_web.UI_PUBLIC_PREFIX == PUBLIC
+    kept = {"Theme_Name": "ocean", "EMPTY": "", "SPACES": "  padded\t", "QUOTES": "say \"hi\" and 'bye'",
+            "LINES": "one\ntwo\r\n", "UNICODE": "Привет 世界 🙂", PUBLIC + "TWICE": "removed once"}
+    ignored = {PUBLIC: "the bare prefix names nothing", PUBLIC.lower() + "lower": "x", "X" + PUBLIC + "INSIDE": "x",
+               PUBLIC[:-1] + "X": "x", "OUROBOROS_NETWORK_PASSWORD": "never public", "OUROBOROS_UI_DIR": "/srv/ui"}
+    environ = {**{PUBLIC + name: value for name, value in kept.items()}, **ignored}
+    assert server_web.public_ui_config(environ) == kept
+
+
+@pytest.mark.parametrize("mode", ["builtin", "directory", "none", "invalid", "failure"])
+def test_every_generation_reads_its_public_configuration_once_beside_the_selection(
+        mode, custom_ui, tmp_path, monkeypatch, applied_settings, caplog):
+    value = {"builtin": "", "directory": str(custom_ui), "none": "none", "invalid": str(tmp_path / "gone"),
+             "failure": "/somewhere"}[mode]
+    if mode == "failure":
+        monkeypatch.setattr(server_web, "select_ui", lambda *_args, **_kwargs: 1 / 0)
+    environ = {PUBLIC + "THEME": "ocean-tide", PUBLIC + "NOTE": "line one\nline two", "OUROBOROS_UI_DIR": value}
+    served = ServedUI(REPO)
+    app = _config_app(tmp_path)
+    with caplog.at_level(logging.INFO, logger="ouroboros.server_web"):
+        selection = served.apply(app, {"OUROBOROS_UI_DIR": value}, environ=environ)
+    environ[PUBLIC + "THEME"] = "changed after the start"  # the generation keeps what it read
+    expected = {"THEME": "ocean-tide", "NOTE": "line one\nline two"}
+    with TestClient(app) as client:
+        answer = client.get("/api/ui/config")
+    assert answer.status_code == 200 and answer.json() == expected == served.public_config()
+    assert answer.headers["cache-control"] == "no-store" and answer.headers["content-type"] == "application/json"
+    assert caplog.records and "ocean-tide" not in caplog.text and "line one" not in caplog.text
+    assert "ocean-tide" not in json.dumps([selection.state(), _state(app)])
+
+
+def test_without_an_injected_mapping_the_generation_copies_the_process_environment(
+        tmp_path, monkeypatch, applied_settings, caplog):
+    """The default of ``apply``: the real ``os.environ``, holding only synthetic variables from ``setenv``. Names
+    already set on this machine are removed first and their values never read, so the answer and the log carry
+    what this test set and nothing else."""
+    for name in [name for name in os.environ if name.startswith(PUBLIC)]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv(PUBLIC + "THEME", "ocean-tide")
+    monkeypatch.setenv(PUBLIC + "NOTE", "line one\nline two")
+    served = ServedUI(REPO)
+    app = _config_app(tmp_path)
+    with caplog.at_level(logging.INFO, logger="ouroboros.server_web"):
+        served.apply(app, {})
+    monkeypatch.setenv(PUBLIC + "THEME", "changed after the start")  # the generation keeps the copy it took
+    with TestClient(app) as client:
+        answer = client.get("/api/ui/config")
+    assert answer.status_code == 200 and answer.headers["cache-control"] == "no-store"
+    assert answer.json() == {"THEME": "ocean-tide", "NOTE": "line one\nline two"} == served.public_config()
+    assert caplog.records and "ocean-tide" not in caplog.text and "line one" not in caplog.text
+
+
+def test_the_public_configuration_changes_only_with_the_next_generation(tmp_path, applied_settings):
+    served = ServedUI(REPO)
+    app = _config_app(tmp_path)
+    assert served.public_config() == {}
+    served.apply(app, {}, environ={PUBLIC + "THEME": "ocean"})
+    served.public_config()["THEME"] = "a reader's copy"  # a copy never edits the generation
+    assert served.public_config() == {"THEME": "ocean"}
+    served.apply(app, {}, environ={"UNRELATED": "x"})  # the next start without the variable
+    with TestClient(app) as client:
+        assert client.get("/api/ui/config").json() == {} == served.public_config()
+
+
+def test_without_a_generation_the_answer_is_an_empty_object_and_a_query_selects_nothing(tmp_path, applied_settings):
+    served = ServedUI(REPO)
+    bare = _config_app(tmp_path)  # before the lifespan: no ServedUI on app.state
+    early = _config_app(tmp_path)
+    early.state.served_ui = served  # attached, never applied
+    for app in (bare, early):
+        with TestClient(app) as client:
+            answer = client.get("/api/ui/config")
+        assert answer.status_code == 200 and answer.content == b"{}" and answer.headers["cache-control"] == "no-store"
+    app = _config_app(tmp_path)
+    served.apply(app, {}, environ={PUBLIC + "THEME": "ocean", "OUROBOROS_NETWORK_PASSWORD": "never-public"})
+    before = sorted(tmp_path.rglob("*"))
+    with TestClient(app) as client:
+        asked = client.get("/api/ui/config", params={"name": "OUROBOROS_NETWORK_PASSWORD", "prefix": "OUROBOROS_"})
+    assert asked.json() == {"THEME": "ocean"} and "never-public" not in asked.text
+    assert sorted(tmp_path.rglob("*")) == before  # the read writes nothing
+
+
+def test_a_name_or_value_that_is_not_valid_unicode_arrives_exactly(tmp_path, applied_settings):
+    """A POSIX name or value keeps its undecodable bytes as surrogate escapes; Windows can hand over a lone
+    surrogate. Both reach the client as JSON escapes; nothing is dropped and the answer never fails."""
+    served = ServedUI(REPO)
+    app = _config_app(tmp_path)
+    exact = {"POSIX\udcff": "bytes \udcfe kept", "WINDOWS": "lone \ud800 half", "TEXT": "Привет"}
+    served.apply(app, {}, environ={PUBLIC + name: value for name, value in exact.items()})
+    with TestClient(app) as client:
+        answer = client.get("/api/ui/config")
+    assert answer.status_code == 200 and answer.content.isascii() and json.loads(answer.content) == exact
+
+
+def test_no_stored_setting_is_projected_under_the_public_prefix(isolated_settings):
+    """The public namespace is the operator's launch environment alone: no managed setting is exported
+    under it, and a settings document that names such a key does not put it into the environment."""
+    from ouroboros import config as cfg
+
+    managed = {*cfg.SETTINGS_DEFAULTS, *cfg.settings_env_keys()}
+    assert managed and not [key for key in managed if key.startswith(PUBLIC)]
+    environ: dict = {}
+    cfg.apply_settings_to_env({**cfg.SETTINGS_DEFAULTS, PUBLIC + "THEME": "from a document"}, environ=environ)
+    assert environ and not [key for key in environ if key.startswith(PUBLIC)]
 
 
 # --- the onboarding wizard is self-contained under /onboarding/static -----------------------

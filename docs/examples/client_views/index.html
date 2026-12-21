@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Independent client example</title>
-  <link rel="stylesheet" href="/auth/style.css">
+  <link rel="stylesheet" href="/static/auth/style.css">
   <script type="module" src="/static/client.js"></script>
 </head>
 <body data-client-view="main">
@@ -21,6 +21,7 @@
       <button id="send" disabled>Send</button>
     </form>
     <p><a href="/onboarding">Setup</a> · <a href="/onboarding?builtin=1">Open built-in setup</a></p>
+    <p id="instance-label" class="instance"></p>
   </main>
 </body>
 </html>
