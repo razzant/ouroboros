@@ -238,6 +238,19 @@ def command_line(mark: str, status: str, code: str, template: str, **values: Any
     return f"{mark}{body}", status, said
 
 
+def command_reply_kwargs(message: dict, source_ref: Any, status: str, client_message_id: str,
+                         *, bound_external_owner: bool) -> dict:
+    """Extend command correlation with the bound Host Service skill's ingress source, never its transport."""
+    from ouroboros.task_finalization import host_operation_reply_kwargs
+
+    kwargs = host_operation_reply_kwargs(source_ref, status, client_message_id)
+    source = message.get("source")
+    if (bound_external_owner and isinstance(source, str) and source.startswith("skill:")
+            and (message.get("_authenticated_inject") is True or kwargs.get("progress_meta", {}).get("origin_message_ref"))):
+        kwargs.setdefault("progress_meta", {})["source"] = source
+    return kwargs
+
+
 def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) -> None:
     """Schedule accepted Restart after its transport captured the canonical receipt."""
     import logging
@@ -247,16 +260,17 @@ def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) ->
     if text.strip().lower() != "/restart" or not callable(callback):
         bridge.enqueue_local_message(text, **message)
         return
-    from ouroboros.task_finalization import host_operation_reply_kwargs
     from supervisor.message_bus import send_with_budget
 
     def reply(body, status="", said=None):  # said: a host notice's fields (a cancelled restart's diagnostic)
         from ouroboros.host_notice import carried
 
         bridge.activate_update_transport(message)
+        # The external startup callback replies only after rechecking the current owner binding.
+        kwargs = command_reply_kwargs(message, message.get("accepted_source_ref"), status,
+                                      str(message.get("client_message_id") or ""), bound_external_owner=True)
         send_with_budget(message["chat_id"], body, role="system", system_type="command_reply",
-                         **carried(host_operation_reply_kwargs(message.get("accepted_source_ref"), status,
-                                                               str(message.get("client_message_id") or "")), said))
+                         **carried(kwargs, said))
 
     identity = {key: message[key] for key in ("source", "user_id", "chat_id")}
     action = callback(text, **identity, reply=reply,

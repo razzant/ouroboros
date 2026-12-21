@@ -19,7 +19,7 @@ import pathlib
 import queue
 import time
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros.llm import LLMClient
 from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
@@ -57,7 +57,7 @@ def _emit_checkpoint_event(
     event_queue: Optional[queue.Queue],
     task_id: str,
     drive_logs: Optional[pathlib.Path],
-    data: Dict[str, Any],
+    data: Dict[str, Any], *, publish_dialogue: Optional[Callable[[dict], dict]] = None,
 ) -> None:
     """Emit one checkpoint: the producer's own durable rows first, then the one live frame.
 
@@ -84,7 +84,9 @@ def _emit_checkpoint_event(
     if drive_logs:
         try:
             append_jsonl(drive_logs / "events.jsonl", payload)
-            if payload.get("system_type") == "task_checkpoint":
+            if publish_dialogue is not None:
+                payload = {**payload, **publish_dialogue(payload)}  # the canonical projection, live only
+            elif payload.get("system_type") == "task_checkpoint":
                 dialogue_store.append_quietly(drive_logs.parent, "progress", payload)
         except Exception:
             log.debug("Checkpoint row of %s not written; the live frame still goes out", task_id, exc_info=True)

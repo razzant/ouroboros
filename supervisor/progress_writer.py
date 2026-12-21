@@ -3,7 +3,7 @@
 Only the foreground consumer offers a row. Its audience is already selected.
 The daemon tries the write without waiting for a storage lock and projects a
 committed card. The consumer hands an unwritten step to dialogue_retry before
-its one live publication.
+its one live publication. Immediate writers use the same live row projection.
 """
 
 from __future__ import annotations
@@ -19,11 +19,63 @@ from typing import Any
 from ouroboros import dialogue_retry
 from ouroboros.dialogue_store import _TASK_KEYS, facts
 from ouroboros.store import StoreBusy, StoreError, acquisition_budget
+from supervisor.log_addressing import committed_progress_project
 
 log = logging.getLogger(__name__)
 _DEFERRED = frozenset({"retry_predecessor", "acquire_busy", "write_deferred"})
 _UNWRITTEN_ON_CLOSE = _DEFERRED | {"closed_before_write", "stopped_before_write", "writer_unavailable"}
 _ACTIVE: dict[dialogue_retry.DialogueRoot, ProgressWriter] = {}
+
+
+def progress_projection(row, receipt, pending="") -> tuple[dict, dict]:
+    """One identity for both live lanes; the log starts with the physical row's own facts."""
+    from ouroboros.chat_references import projection_fields
+
+    if receipt is None:
+        shown = {"pending_row": pending} if pending else {}
+    else:
+        row = receipt.row
+        shown = {**projection_fields(row, progress=True), "stored_history_id": f"progress:{receipt.seq}"}
+    log_frame = {**row, **shown}
+    for key in ("progress_offer_id", "progress_offer_project_thread"):
+        log_frame.pop(key, None)
+    return shown, log_frame
+
+
+def write_progress_projection(root, bound_root, row, *, require_write: bool) -> tuple[dict, dict | None]:
+    """Store off-slot progress and prepare (do not send) its live row and log."""
+    from ouroboros import dialogue_store
+
+    writer = dialogue_store.append if require_write else dialogue_store.append_quietly
+    written, held = dialogue_retry.held_write(writer, root if require_write else bound_root, "progress", row,
+                                               idempotent=require_write, emit_live=False)
+    if written is not None:
+        _project_narration(bound_root, written)
+    shown, frame = progress_projection(row, written, held.get("pending_row", ""))
+    return shown, None if written is not None and written.duplicate else frame
+
+
+def _project_narration(root, receipt, *, defer=False) -> None:
+    try:
+        from ouroboros.task_activity_facts import record_narration
+
+        record_narration(root, receipt.row, seq=receipt.seq, defer=defer)
+    except Exception:  # an optional card projection cannot revoke the confirmed dialogue row
+        log.warning("Supervisor progress card projection failed", exc_info=True)
+
+
+def stream_progress_log(frame: dict, *, project_thread: bool | None = None) -> None:
+    """The async slot has already fixed the display room; an ordinary log still follows current bindings."""
+    from ouroboros.dialogue_store import _stream_live
+
+    if project_thread is None:
+        _stream_live(frame)
+        return
+    token = committed_progress_project.set((frame, project_thread))
+    try:
+        _stream_live(frame)
+    finally:
+        committed_progress_project.reset(token)
 
 
 def _active_slot(root: Any) -> _Write | None:
@@ -62,7 +114,7 @@ def capture_progress_predecessor(root: Any, lineage: Iterable[str] | None) -> Ca
 class _Write:
     row: dict
     ids: frozenset[str]
-    publish: Callable[[Any], None]
+    publish: Callable[..., None]
     withdraw: Callable[[], None] | None
     offered_at: float
     lineage: tuple[str, ...] | None
@@ -102,7 +154,7 @@ class ProgressWriter:
     def may_publish(self) -> bool:
         return not self._closed and not self._stopping()
 
-    def offer(self, row: dict, publish: Callable[[Any], None], withdraw: Callable[[], None] | None, *,
+    def offer(self, row: dict, publish: Callable[..., None], withdraw: Callable[[], None] | None, *,
               lineage: tuple[str, ...] | None = ()) -> None:
         """Hold an addressed row through its write or transfer and live publication."""
         columns = facts(row)
@@ -166,12 +218,7 @@ class ProgressWriter:
         except Exception:
             log.warning("Supervisor progress write returned no receipt", exc_info=True)
             return "write_unknown", None
-        try:
-            from ouroboros.task_activity_facts import record_narration
-
-            record_narration(self._key, receipt.row, seq=receipt.seq, defer=not self.may_publish())
-        except Exception:  # a confirmed dialogue row survives a failed card projection
-            log.warning("Supervisor progress card projection failed", exc_info=True)
+        _project_narration(self._key, receipt, defer=not self.may_publish())
         return "committed", receipt
 
     def publish_ready(self) -> bool:
@@ -186,9 +233,12 @@ class ProgressWriter:
             self._counts[slot.outcome] += 1
             if slot.outcome in {"committed", "write_unknown"} or slot.outcome in _DEFERRED:
                 with acquisition_budget(0):
+                    pending = ""
                     if slot.outcome in _DEFERRED:
-                        held_seq = self._retain(slot)  # overflow loses history, not live activity coverage
-                    slot.publish(slot.receipt)  # with unknown commit, one live frame and no stored address
+                        # Only the selected chat producer names an ordered row; no name on unknown commit or eviction.
+                        pending = dialogue_retry.pending_key("progress", slot.row) if slot.row.get("progress_offer_id") else ""
+                        held_seq = self._retain(slot, pending=pending)
+                    slot.publish(slot.receipt, **({"pending": pending} if held_seq and pending else {}))
                 self._counts["publish_returned"] += 1  # both calls returned; no transport receipt is implied
             elif slot.withdraw is not None:
                 slot.withdraw()
@@ -218,8 +268,8 @@ class ProgressWriter:
         else:
             terminal()
 
-    def _retain(self, slot: _Write) -> int:
-        ticket = dialogue_retry.retain_progress(self._key, slot.row, lineage=slot.lineage)
+    def _retain(self, slot: _Write, *, pending: str = "") -> int:
+        ticket = dialogue_retry.retain_progress(self._key, slot.row, lineage=slot.lineage, pending=pending)
         self._counts["retry_retained" if ticket else "retry_unretained"] += 1
         return ticket
 

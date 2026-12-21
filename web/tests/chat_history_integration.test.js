@@ -129,6 +129,55 @@ const settle = async (check = () => false) => {
     for (let n = 0; n < 80 && !check(); n += 1) await new Promise((resolve) => setTimeout(resolve, 0));
 };
 
+test('the room renders only the named CHAT of a bus progress pair and keeps LOG-only notes', async t => {
+    const f = fixture(t);
+    await f.refresh();
+    const task_id = 'paired-progress', ts = TS, room = 2;
+    const chat = { type: 'chat', task_id, role: 'assistant', is_progress: true, narration: true, chat_id: room, ts };
+    const progress = { ...chat, content: 'One saved note', row_address: `row:${room}@${ts}#111111111111`, stored_history_id: 'progress:11' };
+    const held = { ...chat, role: 'system', narration: false, system_type: 'owner_pause_notice', content: 'One unsaved notice',
+        pending_row: `pending:progress:${room}@${ts}#${'a'.repeat(64)}` };
+    const log = ({ content, ...frame }, companion) => ({ ...frame, content, text: content,
+        type: 'send_message', direction: 'out', ...(companion ? { chat_row_companion: true } : {}) });
+    const count = () => walkCard(f.messages, task_id)?.querySelector('[data-live-count]')?.textContent;
+    const lines = () => walkCard(f.messages, task_id)?.querySelector('[data-live-timeline]')?.children || [];
+
+    f.emit(progress);
+    f.emitLog(log(progress, true));  // production: the log names a companion only after CHAT was accepted
+    await settle(() => lines().length > 0);
+    assert.equal(lines().length, 1);
+    assert.equal(lines().find(line => line.dataset.rowAddress)?.dataset.rowAddress, progress.row_address);
+
+    f.emitLog(log(held, true));  // never consume a marked log as a row, even when it reaches a held frame first
+    assert.equal(lines().length, 1);
+    f.emit(held);
+    await settle(() => count() === '2 notes');
+    assert.equal(count(), '2 notes');
+    const pending = lines().find(line => line.dataset.pendingRow === held.pending_row);
+    assert.equal(pending?.dataset.workReplyRow, 'system');
+    assert.equal(pending.dataset.rowAddress, undefined);
+
+    f.emitLog(log({ ...chat, content: 'Independent log owner' }, false));
+    await settle(() => count() === '3 notes');
+    assert.equal(count(), '3 notes');
+
+    // The log sink followed the Project after Chat was offered in Main. Its physical source remains in Main.
+    const saved = { ...chat, content: 'Project log fallback', row_address: `row:1@${ts}#222222222222`,
+        stored_history_id: 'progress:12', reply_author_label: 'Review recorder' };
+    f.emitLog(log(saved, false));
+    await settle(() => count() === '4 notes');
+    const fallback = lines().find(line => line.dataset.rowAddress === saved.row_address);
+    assert.deepEqual([fallback?.dataset.workReplyRow, fallback?.dataset.replyAuthor, count()],
+        ['assistant', 'Review recorder', '4 notes']);
+
+    const pendingRow = `pending:progress:1@${ts}#${'b'.repeat(64)}`;
+    f.emitLog(log({ ...held, content: 'Another independent log row', pending_row: pendingRow }, false));
+    await settle(() => count() === '5 notes');
+    const pendingLog = lines().find(line => line.dataset.pendingRow === pendingRow);
+    assert.deepEqual([pendingLog?.dataset.workReplyRow, pendingLog?.dataset.rowAddress, count()],
+        ['system', undefined, '5 notes']);
+});
+
 test('R3 a terminal census before first history preserves source narration and its chronological anchor', async t => {
     const text = 'Retained authored evidence from the original task';
     const progress = row('progress:11', text, { task_id: 'closed-before-history', is_progress: true, narration: true });
@@ -1089,6 +1138,69 @@ test('the owner echo and its history row stay one bubble keyed by his id', async
     await f.refresh(page([saved]));
     assert.equal(f.bubbles().length, 1);
     assert.equal(f.bubbles()[0].dataset.clientMessageId, 'owner:201');
+});
+
+for (const historyFirst of [true, false]) test(`a mounted skill Reply waits for its exact save (${historyFirst ? 'history' : 'receipt'} first)`, async (t) => {
+    const chatId = 2, target = `row:${chatId}@2026-09-12T11:59:00.000Z#${'a'.repeat(12)}`;
+    const digest = 'b'.repeat(64), address = `row:${chatId}@${TS}#${digest.slice(0, 12)}`;
+    const quote = { address: target, chat_id: chatId, role: 'assistant', author_label: 'Ouroboros', snippet: 'Opening clue.' };
+    const pending = `pending:chat:${chatId}@${TS}#${digest}`;
+    const fields = { role: 'user', source: 'skill:synthetic', client_message_id: 'host-synthetic', chat_id: chatId, reply_to: quote };
+    const saved = row('chat:203', 'Answer from the skill.', { ...fields, row_address: address });
+    const receipt = { type: 'chat_row_saved', chat_id: chatId, ts: TS, pending_row: pending,
+        row_address: address, stored_history_id: saved.history_id };
+    let newest = page([]), revision = 0;
+    const handlers = new Map(), sends = [];
+    const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () => ({
+        profile_scope: PREVIEW_SCOPE, ...(String(url).startsWith('/api/chat/history') ? newest : { active_direct_turns: [] }),
+    }) }));
+    const doc = globalThis.document;
+    const priorSocket = globalThis.WebSocket;
+    globalThis.WebSocket = { OPEN: 1 };
+    const instance = createChatInstance({
+        ws: roomSocket({ ws: { readyState: 1 }, on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); },
+            isConnected: () => true, servingProfileScope: () => PREVIEW_SCOPE, send: (...args) => sends.push(args) }),
+        state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
+        stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
+            isCurrent: () => true, apply() {} },
+        chatId, idPrefix: 'chat', mountEl: mount, asPanel: true,
+    });
+    t.after(() => { instance.destroy(); restoreDom(prior); globalThis.WebSocket = priorSocket; });
+    const refresh = async (messages) => {
+        newest = page(messages);
+        assert.equal((await instance.refreshHistory({ revision: ++revision })).painted, true);
+    };
+    await refresh([]);
+    const feed = doc.byId.get('chat-messages');
+    const bubbles = () => feed.querySelectorAll('.chat-bubble.user[data-client-message-id="host-synthetic"]');
+    handlers.get('chat')({ ...fields, type: 'chat', ts: TS, content: saved.text, pending_row: pending });
+    const [early] = bubbles();
+    const quoted = early.querySelector('.chat-quote-main');
+    assert.match(quoted.getAttribute('aria-label'), /Opening clue\./);
+    // The real menu consumes the viewport and the nearest transcript row of this pointer target.
+    doc.defaultView = Object.assign(globalThis.window, { innerWidth: 1000, getComputedStyle: globalThis.getComputedStyle });
+    early.closest = selector => selector.startsWith('.chat-bubble, .chat-live-card') ? early : null;
+    for (const open of feed.listeners.get('contextmenu')) open({ target: early, clientX: 40, clientY: 80, preventDefault() {} });
+    const reply = doc.body.querySelector('[data-row-action="reply"]');
+    assert.equal(reply.disabled, true);
+    if (historyFirst) {
+        await refresh([saved]);
+        assert.equal(bubbles().length, 2, 'history can draw its own copy');
+        assert.equal(early.dataset.rowAddress, undefined, 'client id alone cannot address the held frame');
+        assert.equal(reply.disabled, true);
+    }
+    handlers.get('chat_row_saved')(receipt);
+    if (!historyFirst) await refresh([saved]);
+    assert.equal(bubbles().length, 1);
+    assert.equal(bubbles()[0], early, 'the open menu protects its row during reconciliation');
+    assert.equal(early.dataset.rowAddress, address);
+    assert.equal(early.querySelector('.chat-quote-main'), quoted, 'the incoming Reply survived on the original node');
+    assert.equal(doc.body.querySelector('[data-row-action="reply"]'), reply);
+    assert.equal(reply.disabled, false);
+    for (const press of reply.listeners.get('click')) press({ target: reply, stopPropagation() {} });
+    const staged = JSON.parse(globalThis.sessionStorage.getItem(`ouro_chat_reply:${PREVIEW_SCOPE}:${chatId}`));
+    assert.deepEqual([staged.address, staged.chat_id], [address, chatId]);
+    assert.equal(sends.length, 0, 'the receipt and the menu only prepare a reply');
 });
 
 test("an owner message links its http(s) address live and from history, and Copy keeps the owner's words", async (t) => {

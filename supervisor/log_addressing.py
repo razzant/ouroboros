@@ -24,6 +24,23 @@ def progress_project(row: Dict[str, Any]) -> bool | None:
     return fact[1] if fact is not None and fact[0] is row else None
 
 
+def stamp_log_frame_audience(drive_root: Any, frame: dict) -> None:
+    """Keep the committed step's lens, or stamp the current log audience. Only its Chat twin can suppress it."""
+    from ouroboros.projects_registry import stamp_project_thread
+
+    event = frame["data"]
+    project_thread = progress_project(event)
+    if project_thread is None:
+        stamp_project_thread(drive_root, frame)
+    elif project_thread:
+        frame["project_thread"] = True
+    if "chat_row_companion" in event:
+        # The sink can resolve a newer binding than the socket that accepted Chat. Don't expose the internal tuple.
+        data = frame["data"] = dict(event)
+        if data.pop("chat_row_companion") == (frame["chat_id"], frame.get("project_thread") is True):
+            data["chat_row_companion"] = True
+
+
 class ProjectThreadConflict(ValueError):
     """An explicit chat id that would take a project-scoped run out of its room."""
 

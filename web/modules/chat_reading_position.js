@@ -16,7 +16,7 @@ const MOVE_FRAMES = 3, HELD_FRAMES = 12;
 const NEAR_END = 48;
 
 export function createChatReadingPosition({ visible, alive, ready, feed, anchors, changed, afterWrite, activity, updateButton,
-    band = () => null, afterScroll = () => {}, wakeRow = () => {}, viewportMoved = () => {}, onNavigate }) {
+    band = () => null, afterScroll = () => {}, wakeRow = () => {}, viewportMoved = () => {}, onNavigate, menuAnchor = () => null }) {
     let generation = 0, scheduled = false;
     let mutationDepth = 0, reply = null;
     // A write by the reading owner can still move this frame after the read receipt took its view. Report it at the
@@ -90,11 +90,13 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     const presses = new Set();  // the mouse or pen pointers whose primary button is held on what the feed shows
     const restTasks = new Set();
     const resting = () => !touching && !presses.size && !moving && !dragging;
+    // A portalled row menu still holds the feed after its press ends. Only its actual opener can be kept.
+    const menuPlace = () => { const node = menuAnchor(); return drawn(node) ? node : null; };
     // A follower's end is kept only while nothing holds the feed (keepEdge, mutate): no finger, no press, no press on the
     // feed itself until its scrolls rest, no rubber band, no animation still on its way to a limit. Held, the passage is
     // kept as any reader's (settle), and the end once that lets go.
     const holding = () => touching || presses.size > 0 || dragging === 'held' || dragging === 'released'
-        || (dragging === 'owed' && !spent()) || Boolean(pulled());
+        || (dragging === 'owed' && !spent()) || Boolean(pulled()) || Boolean(menuPlace());
     const following = () => sticking && !holding();
     // A follower whose place a reflow let go (no row read there: reflow) has it read as a hold begins, so what grows above
     // the passage under the hold is taken back (settle).
@@ -355,7 +357,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         else fold();
     };
     const listen = () => {
-        const line = lastPlace?.node, follow = sticking;
+        const line = lastPlace?.node, follow = sticking && !menuPlace();
         // While the feed's end holds the line below its place, the rows after it are heard too: room they make gives the
         // hold back (settle).
         const below = !follow && lastPlace?.held > 0.5;
@@ -446,7 +448,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         // clamp) or a write reads no new place.
         if (lastPlace?.size === settledBox && feedBox() !== settledBox) { onFrame(); return; }
         const anchor = viewportAnchor, was = lastPlace;
-        const line = drawn(anchor?.node) ? placeOf(anchor.node) : null;
+        const line = menuPlace() || (drawn(anchor?.node) ? placeOf(anchor.node) : null);
         const flow = line ? flowTop(line) : NaN, at = flow + reached() + owedShift, next = line ? nextIn(line) : null;
         const held = heldByLimit(anchor) ? flowTop(anchor.node) - anchor.offset : 0;
         // The words read stay those while they lie where they were read (a reflow or a take-back put them back): a line
@@ -835,10 +837,11 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         /** Whether a picture's load owes the place no reflow: the owner hears what the load changes (`listen`), the boxes
          * around the line read (settle) or, for a reader following the newest message, the feed's rows, whose end is then
          * kept as a finger or a press allows (keepEdge). Without an observer, or with a place pending, the load reflows. */
-        get held() { return !intent && Boolean(sizes) && (state.stick ? heardFor === null : drawn(lastPlace?.node)); },
+        get held() { return !intent && Boolean(sizes) && (heardFor === null ? sticking : drawn(lastPlace?.node)); },
         /** `task` runs at the feed's next rest while the room shows and no place is pending; one answering false waits
          * for the rest after. Nothing else (a write, a press, a navigation) waits on it. */
         whenResting(task) { restTasks.add(task); watch(); return () => restTasks.delete(task); },
+        releaseHold() { if (alive() && visible()) restAgain(); },
         /** Where `node` can change by up to `extent` feed px (default: its share of the flow) without moving a line in
          * the read band: 'above' it (a write keeping what follows it, `keep`), 'below' it (the feed's end need not rise
          * to fill it), else false while any of it shows. A node already gone is true. */
@@ -984,6 +987,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // A follower held (a finger, a press, an animation on its way) has the passage kept as any reader's, and the
             // end once that lets go (keepEdge); Send and ↓ (`forceFollow`) go to the end at once.
             const staying = forceFollow || (sticking && !leftEnd()), follow = forceFollow || (staying && !holding());
+            const opener = !keep && !dragging ? menuPlace() : null;
+            if (opener && !excludeAnchorNode?.contains?.(opener)) keep = opener;
             const limited = !follow && !keep?.isConnected && !dragging && !excludeAnchorNode && heldByLimit(viewportAnchor);
             const keepDrawn = !follow && keep?.isConnected && !dragging && !pulled() && Number.isFinite(keepViewportTop);
             const anchor = follow ? null : keep?.isConnected ? { node: keep, offset: flowTop(keep) }

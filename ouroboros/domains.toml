@@ -528,6 +528,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/history_reader.py" = "D11"
 "ouroboros/gateway/history_response.py" = "D11"
 "ouroboros/gateway/chat_search.py" = "D11"
+"ouroboros/gateway/chat_receipts.py" = "D11"  # a held row's saved address: WS chat_row_saved and GET /api/chat/receipts
 "ouroboros/gateway/chat_archive.py" = "D11"  # GET /api/chat/archive over room_archive: read-only, no read credit
 "ouroboros/gateway/place_history.py" = "D11"
 "ouroboros/gateway/history_paging.py" = "D11"

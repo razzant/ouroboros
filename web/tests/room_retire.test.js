@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { durableChatMediaUrl } from '../modules/chat_activity.js';
+import { chatLogThreadAccepts, chatThreadAccepts, durableChatMediaUrl } from '../modules/chat_activity.js';
 import { createCatchUp, createHeldAdmission, createLookAway, createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 
 function room({ hidden = false, pending = false } = {}) {
@@ -511,10 +511,10 @@ test('a room in a hidden window keeps its frames for its return, its sends\' out
     assert.deepEqual([receipts, heard], [[12, 13], [['close', '']]], 'a close drops what was kept, not what was settled');
 });
 
-// The page socket gives each frame to every subscriber of its type and again as `message` (ws.js). A held room asks its
-// own routing once per frame, before counting or weighing it: another room's frames cost it nothing, and a frame from a
+// The page socket gives each frame to `message` and its typed subscribers (ws.js). A held room needs only the typed
+// route, once per frame before weighing it; it never subscribes to the widget relay. A frame from a
 // socket or serving profile other than the one it is shown on is never given to it; that gap is read on return.
-test('a held room asks about each frame once, before counting it, and gives nothing of an earlier socket or profile', () => {
+test('a held room listens once per typed event, skips the relay and gives nothing of an earlier socket or profile', (t) => {
     const listeners = new Map();
     let scope = 'scope-a';
     const ws = {
@@ -530,12 +530,17 @@ test('a held room asks about each frame once, before counting it, and gives noth
     const frame = (n, room) => ({ n, room, toJSON() { weighed += 1; return { n, room }; } });
     const both = (msg) => { ws.emit('message', msg); ws.emit('chat', msg); };
     socket.hold((event, msg) => { asked.push([event, msg.n]); return event !== 'message' && msg.room === 'mine'; });
+    assert.deepEqual([listeners.get('chat').size, listeners.get('message').size], [1, 0]);
+    const microtasks = t.mock.method(globalThis, 'queueMicrotask', () => {});
     for (let n = 0; n < 600; n += 1) both(frame(n, 'other'));
     both(frame(600, 'mine'));
-    assert.equal(asked.length, 1202, 'one question per frame and event, never per subscriber');
+    assert.equal(microtasks.mock.callCount(), 0, 'gone rooms schedule no per-frame deduplication jobs');
+    microtasks.mock.restore();
+    assert.equal(asked.length, 601, 'one typed question per frame, never per subscriber');
     assert.equal(weighed, 1, 'only the frame it keeps is weighed, once');
     socket.release();
     assert.deepEqual(heard, [['chat', 600], ['chat', 600]], 'its own frame, to each subscriber, past 600 of another room');
+    assert.deepEqual([listeners.get('chat').size, listeners.get('message').size], [2, 1]);
 
     heard.length = 0;
     socket.hold((event) => event !== 'message');
@@ -813,6 +818,7 @@ test('past its bound a held room lets its work\'s flood go first and keeps its d
     for (const event of ['chat', 'log', 'typing', 'open']) socket.on(event, (msg) => heard.push(`${event}:${word(msg)}`));
     socket.pause(() => true);
     ws.emit('chat', { n: 'question', role: 'user' });
+    ws.emit('log', { n: 'pending', data: { pending_row: 'pending:progress:1@slot' } });
     for (let n = 0; n < 450; n += 1) ws.emit('log', { n, data: {} });
     ws.emit('chat', { n: 'incident', role: 'system', is_progress: true, task_incident: 'deadline' });
     for (let n = 450; n < 600; n += 1) ws.emit(n % 2 ? 'log' : 'chat', { n, role: 'assistant', is_progress: true, data: {} });
@@ -822,7 +828,7 @@ test('past its bound a held room lets its work\'s flood go first and keeps its d
     heard.length = 0;  // its custody, the question and the incident, was heard at once
     socket.resume();
     assert.equal(socket.release(), true, 'what it let go is read on its return');
-    assert.deepEqual(heard, ['chat:question', 'chat:incident', 'typing:receipt', 'chat:answer', 'open:resumed']);
+    assert.deepEqual(heard, ['chat:question', 'log:pending', 'chat:incident', 'typing:receipt', 'chat:answer', 'open:resumed']);
 
     heard.length = 0;
     socket.hold();
@@ -918,6 +924,43 @@ test('byte pressure makes room for dialogue using only server-backed media, in a
     assert.deepEqual(heard, [['video', 1, 1_000_000, video.download_url], ['photo', 2, 0, url, 'photo'],
         ['chat', 3, 900_000], ['chat', 4, 6]]);
     assert.equal(photo.image_base64.length, 2_500_000, 'the shared frame still has its bytes');
+});
+
+test('a Project away keeps the typed pending photo once and retains nested checkpoints and log-only narration', () => {
+    const ws = pageWs(), socket = roomSocket(ws), heard = [], chatId = 7;
+    const projectIds = new Set([chatId, 8]);
+    const held = createHeldAdmission({ feed: { querySelectorAll: () => [] }, chatId, showsQuestion: () => false,
+        thread: msg => chatThreadAccepts(msg, false, chatId, projectIds),
+        log: msg => chatLogThreadAccepts(msg, false, chatId, projectIds), stored: durableChatMediaUrl });
+    const ts = '2026-12-20T10:00:00+00:00', image_base64 = Buffer.alloc(2 * 1024 * 1024).toString('base64');
+    const key = (stream, room, digit) => `pending:${stream}:${room}@${ts}#${digit.repeat(64)}`;
+    const photo = (digit, room = chatId) => Object.freeze({ type: 'photo', chat_id: room, task_id: 'lantern',
+        role: 'assistant', ts, mime: 'image/png', image_base64, caption: digit, pending_row: key('chat', room, digit),
+        download_url: `/api/tasks/lantern/artifacts/chat-media-${digit.repeat(64)}.png` });
+    const log = (data, room = chatId) => ({ type: 'log', chat_id: room, project_thread: true,
+        data: { chat_id: room, task_id: 'lantern', ts, ...data } });
+    const stop = log({ type: 'task_checkpoint', role: 'system', system_type: 'task_checkpoint', card_row: 'timeline',
+        checkpoint_kind: 'service_stop', card_row_id: 'service-stop:launch-a', card_row_revision: 2,
+        service_stop: { launch_id: 'launch-a', process: { state: 'stopped' } }, pending_row: key('progress', 1, 'c') });
+    const progress = log({ type: 'send_message', role: 'assistant', is_progress: true, content: 'Counting lanterns.',
+        pending_row: key('progress', 1, 'd') });
+    const ownProgress = { ...progress.data, type: 'chat', content: 'Visible in chat.', pending_row: key('progress', chatId, '1') };
+    const companion = log({ ...ownProgress, type: 'send_message', chat_row_companion: true });
+    const save = { type: 'chat_row_saved', chat_id: chatId, ts, task_id: 'lantern',
+        pending_row: key('chat', chatId, 'a'), row_address: `row:${chatId}@${ts}#${'e'.repeat(12)}`, stored_history_id: 'chat:31' };
+    // The WebSocket sends both subscriptions the same parsed object in that order (ws.js onmessage).
+    const receive = msg => { ws.emit('message', msg); ws.emit(msg.type, msg); };
+    for (const event of ['message', 'photo', 'chat', 'log', 'chat_row_saved', 'open']) socket.on(event, msg => heard.push([event, msg]));
+    socket.pause(held.pending.admits);
+    const first = photo('a'), second = photo('b');
+    for (const msg of [first, second, photo('f', 8), stop, progress, ownProgress, companion, log({ type: 'send_message', content: 'Already saved.' }),
+        log({ ...progress.data, chat_id: 8 }), { ...save, chat_id: 8 }, save]) receive(msg);
+    socket.resume();
+    assert.deepEqual(heard, [], 'pending rows wait for presentation, not merely reattachment');
+    assert.equal(socket.release(), false, 'media compaction did not lose a frame or create a recovery gap');
+    assert.deepEqual(heard, [['photo', { ...first, image_base64: '' }], ['photo', second], ['log', stop], ['log', progress], ['chat', ownProgress],
+        ['chat_row_saved', save]]);
+    assert.equal(first.image_base64.length, 2_796_204, 'another subscriber keeps the original frame bytes');
 });
 
 test('Main suspended keeps what it would draw; back, that is drawn before the census reads; a Project keeps nothing', () => {

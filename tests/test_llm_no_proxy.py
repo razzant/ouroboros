@@ -95,7 +95,9 @@ def test_chat_anthropic_no_proxy_uses_session_trust_env_false():
 
 
 def test_chat_anthropic_no_proxy_false_uses_requests_post():
-    """_chat_anthropic(no_proxy=False) retries parameter rejection without Session."""
+    """The client uses requests.post for both sends rather than opening its own Session."""
+    from requests import Response
+
     from ouroboros.llm import LLMClient
 
     target = {
@@ -120,11 +122,14 @@ def test_chat_anthropic_no_proxy_false_uses_requests_post():
         "stop_reason": "end_turn",
         "role": "assistant",
     }
-    rejected_response = MagicMock()
+    # A bare mock invents model_dump(), masking the plain text behind a fictitious SDK body.
+    rejected_response = Response()
     rejected_response.status_code = 400
     rejected_response.reason = "Bad Request"
     rejected_response.url = "https://api.anthropic.com/v1/messages"
-    rejected_response.text = "temperature is not supported for this model"
+    rejected_response.encoding = "utf-8"
+    rejected_response._content = b"temperature is not supported for this model"
+    rejected_response._content_consumed = True
 
     session_called = []
 
@@ -152,6 +157,7 @@ def test_chat_anthropic_no_proxy_false_uses_requests_post():
 
     assert fake_post.call_count == 3, "requests.post should retry once for parameter rejection"
     assert len(session_called) == 0, "Session should NOT be used for no_proxy=False"
+    assert [call.args[0] for call in fake_post.call_args_list[1:]] == [rejected_response.url] * 2
     captured_payloads = [call.kwargs.get("json") or {} for call in fake_post.call_args_list]
     assert captured_payloads[1]["model"] == "claude-opus-4-8"
     assert captured_payloads[1]["temperature"] == 0.2
@@ -160,8 +166,8 @@ def test_chat_anthropic_no_proxy_false_uses_requests_post():
     # v6.73.2 named-param binding: the error names ONLY temperature, so the
     # thinking/output_config effort carrier SURVIVES the retry — a temperature
     # rejection no longer collaterally strips reasoning control.
-    assert "thinking" in captured_payloads[2]
-    assert captured_payloads[2]["output_config"] == {"effort": "medium"}
+    assert captured_payloads[1]["thinking"] == captured_payloads[2]["thinking"] == {"type": "adaptive"}
+    assert captured_payloads[1]["output_config"] == captured_payloads[2]["output_config"] == {"effort": "medium"}
     assert direct_target["provider"] == "anthropic"
     assert direct_target["resolved_model"] == "claude-opus-4-8"
     assert direct_target["usage_model"] == "anthropic/claude-opus-4-8"
