@@ -138,7 +138,7 @@ def test_fast_writes_keep_the_taken_batch_instead_of_restoring_it(host, monkeypa
         host.bus.put(progress(n))
     assert drain(host) is False
     assert (host.bus.takes, host.bus.restores) == (1, 0)
-    assert [item[0] for item in host.trace] == ["card", "log", "chat", "connector"] * 8
+    assert [item[0] for item in host.trace] == ["card", "chat", "connector", "log"] * 8
     assert all(item[2] == host.foreground for item in host.trace if item[0] != "card")
 
 
@@ -186,17 +186,19 @@ def test_intake_runs_while_pending_but_cannot_change_the_saved_or_live_audience(
     finally:
         release.set()
         input_thread.join(timeout=6)
-    assert [item[0] for item in host.trace] == ["intake", *([] if deferred else ["card"]), "log", "chat", "connector", "done"]
+    assert [item[0] for item in host.trace] == ["intake", *([] if deferred else ["card"]), "chat", "connector", "log", "done"]
     assert host.offset == [2] and host.bus.qsize() == 0 and not host.writer.pending
     assert host.bridge.chat_transport(6) == {"provider": "after"}
     rows = dialogue_retry.held_rows(host.ctx.DRIVE_ROOT, "progress") if deferred else host.accepted
     assert [row["chat_id"] for row in rows] == [6]
-    log, chat, outgoing = [item[1] for item in host.trace if item[0] in ("log", "chat", "connector")]
+    chat, outgoing, log = [item[1] for item in host.trace if item[0] in ("log", "chat", "connector")]
     assert log["chat_id"] == chat["chat_id"] == outgoing["chat_id"] == 6
     if deferred:
         assert all(not ({"stored_history_id", "row_address"} & frame.keys()) for frame in (log["data"], chat, outgoing))
+        assert log["data"]["pending_row"] == chat["pending_row"] == outgoing["pending_row"]
     else:
         assert log["data"]["stored_history_id"] == chat["stored_history_id"] == outgoing["stored_history_id"] == "progress:10"
+        assert log["data"]["row_address"] == chat["row_address"] == outgoing["row_address"]
     assert chat["transport"] == outgoing["transport"] == initial
 
 
@@ -271,7 +273,7 @@ def test_direct_turn_progress_cannot_delay_an_already_accepted_owner_correction(
     finally:
         release.set()
         input_thread.join(timeout=6)
-    assert [item[0] for item in host.trace] == ["intake", "card", "log", "chat", "connector"]
+    assert [item[0] for item in host.trace] == ["intake", "card", "chat", "connector", "log"]
     [step] = host.accepted
     assert step["task_id"] == "turn" and step["narration"] is True
     assert (step.get("_is_direct_chat") is True) is (lane == "conversation")
@@ -349,8 +351,8 @@ def test_late_program_turn_progress_uses_the_slot_and_keeps_its_private_audience
     drain(host)
     [row] = host.accepted
     assert row["task_id"] == "old" and row["_is_direct_chat"] is True
-    assert [item[0] for item in host.trace] == ["card", "log", "chat"]
-    assert host.trace[-1][1]["transport"] == {}
+    assert [item[0] for item in host.trace] == ["card", "chat", "log"]
+    assert host.trace[1][1]["transport"] == {}
 
 
 def test_an_unreadable_binding_cannot_offer_direct_progress_to_the_old_room(host, monkeypatch):
@@ -407,7 +409,7 @@ def test_claim_of_a_refused_step_is_withdrawn_only_with_positive_proof(host, mon
         for tag, payload, _ in host.trace:
             frame = payload["data"] if tag == "log" else payload
             if tag in ("log", "chat", "connector") and frame.get("content", frame.get("text")) == "P2":
-                assert not ({"stored_history_id", "row_address"} & frame.keys())
+                assert not ({"stored_history_id", "row_address", "pending_row"} & frame.keys())
                 assert frame["delegated_activity"]["through_seq"] == 2
     assert [row["text"] for row in host.accepted] == ["P1"]
     assert dialogue_retry.pending_progress(host.ctx.DRIVE_ROOT, None) == 0
@@ -415,8 +417,7 @@ def test_claim_of_a_refused_step_is_withdrawn_only_with_positive_proof(host, mon
 
 
 def test_busy_dialogue_shows_the_step_without_a_storage_wait_and_saves_it_once(host, monkeypatch):
-    from tests._dialogue import progress_rows
-    from tests.test_dialogue_retry import pinned, seed
+    from tests._dialogue import pin_retry_store as pinned, progress_rows, seed_retry_store as seed
 
     root = host.ctx.DRIVE_ROOT
     monkeypatch.setattr(dialogue_store, "probed_tier", lambda _: store.TIER_ENFORCED)
@@ -446,12 +447,44 @@ def test_busy_dialogue_shows_the_step_without_a_storage_wait_and_saves_it_once(h
     drain(host)
     assert [row["text"] for row in progress_rows(root)] == ["P0"]
     live = list(host.trace)
-    assert [kind for kind, *_ in live] == ["log", "chat", "connector"] * 2
+    assert [kind for kind, *_ in live] == ["chat", "connector", "log"] * 2
     for kind, frame, _ in live:
         assert not ({"row_address", "stored_history_id"} & (frame["data"] if kind == "log" else frame).keys())
     assert dialogue_retry.drain() == 2
     assert [row["text"] for row in progress_rows(root)] == ["P0", "P1", "P2"]
-    assert [item for item in host.trace if item[0] != "card"] == live
+    assert [item for item in host.trace if item[0] not in {"card", "chat_row_saved"}] == live
+    receipts = [frame for kind, frame, *_ in host.trace if kind == "chat_row_saved"]
+    assert [frame["pending_row"] for frame in receipts] == [frame["pending_row"] for kind, frame, *_ in live if kind == "chat"]
+
+
+@pytest.mark.parametrize("socket_outcome", ["accepted", "refused", "raised"])
+def test_ordered_log_is_companion_only_when_the_same_room_socket_took_chat(host, monkeypatch, socket_outcome):
+    attempted = []
+
+    def live(frame):
+        if frame["type"] == "chat":
+            attempted.append(frame)
+            if socket_outcome == "raised":
+                raise OSError("the socket did not return a receipt")
+            if socket_outcome == "refused":
+                return False
+        host.trace.append((frame["type"], frame, threading.get_ident()))
+        return True
+
+    monkeypatch.setattr(host.bridge, "_broadcast_fn", live)
+    host.bus.put(progress(1, chat_id=6))
+    drain(host)
+    [chat] = attempted
+    [log] = [frame for kind, frame, *_ in host.trace if kind == "log"]
+    assert log["chat_id"] == chat["chat_id"] == 6
+    assert log["data"]["type"] == "send_message" and chat["type"] == "chat"
+    assert (log["data"].get("chat_row_companion") is True) is (socket_outcome == "accepted")
+    assert log["data"]["stored_history_id"] == chat["stored_history_id"]
+    assert log["data"]["row_address"] == chat["row_address"]
+    assert "chat_row_companion" not in host.accepted[-1]
+    assert sum(kind == "chat" for kind, *_ in host.trace) == (socket_outcome == "accepted")
+    assert sum(kind == "connector" for kind, *_ in host.trace) == (socket_outcome != "raised")
+    assert not host.writer.pending and host.bus.qsize() == 0
 
 
 def test_an_independent_step_can_commit_while_progress_is_still_owed(host, monkeypatch):
@@ -529,7 +562,13 @@ def test_an_identical_step_in_one_tree_waits_behind_its_predecessor_and_sse_sees
     host.bus.put(progress(1))  # byte-identical is two steps, not a content-addressed replay
     drain(host)
     assert len(attempts) == 1  # the second step never reached SQLite
-    assert dialogue_retry.held_rows(root, "progress") == [attempts[0], attempts[0]]
+    held = dialogue_retry.held_rows(root, "progress")
+    assert len(held) == 2 and held[0] == attempts[0]
+    assert [{k: v for k, v in row.items() if k != "progress_offer_id"} for row in held] == [
+        {k: v for k, v in attempts[0].items() if k != "progress_offer_id"}] * 2
+    keys = [frame["pending_row"] for kind, frame, *_ in host.trace if kind == "chat"]
+    assert len(keys) == len(set(keys)) == 2
+    assert all(dialogue_retry.resolve_pending(root, key) is None for key in keys)
     assert host.writer.snapshot()["outcomes"]["write_deferred"] == 1
     assert host.writer.snapshot()["outcomes"]["retry_predecessor"] == 1
     assert not host.writer.pending
@@ -543,7 +582,7 @@ def test_an_identical_step_in_one_tree_waits_behind_its_predecessor_and_sse_sees
     assert not physical_pending_for(root, {*parts, "foreign"})
 
     live = live_frames()
-    assert [kind for kind, *_ in host.trace] == ["log", "chat", "connector"] * 2
+    assert [kind for kind, *_ in host.trace] == ["chat", "connector", "log"] * 2
     assert all(thread == host.foreground for _kind, _frame, thread in host.trace)
     monkeypatch.setattr(dialogue_store, "append_progress", host.persist)
     write_task_result(root, "root", "completed", chat_id=0, result="Finished")
@@ -570,7 +609,18 @@ def test_an_identical_step_in_one_tree_waits_behind_its_predecessor_and_sse_sees
     assert [event["type"] for event in stream if event["type"] in {"progress", "task_result", "error"}] == [
         "progress", "progress", "task_result"]
     assert stream[-1]["data"]["result"] == "Finished"
-    assert progress_rows(root) == [attempts[0], attempts[0]]
+    saved = progress_rows(root)
+    assert saved == held
+    resolved = [dialogue_retry.resolve_pending(root, key) for key in keys]
+    assert [entry.row for entry in resolved] == held
+    assert len({entry.seq for entry in resolved}) == 2
+    receipts = [frame for kind, frame, *_ in host.trace if kind == "chat_row_saved"]
+    assert [frame["pending_row"] for frame in receipts] == keys
+    assert [frame["stored_history_id"] for frame in receipts] == [f"progress:{entry.seq}" for entry in resolved]
+    assert len({frame["row_address"] for frame in receipts}) == 2
+    assert all("content" not in frame and "text" not in frame for frame in receipts)
+    assert dialogue_retry.drain() == 0
+    assert sum(kind == "chat_row_saved" for kind, *_ in host.trace) == 2
     assert not physical_pending_for(root, {"root"}) and live_frames() == live
     assert 0 < one() < two() and dialogue_retry.pending_progress(root, None) == 0
     assert [item[1] for item in host.trace if item[0] == "card"] == sorted(
@@ -620,14 +670,22 @@ def test_retry_overflow_keeps_the_slot_and_claim_through_the_last_live_sink(host
         tokens.append(token)
         host.trace.append(("connector", frame, threading.get_ident()))
 
+    broadcast = host.bridge._broadcast_fn
+
+    def check_log(frame):
+        if frame["type"] == "log" and frame["data"]["type"] == "send_message":
+            assert physical_pending_for(root, {"child"}) and tokens[0]() is None
+        return broadcast(frame)
+
     monkeypatch.setattr(dialogue_store, "append_progress", refused)
     monkeypatch.setattr(message_bus, "publish_event", connector)
+    monkeypatch.setattr(host.bridge, "_broadcast_fn", check_log)
     host.bus.put(progress(1, chat_id=6, meta={**activity(1), "row_address": "unconfirmed", "stored_history_id": "progress:999"}))
     drain(host)
-    assert [kind for kind, *_ in host.trace] == ["log", "chat", "connector"]
+    assert [kind for kind, *_ in host.trace] == ["chat", "connector", "log"]
     for kind, payload, thread in host.trace:
         frame = payload["data"] if kind == "log" else payload
-        assert not ({"stored_history_id", "row_address"} & frame.keys())
+        assert not ({"stored_history_id", "row_address", "pending_row"} & frame.keys())
         assert frame["delegated_activity"]["through_seq"] == 1 and thread == host.foreground
     assert not physical_pending_for(root, {"child"}) and dialogue_retry.pending_progress(root, None) == 0
     assert host.writer.snapshot()["outcomes"]["retry_unretained"] == 1
@@ -704,7 +762,7 @@ def test_close_transfers_only_a_proven_unwritten_step_not_already_handed_off(hos
         [card] = before
         assert card[:2] == ("card", 10) and card[2] != host.foreground
     else:
-        assert [item[0] for item in before] == (["log", "chat", "connector"] if outcome == "already-retained" else [])
+        assert [item[0] for item in before] == (["chat", "connector", "log"] if outcome == "already-retained" else [])
     assert bool(host.accepted) is (outcome == "committed")
     if outcome != "already-retained":
         assert token() is None  # a concurrent replay must not advance even if P committed without a frame
@@ -802,6 +860,9 @@ def test_the_duty_cannot_replay_an_ordinary_final_queued_behind_a_held_progress_
     assert terminal_delivery.already_delivered(root, did) and not host.bus.delivery_outstanding(did)
     assert [item[1]["text"] for item in host.trace if item[0] == "connector"] == ["P1", "F"]
     assert [item[1]["content"] for item in host.trace if item[0] == "chat"] == ["P1", "F"]
+    [logged_step] = [i for i, item in enumerate(host.trace) if item[0] == "log" and item[1]["data"].get("content") == "P1"]
+    [chat_final] = [i for i, item in enumerate(host.trace) if item[0] == "chat" and item[1]["content"] == "F"]
+    assert logged_step < chat_final  # neither live lane of P1 can be overtaken by the final
     assert host.trace[-1] == ("done",) and host.bus.qsize() == 0
 
 
@@ -854,7 +915,7 @@ def test_running_child_terminal_notice_does_not_block_parent_mail_or_lose_log_on
     from ouroboros.task_results import load_task_result, write_task_result
     from supervisor import message_ingress, queue
     from tests._dialogue import chat_rows, confirm_first_use, progress_rows
-    from tests.test_dialogue_retry import seed
+    from tests._dialogue import seed_retry_store as seed
     from tests.test_task_done_durable_vs_transport import _seed
 
     root = host.ctx.DRIVE_ROOT
@@ -1017,8 +1078,8 @@ def test_child_ending_keeps_its_summary_while_current_lock_is_held_as_its_notice
     slot = host.writer._slot
     publish = slot.publish
 
-    def published(receipt):
-        publish(receipt)
+    def published(receipt, **shown):
+        publish(receipt, **shown)
         take.set()  # another worker excludes readers as the notice publication returns
         assert held.wait(5)
         if tier == store.TIER_ENFORCED:

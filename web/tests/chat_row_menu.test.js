@@ -7,6 +7,7 @@ import { createChatRowMenu } from '../modules/chat_row_menu.js';
 import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { createChatMedia } from '../modules/chat_media.js';
 import { createChatReplies } from '../modules/chat_reply.js';
+import { createRowReceipts } from '../modules/chat_row_receipts.js';
 import { createTextBubbles } from '../modules/chat_text_bubble.js';
 import { createMessageActions } from '../modules/message_actions.js';
 import { cardControls, emptyWorkState } from '../modules/work_status.js';
@@ -16,7 +17,7 @@ import { fluentIcon } from '../modules/page_icons.js';
 
 const menuRows = (menu) => menu?.querySelector(':scope > .ui-popup-body')?.children || [];
 
-function fixture({ actions = undefined, selectText, phone = false, addressRow = undefined, measured = false } = {}) {
+function fixture({ actions = undefined, selectText, phone = false, addressRow = undefined, measured = false, afterRelease } = {}) {
     const env = installDomDouble();
     const { doc, el } = env;
     const feed = el('div', { className: 'chat-messages' });
@@ -63,7 +64,7 @@ function fixture({ actions = undefined, selectText, phone = false, addressRow = 
     // chat.js's own wiring: the card's Stop… items come from its work, else from the card's own task controls.
     const menu = createChatRowMenu({ feed, replies, cardOf: (id) => cards.get(id),
         readControls: (record) => ({ ...cardControls(works, record.groupId), activity, legacy: true,
-            episode: episode.token, resume: Boolean(record.resumeRunBtn) }), actions, addressRow, flowTop });
+            episode: episode.token, resume: Boolean(record.resumeRunBtn) }), actions, addressRow, flowTop, afterRelease });
     const openMenu = () => doc.body.children.find((node) => node.classList.contains('chat-row-menu')) || null;
     const items = () => menuRows(openMenu()).map((node) => node.dataset.rowAction);
     const touch = (node, type, extra = {}) => node.emit(type, { pointerType: 'touch', isPrimary: true, pointerId: 1,
@@ -172,12 +173,17 @@ test('Copy in a menu opened before a spoken line was revised copies the words th
     const room = spokenRoom(t);
     room.say('other', 'A neighbouring line.');
     const line = room.say('mine', 'We meet at ten.');
-    const item = room.openOn(line);
-    const opened = line.querySelector('.chat-message-copy');
+    const copy = line.querySelector('.chat-message-copy');
+    copy.click();
+    const menuCopy = room.openOn(line)('copy');
+    assert.ok(menuCopy);
     room.revise(line, 'mine', 'We meet on Friday at ten.');
-    assert.notEqual(line.querySelector('.chat-message-copy'), opened, 'the revision gave the row a new Copy');
-    item('copy').click();
-    assert.deepEqual(room.written, ['We meet on Friday at ten.'], 'one write: this row\'s present words');
+    const copies = line.querySelectorAll('.chat-message-copy');
+    assert.equal(copies.length, 1, 'the row still has one Copy');
+    assert.equal(copies[0], copy, 'the revision keeps the mounted Copy');
+    assert.equal(menuCopy.isConnected, true, 'the original menu item stays mounted');
+    menuCopy.click();
+    assert.deepEqual(room.written, ['We meet at ten.', 'We meet on Friday at ten.'], 'one write per press: this row\'s words at that press');
 });
 
 test('Reply in a menu opened before a spoken line was revised quotes the same row\'s present words and address', (t) => {
@@ -294,6 +300,72 @@ test('a long touch press opens the menu where the finger is; the tap that ends i
     } finally { f.close(); }
 });
 
+test('a save before the 150 ms sink keeps the later text copy under the finger', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    let released = 0;
+    const f = fixture({ afterRelease: () => { released++; } });
+    const handlers = new Map();
+    const receipts = createRowReceipts({ messagesDiv: f.feed, chatId: 1, ws: {}, onWs: (event, fn) => handlers.set(event, fn),
+        isMyThread: () => true, gone: () => false, withStableViewport: (write) => write(),
+        replies: { stamp(node, { row_address }) { node.dataset.rowAddress = row_address; } },
+        chatMedia: {}, rowMenu: f.menu, liveCardRecords: new Map(), adoptHistory() {}, retire: node => node.remove() });
+    try {
+        const address = 'row:1@2026-12-01T10:00:00.000Z#abcdef012345', id = 'chat:13';
+        const pending = `pending:chat:1@2026-12-01T10:00:00.000Z#${'a'.repeat(64)}`;
+        const saved = f.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: address, historyId: id } },
+            f.el('p', { text: 'The observation is ready.' }));
+        delete f.bubble.dataset.rowAddress;
+        f.bubble.dataset.pendingRow = pending;
+        receipts.drew(f.bubble, []);
+        f.feed.append(saved);
+        receipts.drew(saved, [null, null, null, null, null, { historyId: id, reply: { row_address: address } }]);
+
+        f.touch(saved.firstElementChild, 'pointerdown');
+        t.mock.timers.tick(75);
+        assert.deepEqual([saved.dataset.rowHeld, saved.dataset.rowPress, f.bubble.dataset.rowHeld], ['1', undefined, undefined]);
+        handlers.get('chat_row_saved')({ chat_id: 1, pending_row: pending, row_address: address, stored_history_id: id });
+        assert.deepEqual([f.bubble.isConnected, saved.isConnected], [false, true], 'the touched twin wins over the earlier one');
+        t.mock.timers.tick(375);
+        assert.equal(f.menu.anchor, saved);
+        const reply = menuRows(f.openMenu())[0];
+        f.touch(saved, 'pointerup');
+        await Promise.resolve();
+        assert.deepEqual([saved.dataset.rowHeld, saved.dataset.rowMenuOpen, released], [undefined, '1', 1]);
+        f.touch(reply, 'pointerdown', { pointerId: 2 });
+        reply.click();
+        assert.deepEqual(f.started, [address]);
+    } finally { receipts.destroy(); f.close(); }
+});
+
+test('a line or tile with just a pending Reply sinks after 150 ms, without marking a neighbour or the group', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const f = fixture({ phone: true });
+    try {
+        const pending = { pendingRow: 'pending:row' };
+        const line = f.el('div', { className: 'chat-live-line', dataset: { workReplyRow: 'system', ...pending } });
+        const tile = f.el('div', { dataset: { replyTile: '1', ...pending } });
+        const neighbour = f.el('div', { dataset: { replyTile: '1', rowAddress: 'row:1@t#other' } });
+        const album = f.el('div', { className: 'chat-bubble assistant is-multiple', dataset: { mediaGroup: '1' } }, tile, neighbour);
+        f.feed.append(line, album);
+        for (const [target, face] of [[line, line], [tile, album]]) {
+            f.touch(target, 'pointerdown');
+            t.mock.timers.tick(149);
+            assert.deepEqual([target.dataset.rowHeld, face.dataset.rowPress, neighbour.dataset.rowHeld, album.dataset.rowHeld],
+                ['1', undefined, undefined, undefined]);
+            t.mock.timers.tick(1);
+            assert.equal(face.dataset.rowPress, 'hold');
+            t.mock.timers.tick(300);
+            const open = f.openMenu();
+            const [reply] = menuRows(open);
+            assert.deepEqual([f.items(), reply.disabled, f.doc.activeElement === open], [['reply'], true, true]);
+            f.touch(target, 'pointercancel');
+            assert.equal(target.dataset.rowHeld, undefined);
+            open.emit('keydown', { key: 'Escape' });
+            t.mock.timers.tick(1000);
+        }
+    } finally { f.close(); }
+});
+
 test('Select text releases the touched body to native handles without staging a reply', (t) => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
     const calls = [];
@@ -324,6 +396,7 @@ test('feed scroll cancels a pending hold, but not the release guard of an open m
         assert.equal(f.bubble.dataset.rowPress, 'hold');
         f.feed.emit('scroll');
         assert.equal(f.bubble.dataset.rowPress, undefined, 'a waiting row stops sinking');
+        assert.equal(f.bubble.dataset.rowHeld, undefined);
         t.mock.timers.tick(250);
         assert.equal(f.openMenu(), null, 'a pending press cannot open after a scroll');
 
@@ -443,6 +516,7 @@ test('movement outside the feed past the tolerance ends a pending hold after cap
         assert.equal(f.bubble.dataset.rowPress, 'hold');
         f.touch(f.doc.body, 'pointermove', { clientY: 71 });
         assert.equal(f.bubble.dataset.rowPress, undefined);
+        assert.equal(f.bubble.dataset.rowHeld, undefined);
         t.mock.timers.tick(250);
         assert.equal(f.openMenu(), null);
     } finally { f.close(); }
@@ -706,6 +780,7 @@ test('destroy disposes both document tracking during a held press and its guard 
             t.mock.timers.tick(500);
             assert.equal(f.openMenu(), null);
             assert.equal(f.bubble.dataset.rowPress, undefined);
+            assert.equal(f.bubble.dataset.rowHeld, undefined);
             assert.ok([...f.doc.captures.values()].every((listeners) => listeners.size === 0));
         } finally { f.close(); }
     }
@@ -1005,6 +1080,74 @@ test('child narration and final report quote their own addresses; unstamped time
         menuRows(f.openMenu())[0].click();
         assert.deepEqual(f.started.splice(0), ['task:child']);
     } finally { f.close(); }
+});
+
+test('an open pending timeline menu checks its line and stages that saved row, never the named card', async (t) => {
+    const env = installDomDouble();
+    const { doc, el } = env;
+    doc.parseHtml = true;
+    const feed = el('div', { className: 'chat-messages' }), input = el('textarea', { attrs: { id: 'chat-input' } });
+    const title = el('div', { className: 'chat-live-title', text: 'Named work' });
+    const timeline = el('div', { className: 'chat-live-timeline', dataset: { liveTimeline: '' } });
+    const card = el('div', { className: 'chat-live-card', dataset: { taskId: 'named', expanded: '1' } }, title, timeline);
+    feed.append(card);
+    doc.body.append(feed, el('div', {}, el('div', { className: 'chat-text-row' }, input)));
+    const record = { groupId: 'named', root: card, titleEl: title, replyable: true, timelineEl: timeline,
+        expandedLineKeys: new Set() };
+    const item = { lineKey: 'scan', phase: 'working', headline: 'Counting trees.', pendingRow: 'pending:scan', replyRole: 'assistant' };
+    record.items = [item];
+    timeline.innerHTML = buildTimelineItemHtml(item, record);
+    const line = timeline.querySelector('.chat-live-line'), asked = [], released = [];
+    const replies = createChatReplies({ chatId: 1, feed, input,
+        reading: () => ({ cancel() {}, scroll() {}, remember() {}, stick: true }) });
+    const menu = createChatRowMenu({ feed, replies, cardOf: () => record, readControls: () => ({}),
+        checkPending: node => asked.push(node), afterRelease: () => released.push(replies.frameField().reply_to) });
+    t.after(() => { menu.destroy(); replies.destroy(); env.restore(); });
+    assert.deepEqual([line.dataset.workReplyRow, line.dataset.pendingRow], ['assistant', item.pendingRow]);
+    assert.equal(line.emit('contextmenu', { clientX: 40, clientY: 50 }).defaultPrevented, true);
+    const open = doc.querySelectorAll('.chat-row-menu')[0], [held] = menuRows(open);
+    assert.equal(asked[0], line, 'only the line can ask about its pending key');
+    assert.deepEqual([asked.length, open.getAttribute('aria-label'), menuRows(open).length, held.disabled],
+        [1, 'Message actions', 1, true]);
+    held.click();
+    assert.deepEqual(replies.frameField(), {});
+
+    // The receipt stamps the same DOM line; a later correction in that open menu must also be read at the press.
+    const address = 'row:1@2026-12-01T10:00:00.000Z#abcdef012345';
+    Object.assign(line.dataset, { rowAddress: address, rowWords: 'Counted seven trees.', replyAuthor: 'Field collector' });
+    delete line.dataset.pendingRow;
+    menu.refresh();
+    assert.deepEqual([menuRows(open)[0] === held, line.dataset.rowMenuOpen, held.disabled, doc.activeElement === held],
+        [true, '1', false, true]);
+    held.click();
+    assert.deepEqual(replies.frameField(), { reply_to: address });
+    assert.deepEqual([replies.echoRow().reply_to.snippet, replies.echoRow().reply_to.author_label],
+        ['Counted seven trees.', 'Field collector']);
+    await Promise.resolve();
+    assert.deepEqual(released, [address], 'reconciling after release cannot steal the pressed row from Reply');
+
+    line.emit('contextmenu', { clientX: 40, clientY: 50 });
+    const revising = doc.querySelectorAll('.chat-row-menu')[0], [reply] = menuRows(revising);
+    assert.equal(doc.activeElement, reply);
+    // The timeline renderer updates this same node's dataset and calls refresh (history_timeline_dom.test.js).
+    delete line.dataset.rowAddress;
+    Object.assign(line.dataset, { pendingRow: 'pending:rev2', workReplyRow: 'system' });
+    menu.refresh();
+    assert.equal(timeline.firstElementChild, line);
+    assert.equal(menuRows(revising)[0], reply);
+    assert.deepEqual([reply.disabled, reply.getAttribute('aria-busy'), doc.activeElement === revising], [true, 'true', true]);
+    reply.click();
+    assert.deepEqual(replies.frameField(), { reply_to: address }, 'the disabled revision leaves the staged quote untouched');
+    const corrected = address.replace('abcdef', '111111');
+    delete line.dataset.pendingRow;
+    Object.assign(line.dataset, { rowAddress: corrected, rowWords: 'The stop was confirmed.' });
+    menu.refresh();
+    assert.equal(timeline.firstElementChild, line);
+    assert.equal(menuRows(revising)[0], reply);
+    assert.deepEqual([reply.disabled, reply.hasAttribute('aria-busy'), doc.activeElement === reply], [false, false, true]);
+    reply.click();
+    assert.deepEqual(replies.frameField(), { reply_to: corrected }, 'the original command takes the confirmed revision at activation');
+    assert.deepEqual([replies.echoRow().reply_to.snippet, replies.echoRow().reply_to.role], ['The stop was confirmed.', 'system']);
 });
 
 // The timeline of a work card as the product builds it: an unstamped tool-evidence line and lifecycle line (no row

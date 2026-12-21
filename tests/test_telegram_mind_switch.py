@@ -356,9 +356,10 @@ def test_panel_wait_does_not_hold_an_already_received_panic(panel, monkeypatch):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(("sender", "date", "preempt"), [(42, 100, True), (42, 99, False), (900, 100, False)])
-def test_only_a_current_owner_stop_supersedes_a_mind_press_in_the_received_batch(panel, monkeypatch, sender, date, preempt):
-    """All commands terminate at the fixture's in-memory recorder."""
+@pytest.mark.parametrize(("sender", "date", "expected"), [(42, 100, ["/panic"]), (42, 99, []), (900, 100, ["/bg start"])])
+def test_owner_stop_supersedes_an_earlier_mind_press_without_replaying_an_old_panic(panel, monkeypatch,
+                                                                                  sender, date, expected):
+    """A retained owner Panic still retires older controls in the unconfirmed batch. All commands end at the recorder."""
     monkeypatch.setattr(panel.plugin, "_POLL_GENERATION_STARTED", 100)
     reads = []
 
@@ -377,13 +378,13 @@ def test_only_a_current_owner_stop_supersedes_a_mind_press_in_the_received_batch
         try:
             assert await panel.batch(press, stop) == (False, "en")
             await panel.delivered()
-            assert reads == ([] if preempt else ["on"])
-            assert [row["text"] for row in panel.calls] == (["/panic"] if preempt else ["/bg start"])
+            assert reads == (["on"] if sender != 42 else [])
+            assert [row["text"] for row in panel.calls] == expected
             assert panel.cursor.offset == 62
-            if preempt:
+            if sender == 42:
                 assert not panel.client.edits
                 assert await panel.batch(press, stop) == (False, "en")
-                assert not reads and len(panel.calls) == 1
+                assert not reads and [row["text"] for row in panel.calls] == expected
         finally:
             await panel.close()
 

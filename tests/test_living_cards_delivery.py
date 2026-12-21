@@ -84,6 +84,64 @@ def test_a_card_becomes_one_row_one_frame_and_two_bus_events(tmp_path, wired):
     assert load_card(tmp_path, card["card_id"])["publication_chat_id"] == 1
 
 
+@pytest.mark.parametrize(("first", "other", "newer"), [
+    ("2026-12-20T10:00:00.100Z", "2026-12-20T10:00:00Z", False),
+    ("2026-12-20T10:00:00+00:00", "2026-12-20T10:00:00.1+00:00", True),
+    ("2026-12-20T10:00:00Z", "2026-12-20T11:00:00+01:00", False),
+    ("2026-12-20T10:00:00Z", "2026-12-20T11:00:00+02:00", False),
+    ("2026-12-20T10:00:00Z", "2026-12-20T09:00:01-01:00", True),
+])
+def test_card_publication_keeps_the_later_instant_and_its_room(tmp_path, first, other, newer):
+    from ouroboros.card_store import record_publication
+    from ouroboros.dialogue_retry import pending_key
+
+    card_id = _card(tmp_path)["card_id"]
+    row = {"type": "card", "direction": "out", "chat_id": 1, "ts": first, "card": {"card_id": card_id}}
+    alternate = {**row, "chat_id": 2, "ts": other}
+    left, right = pending_key("chat", row), pending_key("chat", alternate)
+    assert record_publication(tmp_path, card_id, 1, row=row) == left
+    assert record_publication(tmp_path, card_id, 2, row=alternate) == (right if newer else "")
+    current = load_card(tmp_path, card_id)
+    assert (current["publication_chat_id"], current["publication_pending"]) == ((2, right) if newer else (1, left))
+    assert current["publication_rows"] == ({right: alternate} if newer else {left: row})
+    with pytest.raises(ValueError, match="own chat"):
+        record_publication(tmp_path, card_id, 2, row=row)
+    with pytest.raises(ValueError, match="dated row"):
+        record_publication(tmp_path, card_id, 2, row={**alternate, "ts": "2026-12-20T12:00:00"})
+    assert load_card(tmp_path, card_id) == current
+
+
+def test_legacy_card_keeps_its_exact_address_when_its_publication_time_is_unknown(tmp_path):
+    from ouroboros.card_store import CARDS_DIR, publication_address, record_publication
+    from ouroboros.utils import update_json_locked
+
+    card_id = _card(tmp_path)["card_id"]
+    # A legacy timestamp can locate its exact row without telling us its time zone for chronological comparison.
+    old = f"row:1@2026-12-20T10:00:00#{'a' * 12}"
+    current = update_json_locked(tmp_path / CARDS_DIR / f"{card_id}.json",
+                                 lambda record: {**record, "publication_chat_id": 1, "publication_address": old})
+    assert publication_address(tmp_path, current, exact=True) == old
+    assert publication_address(tmp_path, {**current, "publication_chat_id": 2}) == ""
+    row = {"type": "card", "direction": "out", "chat_id": 1, "ts": "2026-12-20T10:00:01Z", "card": {"card_id": card_id}}
+    assert not record_publication(tmp_path, card_id, 1, row=row)
+    assert load_card(tmp_path, card_id) == current
+
+
+def test_card_does_not_publish_when_its_source_binding_cannot_be_written(tmp_path, wired, monkeypatch):
+    from supervisor import card_delivery
+
+    ctx, frames, events = wired
+    card = _card(tmp_path)
+
+    def locked(*args, **kwargs):
+        raise TimeoutError("card sidecar is busy")
+
+    monkeypatch.setattr(card_delivery, "record_publication", locked)
+    ok, reason = card_delivery.send_card(ctx.bridge, card, 1, task_id="task-1", interactive=True)
+    assert not ok and "sidecar is busy" in reason
+    assert _rows(tmp_path) == [] and frames == [] and events == []
+
+
 def test_a_cards_row_names_no_author_whatever_its_frame_carries(tmp_path, wired):
     """A card is the host's interactive record, shown again and replaced across attempts: its row names no author,
     even when its frame carries an attempt (a carrier's ``task_attempt``, a stray ``reply_attempt``)."""

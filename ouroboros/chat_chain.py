@@ -236,6 +236,52 @@ def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optio
     return None, {"status": "row_missing"}
 
 
+def resolve_history_row(root, address, *, strict_transient=False):
+    """Resolve one physical row across chat and progress, independently of room visibility.
+
+    A readable match survives the other stream's import or failure. Only two complete readable
+    misses prove absence. A short ambiguous address stays ambiguous, even across streams; a
+    full digest can stop on a match because a second match would name the same source. A
+    same-time different row beside unreadable lines proves nothing here, though generic
+    ``resolve_row`` callers keep that ``row_mismatch`` and its candidates. With
+    ``strict_transient``, a busy read with no matching row or proven ambiguity stays retryable.
+    """
+    matches, states = {}, set()
+    busy = None
+    for stream in ("chat", "progress"):
+        try:
+            row, resolution = resolve_row(root, address, stream=stream)
+            status = resolution["status"]
+            if row is not None:
+                digest = resolution["address"]["row_sha256"]
+                match = row, {**resolution, "source": stream}
+                if isinstance(address, str) and address.endswith("#" + digest):
+                    return match
+                matches.setdefault(digest, match)
+            elif status == "row_mismatch" and dp.skipped_between(root, stream):
+                states.add("row_unreadable")
+            else:
+                states.add(status)
+        except ds.StoreMigrating:
+            states.add("importing")
+        except ds.StoreBusy as exc:
+            busy = exc
+            states.add("row_unreadable")
+        except (OSError, ds.StoreError):
+            states.add("row_unreadable")
+    if len(matches) > 1 or "row_ambiguous" in states:
+        return None, {"state": "ambiguous"}
+    if matches:
+        return next(iter(matches.values()))
+    if strict_transient and busy is not None:
+        raise busy
+    if "row_unreadable" in states:
+        raise ds.StoreError("Dialogue history source unavailable")
+    if "importing" in states:
+        raise ds.StoreMigrating("Dialogue history is still importing")
+    return None, {"state": "absent"}
+
+
 def rows_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat") -> Dict[str, Dict[str, Any]]:
     """``resolve_row``'s row for each address, keyed by its ``row_sha256`` (as given, or as normalized from
     the text form); the hinted ones are read together (by SQL coordinate, or by legacy ``(gen, line)``)

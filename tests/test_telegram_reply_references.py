@@ -158,11 +158,15 @@ def _receive(b, message, *, update_id=70):
     ("message", "", "task:work-1"),
 ])
 def test_reply_to_mirrored_work_goes_through_normal_ingress_as_reference(bridge, monkeypatch, kind, address, expected):
+    from supervisor import message_bus
+
     b = bridge
     event = {"text": "Explanation " * 1000, "task_id": "work-1", "chat_id": 1,
              "kind": kind, "row_address": address}
     asyncio.run(b.plugin._make_outbound(b.api)(event))
     assert len(b.calls) > 1
+    monkeypatch.setattr(message_bus, "accepted_chat_message",
+                        lambda *_args: pytest.fail("an immutable mirror needs no bridge-side read of prior acceptance"))
     posts = _host_posts(b, monkeypatch)
     _receive(b, _owner(reply=101))  # the FIRST chunk, not the last one
     path, payload = posts[0]
@@ -266,6 +270,91 @@ def test_every_mirrored_media_surface_retains_reference_and_native_reply(bridge,
     assert len(b.calls) == 1 and b.calls[0][1]["reply_to_message_id"] == 10
     assert _state(b.plugin)._reply_reference(b.api, "", 42, 101) == "host-media-row"
     assert b.api.logs == []
+
+
+_PENDING_ROW = "pending:chat:1@2026-01-01T00:00:00Z#" + "a" * 64
+
+
+@pytest.mark.parametrize(("surface", "extra", "methods"), [
+    ("photo", {"image_base64": "eA==", "caption": "a " * 700, "message_origin": {"label": "Example work"}},
+     ["sendMessage", "sendPhoto"]),
+    ("video", {"video_base64": "eA=="}, ["sendVideo"]),
+    ("document", {"file_base64": "eA==", "filename": "notes.txt"}, ["sendDocument"]),
+    ("links", {"title": "Source", "actions": [{"label": "Example", "url": "https://example.com"}]},
+     ["sendMessage"]),
+])
+def test_confirmed_media_parts_use_the_same_pending_original(bridge, monkeypatch, surface, extra, methods):
+    from ouroboros import dialogue_retry
+    from ouroboros.chat_chain import parse_address, row_address
+
+    b = bridge
+    row = {"chat_id": 1, "ts": "2026-01-01T00:00:00Z", "direction": "out", "text": "Original"}
+    reads = []
+
+    def resolved(root, key):
+        reads.append((root, key))
+        return SimpleNamespace(row=row)
+
+    monkeypatch.setattr(dialogue_retry, "resolve_pending", resolved, raising=False)
+    event = {"chat_id": 1, "pending_row": _PENDING_ROW, "task_id": "work-1", **extra}
+    asyncio.run(getattr(b.plugin, "_make_" + surface)(b.api)(event))
+    assert [method for method, _ in b.calls] == methods and reads == []
+    b.plugin, _ = _load_skill()
+    posts = _host_posts(b, monkeypatch)
+    for mid in range(101, 101 + len(methods)):
+        _receive(b, _owner(mid + 20, reply=mid))
+    assert [parse_address(p["reply_to"]) for _, p in posts] == [row_address(row)] * len(methods)
+    assert reads == [(b.api.state_dir / "data", _PENDING_ROW)] * len(methods)
+    assert [method for method, _ in b.calls] == methods  # one copy per confirmed part, no resend
+
+
+def test_pending_reference_survives_retry_without_recording_an_unknown_part(bridge, monkeypatch):
+    from importlib import import_module
+    from unittest.mock import AsyncMock
+
+    b = bridge
+    module = import_module(b.plugin.__package__ + ".lib.telegram_outbox")
+    outbox = module.Outbox(b.api)
+    monkeypatch.setattr(outbox, "_save", AsyncMock(return_value=True))
+    handle = b.plugin._make_outbound(b.api)
+    event = {"text": "x" * 5000, "markdown": False, "chat_id": 1, "pending_row": _PENDING_ROW, "task_id": "work-1"}
+    b.replies.extend([(200, {"ok": True, "result": {"message_id": 51}}), httpx.ReadTimeout("lost answer")])
+
+    async def run():
+        record = {"parts": []}
+        for _ in range(2):
+            token = b.transport.OUTBOUND_JOURNAL.set(module._Operation(outbox, "outbound", event, record))
+            try:
+                await handle(event)
+            finally:
+                b.transport.OUTBOUND_JOURNAL.reset(token)
+        assert [part["state"] for part in record["parts"]] == ["confirmed", "unknown"]
+
+    asyncio.run(run())
+    refs = _state(b.plugin)._message_refs(b.api, "")
+    assert set(refs) == {"42:51"} and refs["42:51"]["pending_row"] == _PENDING_ROW
+    assert [method for method, _ in b.calls] == ["sendMessage", "sendMessage"]
+
+
+@pytest.mark.parametrize(("published", "found"), [(1, None), (1, "unreadable"), (1, 2), (0, 0), (-1, -1)])
+def test_pending_original_unavailable_does_not_route_to_work(bridge, monkeypatch, published, found):
+    from ouroboros import dialogue_retry, store
+
+    b = bridge
+
+    def resolved(_root, _key):
+        if found == "unreadable":
+            raise store.StoreLost("synthetic unreadable source")
+        return None if found is None else SimpleNamespace(row={"chat_id": found, "text": "Other room"})
+
+    monkeypatch.setattr(dialogue_retry, "resolve_pending", resolved, raising=False)
+    asyncio.run(b.plugin._make_outbound(b.api)({"text": "Published copy", "chat_id": published,
+                                                "pending_row": _PENDING_ROW, "task_id": "work-1"}))
+    posts = _host_posts(b, monkeypatch)
+    _receive(b, _owner(reply=101))
+    [(path, payload)] = posts
+    assert path == "/chat/inject" and payload["chat_id"] == 42 and "reply_to" not in payload
+    assert "owner_message_id" not in payload["transport"] and len(b.calls) == 1
 
 
 def _quiet(b, **settings):
@@ -769,6 +858,8 @@ def test_a_reply_to_a_card_only_the_card_index_still_names_reaches_its_helper(br
 
 def test_panic_names_what_the_map_holds_and_never_waits_on_the_store(bridge, monkeypatch):
     """Panic's own door keeps its reading: a Reply on it is what this bot's map names, read without the store."""
+    from ouroboros import dialogue_retry
+
     b = bridge
     state = _state(b.plugin)
     state._remember_message(b.api, "", 42, 10, {"direction": "in", "chat_id": 42, "kind": "message",
@@ -777,6 +868,12 @@ def test_panic_names_what_the_map_holds_and_never_waits_on_the_store(bridge, mon
                         lambda *_args, **_kwargs: pytest.fail("Panic reads no accepted row"))
     panic = {"message_id": 11, "text": "/panic", "chat": {"id": 42}, "from": {"id": 42},
              "reply_to_message": {"message_id": 10, "from": {"id": 42}}}
+    assert state._owner_ingress_fields(b.api, "", 42, panic, 5) == {"client_message_id": "tg:42:11"}
+    state._remember_message(b.api, "", 42, 101, {"chat_id": 1, "kind": "message", "task_id": "work-1",
+                                                 "pending_row": _PENDING_ROW})
+    monkeypatch.setattr(dialogue_retry, "resolve_pending", lambda *_args: pytest.fail("Panic resolves no pending row"),
+                        raising=False)
+    panic["reply_to_message"] = {"message_id": 101, "from": {"id": 123, "is_bot": True}}
     assert state._owner_ingress_fields(b.api, "", 42, panic, 5) == {"client_message_id": "tg:42:11"}
 
 
@@ -1403,6 +1500,656 @@ def test_a_reply_to_ordinary_words_stays_this_chats_turn_with_its_usual_quote(ow
     send_with_budget(42, "On Windows too.", task_id="next-turn")
     method, form, _mid = chain.calls[-1]
     assert method == "sendMessage" and "reply_to_message_id" not in form  # his latest message: answered unquoted
+
+
+def _mirror_pending(chain, room, *, stream="chat", task="project-root", physical_chat=42, kind="", shown=(), child=False,
+                    transport=None):
+    from ouroboros import dialogue_retry
+
+    row = {"ts": "2026-01-01T00:00:00Z", "chat_id": room, "task_id": task,
+           "direction": "out", "text": "Delayed note", "role": "assistant"}
+    if kind:
+        row["type"] = kind
+    if stream == "progress":
+        row.update(is_progress=True, type="send_message", content=row["text"])
+        chain.plugin.merge_settings(chain.api.state_dir, {"TELEGRAM_MIRROR_PROGRESS": "on"})
+    frame = {**row, "pending_row": dialogue_retry.pending_key(stream, row),
+             "transport": {**_ROOT_ADDRESS, "conversation_id": str(physical_chat)} if transport is None else transport}
+    if kind:
+        frame["system_type"] = kind
+    if shown:
+        frame["also_rooms"] = list(shown)
+    if child:
+        frame["delegation_role"] = "subagent"
+    assert frame["pending_row"]
+    asyncio.run(chain.plugin._make_outbound(chain.api)(frame))
+    method, _form, target = chain.calls[-1]
+    assert method == "sendMessage" and target
+    return row, target
+
+
+@pytest.mark.parametrize("stream", ["chat", "progress"])
+def test_native_reply_joins_only_the_saved_original_and_keeps_earlier_acceptance(owner_bot, monkeypatch, stream):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+
+    chain = owner_bot
+    room = chain.project["chat_id"]
+    row, target = _mirror_pending(chain, room, stream=stream)
+    before = chain.says(60, "Before the original was saved", reply=target)
+    assert before["reply_to"]["address"] == "task:project-root"
+    assert before["reply_to"]["telegram_room_chat_id"] == room
+    [(args, _kwargs)], _source = _dispatch(chain, before, monkeypatch)
+    assert args[0] == room, "the fallback opens a fresh Project turn"
+    dialogue_store.append(chain.data, stream, {**row, "text": "Another row at the very same time"}, idempotent=True)
+    dialogue_store.append(chain.data, stream, row, idempotent=True)
+    assert chain.says(60, "Before the original was saved", reply=target) == before
+    assert len([msg for msg in chain.queued if msg["client_message_id"] == before["client_message_id"]]) == 1
+
+    after = chain.says(61, "After it was saved", reply=target)
+    ref = after["reply_to"]
+    assert ref["address"] == format_address(row_address(row)) and ref["snippet"] == row["text"]
+    assert ref["telegram_room_chat_id"] == room
+    [(args, _kwargs)], _source = _dispatch(chain, after, monkeypatch)
+    assert args[0] == room and len(chain.calls) == 1
+
+
+@pytest.mark.parametrize("owner_bot", ["all"], indirect=True)
+def test_pending_zero_room_progress_follows_only_a_proven_project(owner_bot, monkeypatch):
+    from ouroboros import dialogue_store, projects_registry
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.task_results import write_task_result
+
+    chain, task = owner_bot, "headless-export"
+    room = chain.project["chat_id"]
+    write_task_result(chain.data, task, "running", chat_id=0, root_task_id=task)
+    row, target = _mirror_pending(chain, 0, stream="progress", task=task, transport={})
+    hidden = chain.says(60, "Before placement", reply=target)
+    assert hidden is not None and not hidden.get("reply_to")
+
+    projects_registry.bind_task_to_project(chain.data, task, chain.project["id"], origin={"absent": "system"})
+    earlier = chain.says(61, "Before the note was saved", reply=target)
+    assert earlier["reply_to"]["address"] == f"task:{task}"
+    assert earlier["reply_to"]["telegram_room_chat_id"] == room
+
+    dialogue_store.append(chain.data, "progress", {**row, "text": "A different same-time note"}, idempotent=True)
+    saved = dialogue_store.append(chain.data, "progress", row, idempotent=True).row
+    assert chain.says(61, "Before the note was saved", reply=target) == earlier
+    assert chain.says(60, "Before placement", reply=target) == hidden
+    later = chain.says(62, "After the note was saved", reply=target)
+    assert later["reply_to"]["address"] == format_address(row_address(saved))
+    assert later["reply_to"]["snippet"] == "Delayed note"
+    assert later["reply_to"]["telegram_room_chat_id"] == room
+    assert later["transport"]["reply_project_chat_id"] == room
+    turns, _source = _dispatch(chain, earlier, monkeypatch, also=(later,))
+    assert [args[0] for args, _kwargs in turns] == [room, room]
+    projects_registry.begin_project_deletion(chain.data, chain.project["id"])
+    projects_registry.complete_project_deletion(chain.data, chain.project["id"])
+    assert chain.says(63, "After retirement", reply=target) is None
+    assert chain.calls[-1][1]["reply_to_message_id"] == 63
+
+
+@pytest.mark.parametrize("owner_bot", ["all"], indirect=True)
+@pytest.mark.parametrize("source", ["connector", "named-connector", "transport-only", "active", "retired", "unreadable"])
+def test_pending_high_connector_conversation_requires_a_proven_nonproject_room(owner_bot, monkeypatch, source):
+    """The real granted inject, command handler and mirror keep provenance even when the write waits."""
+    import server
+    from starlette.testclient import TestClient
+
+    from ouroboros import dialogue_retry, project_admission, projects_registry
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.gateway.host_service import create_host_service_app
+    from supervisor import message_bus, state
+    from tests._dialogue import pin_retry_store
+    from tests._host_service_shared import _seed_token
+
+    chain = owner_bot
+    room = chain.project["chat_id"] if source in ("active", "retired") else 1234
+    if source == "transport-only":
+        chain.bus.enqueue_local_message("/status", chat_id=room, user_id=7, source="skill:test-connector",
+                                       transport={"kind": "messenger", "conversation_id": str(room)})
+    else:
+        _seed_token(chain.data, skill="test-connector", permissions=["inject_chat"])
+        app = create_host_service_app(chain.data, bridge_getter=lambda: chain.bus)
+        payload = {"text": "/status", "chat_id": room, "user_id": 7}  # no optional transport
+        if source == "named-connector":
+            payload["client_message_id"] = "test-command"
+        with TestClient(app) as client:
+            response = client.post("/chat/inject", headers={"X-Skill-Token": "token"}, json=payload)
+        assert response.status_code == 202
+
+    monkeypatch.setattr(server.display_projections, "record_owner_activity", lambda *_a, **_k: None)
+    monkeypatch.setattr(state, "status_text", lambda *_a: "Status from another chat")
+    monkeypatch.setattr(message_bus, "_BRIDGE", chain.bus)
+
+    def hold_reply(*args, **kwargs):
+        with pin_retry_store(chain.data, writer=True):
+            message_bus.send_with_budget(*args, **kwargs)
+
+    ctx = SimpleNamespace(load_state=lambda: {"owner_id": 42, "owner_external_id": 7, "owner_external_chat_id": room},
+                          send_with_budget=hold_reply, WORKERS={}, PENDING=[], RUNNING={})
+    [update] = chain.bus.get_updates(0, timeout=0)
+    try:
+        server._handle_bridge_update_batch(chain.bus, [update], 0, ctx, [0])
+        [event] = [item for _, item in chain.events if item.get("system_type") == "command_reply"]
+        key = event["pending_row"]
+        assert "row_address" not in event and dialogue_retry.resolve_pending(chain.data, key) is None
+        assert event["transport"] == ({"kind": "messenger", "conversation_id": str(room)} if source == "transport-only" else {})
+        [(method, form, target)] = chain.calls
+        assert (method, form["chat_id"]) == ("sendMessage", "42")
+        if source == "retired":
+            projects_registry.begin_project_deletion(chain.data, chain.project["id"])
+            projects_registry.complete_project_deletion(chain.data, chain.project["id"])
+
+        with monkeypatch.context() as fault:
+            if source == "unreadable":
+                def unavailable(*_args, **_kwargs):
+                    raise OSError("synthetic unreadable registry")
+
+                fault.setattr(project_admission, "reserved_project_for_chat", unavailable)
+            before = chain.says(60, "Read that command reply", reply=target)
+    finally:
+        dialogue_retry.drain()
+
+    if source not in ("connector", "named-connector"):
+        assert before is None
+        assert chain.calls[-1][1]["reply_to_message_id"] == 60
+        return
+
+    assert before is not None and before["chat_id"] == 42 and not before.get("reply_to")
+    assert "reply_project_chat_id" not in before["transport"]
+    saved = dialogue_retry.resolve_pending(chain.data, key).row
+    assert saved["source"] == "skill:test-connector" and saved["type"] == "command_reply"
+    assert chain.says(60, "Read that command reply", reply=target) == before
+    after = chain.says(61, "Read the saved reply", reply=target)
+    assert after["chat_id"] == 42 and after["reply_to"]["telegram_room_chat_id"] == 0
+    assert after["reply_to"]["address"] == format_address(row_address(saved))
+    assert (after["reply_to"]["role"], after["reply_to"]["snippet"]) == ("system", "Status from another chat")
+    assert "reply_project_chat_id" not in after["transport"] and len(chain.calls) == 1
+
+
+@pytest.mark.parametrize("case", ["wrong_project", "missing_work"])
+def test_pending_project_room_is_a_refusal_guard_not_a_routing_address(owner_bot, monkeypatch, case):
+    from ouroboros import projects_registry as pr
+
+    chain = owner_bot
+    room = chain.project["chat_id"]
+    if case == "wrong_project":
+        from ouroboros.task_results import write_task_result
+
+        other = pr.create_project(chain.data, "another-room")
+        task = "other-work"
+        write_task_result(chain.data, task, "running", root_task_id=task, chat_id=1)
+        pr.bind_task_to_project(chain.data, task, other["id"], origin={"absent": "system"})
+    else:
+        task = "missing-work"
+    _row, target = _mirror_pending(chain, room, task=task)
+    result = chain.says(60, "Read the earlier note", reply=target)
+    assert result["reply_to"]["address"] == f"task:{task}"
+    assert result["reply_to"]["telegram_room_chat_id"] is None
+    started, _source = _dispatch(chain, result, monkeypatch)
+    assert not started, "neither Main nor a different live Project may receive the turn"
+    method, form, _mid = chain.calls[-1]
+    assert (method, form["reply_to_message_id"], form["text"]) == (
+        "sendMessage", 60, "Not started: the message or card you replied to is unavailable")
+
+
+@pytest.mark.parametrize("project_source", [True, False], ids=["project", "physical-telegram-chat"])
+def test_pending_reply_with_colliding_chat_ids_uses_the_producers_actual_origin(owner_bot, project_source):
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.task_results import write_task_result
+    from supervisor import message_bus
+
+    chain = owner_bot
+    room = chain.project["chat_id"]
+    chain.plugin.merge_settings(chain.api.state_dir, {"TELEGRAM_CHAT_ID": str(room)})
+    transport = {"kind": "telegram", "bot_id": "123", "conversation_id": str(room)}
+    opening, _ = message_bus.accept_local_message(
+        chain.receiver, chain.data, "A message in the physical Telegram chat", chat_id=room, user_id=room,
+        client_message_id=f"tg:123:{room}:51", transport=transport, source="skill:telegram")
+    origin = build_owner_message_ref(chat_id=room, client_message_id=opening["client_message_id"],
+                                     text=opening["text"], ts=opening["ts"])
+    write_task_result(chain.data, "physical-turn", "running", chat_id=room, origin_message_ref=origin)
+    _row, target = _mirror_pending(chain, room, task="project-root" if project_source else "physical-turn",
+                                   physical_chat=room)
+    _receive(chain, _owner(60, "Read the earlier note", chat=room, reply=target))
+    reply = chain.accepted[-1].get("reply_to")
+    if project_source:
+        assert reply["address"] == "task:project-root" and reply["telegram_room_chat_id"] == room
+    else:
+        assert reply["address"] == "task:physical-turn" and reply["telegram_room_chat_id"] == 0
+        # The physical chat number was no proof of a Project; a binding to that same number is.
+        from ouroboros import projects_registry as pr
+
+        pr.bind_task_to_project(chain.data, "physical-turn", chain.project["id"], origin={"absent": "system"})
+        _receive(chain, _owner(60, "Read the earlier note", chat=room, reply=target))
+        assert chain.accepted[-1]["reply_to"] == reply
+        _receive(chain, _owner(61, "Read the current note", chat=room, reply=target))
+        assert chain.accepted[-1]["reply_to"]["telegram_room_chat_id"] == room
+
+
+@pytest.mark.parametrize("kind, written, situation", [
+    ("main_notice", 1, "active"), ("relay_reply", 42, "active"),
+    ("main_notice", 1, "moved"), ("main_notice", 42, "moved"),
+    ("main_notice", 1, "retired"),
+    ("main_notice", 1, "other-appearance"),
+    ("task_not_started", 1, "non-work-receipt"),
+])
+def test_pending_project_speech_mirrored_to_main_or_telegram_uses_its_proven_work(owner_bot, monkeypatch,
+                                                                              kind, written, situation):
+    from ouroboros import projects_registry as pr
+    from ouroboros.task_results import write_task_result
+
+    chain = owner_bot
+    room, task = chain.project["chat_id"], "project-root"
+    shown = () if situation == "moved" else (room,)
+    if situation == "other-appearance":
+        shown = (pr.create_project(chain.data, "other-room")["chat_id"],)
+    if situation == "moved":
+        task = "moved-work"
+        write_task_result(chain.data, task, "running", chat_id=written, origin_message_ref=chain.origin)
+    _row, target = _mirror_pending(chain, written, kind=kind, shown=shown, task=task)
+    assert chain.state._message_ref(chain.api, "123", 42, target).get("also_rooms", []) == list(shown)
+    if situation == "moved":
+        pr.bind_task_to_project(chain.data, task, chain.project["id"], origin={"absent": "system"})
+    elif situation == "retired":
+        pr.begin_project_deletion(chain.data, chain.project["id"])
+        pr.complete_project_deletion(chain.data, chain.project["id"])
+    row = chain.says(60, "About that note", reply=target)
+    if situation in ("retired", "other-appearance"):
+        assert row is None
+        method, form, _mid = chain.calls[-1]
+        assert (method, form["reply_to_message_id"], form["text"]) == (
+            "sendMessage", 60, "Not started: the message or card you replied to is unavailable")
+    elif situation == "non-work-receipt":
+        assert row is not None and not row.get("reply_to")
+    else:
+        assert row["reply_to"]["address"] == f"task:{task}" and row["reply_to"]["telegram_room_chat_id"] == room
+        [(args, _kwargs)], _source = _dispatch(chain, row, monkeypatch)
+        assert args[0] == room
+
+
+@pytest.mark.parametrize("card_index", ["present", "retained", "absent"])
+def test_reply_to_a_held_helper_notice_uses_the_card_or_the_owner_message(owner_bot, monkeypatch, card_index):
+    chain = owner_bot
+    room = chain.project["chat_id"]
+    if card_index == "present":
+        quoted = _helper_card(chain, "scheduled", "Scheduled helper: check the tables")
+    elif card_index == "retained":  # an old copy in the reply map; its helper attribution comes from the host
+        quoted = 90
+        chain.state._remember_message(chain.api, "123", 42, quoted, {"kind": "work_card", "task_id": "helper"})
+    else:
+        quoted = 60
+    _row, target = _mirror_pending(chain, room, task="helper", kind="proactive_message", child=card_index != "retained")
+    row = chain.says(60, "Which tables?", reply=target)
+    assert row["reply_to"]["address"] == "task:helper" and row["reply_to"]["telegram_room_chat_id"] == room
+    [(args, kwargs)], source = _dispatch(chain, row, monkeypatch)
+    assert args[0] == room
+    [(method, form, _mid)] = _answer(chain, "held-helper-reply", source, "The orders tables.",
+                                    metadata=kwargs["task_metadata"])
+    assert (method, form["reply_to_message_id"], form["allow_sending_without_reply"]) == ("sendMessage", quoted, False)
+
+
+@pytest.mark.parametrize("case", ["retired", "missing_room", "no_producer", "registry_unreadable"])
+def test_pending_project_reply_without_a_provable_target_refuses_before_inject(owner_bot, monkeypatch, case):
+    from ouroboros import project_admission, projects_registry as pr
+
+    chain = owner_bot
+    room = chain.project["chat_id"] + int(case == "missing_room")
+    _row, target = _mirror_pending(chain, room, task="" if case == "no_producer" else "project-root")
+    if case == "retired":
+        pr.begin_project_deletion(chain.data, chain.project["id"])
+        pr.complete_project_deletion(chain.data, chain.project["id"])
+    if case == "registry_unreadable":
+        def unreadable(*_args, **_kwargs):
+            raise OSError("synthetic unavailable registry")
+
+        monkeypatch.setattr(project_admission, "reserved_project_for_chat", unreadable)
+    assert chain.says(60, "Read the earlier note", reply=target) is None
+    method, form, _mid = chain.calls[-1]
+    assert len(chain.calls) == 2 and (method, form["reply_to_message_id"], form["text"]) == (
+        "sendMessage", 60, "Not started: the message or card you replied to is unavailable")
+
+
+async def _deliver_reply_batch(chain, cursor_path, *updates, on_group=None, mode="full_access"):
+    plugin = chain.plugin
+    client = plugin._telegram_client(chain.api)
+    cursor = plugin.PollCursor(cursor_path, "https://api.telegram.org", client.bot_id)
+    binding = plugin.binding_for(chain.api)
+    deferred, _lang = await plugin.handle_poll_batch(
+        chain.api, client, updates, cursor, binding, client.generation, "42", 20, mode, "en",
+        authorize=plugin._authorized_owner, is_panic=plugin._panic_update, panic_is_current=plugin._panic_is_current,
+        on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback,
+        starts_work=plugin._starts_owner_work, on_group=on_group,
+    )
+    return deferred, cursor
+
+
+@pytest.mark.parametrize("fault", ["acceptance-busy", "route-busy", "route-migrating", "source-busy", "source-migrating"])
+def test_deferred_reply_keeps_its_observed_silent_source_and_anchor(owner_bot, monkeypatch, fault):
+    from threading import get_ident
+
+    from ouroboros import dialogue_retry, dialogue_store, project_admission, store
+    from ouroboros.chat_chain import format_address, row_address
+    from supervisor import message_bus
+
+    chain = owner_bot
+    room = chain.project["chat_id"]
+    anchor = _helper_card(chain, "scheduled", "Prepare the report")
+    mirror = _quiet(chain)
+    row, target = _mirror_pending(chain, room, stream="progress", task="helper", child=True)
+    accepted_chat_message, calls = message_bus.accepted_chat_message, []
+    loop_thread = get_ident()
+
+    def accepted(*args):
+        calls.append(get_ident())
+        assert calls[-1] != loop_thread, "an archive lookup must not occupy the extension loop"
+        if len(calls) == 1 and fault == "acceptance-busy":
+            raise store.StoreBusy("synthetic acceptance lookup", reason="contention")
+        return accepted_chat_message(*args)
+
+    def transient(*_args):
+        if fault.endswith("-busy"):
+            raise store.StoreBusy("synthetic read", reason="contention")
+        raise store.StoreMigrating("synthetic import")
+
+    monkeypatch.setattr(message_bus, "accepted_chat_message", accepted)
+    update = {"update_id": 60, "message": {**_owner(60, "Read the earlier note", reply=target), "date": 2_000_000_000}}
+    path = chain.api.state_dir / "reply_test_cursor.json"  # restart with no prior Telegram cursor
+    before, sent = len(chain.accepted), len(chain.calls)
+    with monkeypatch.context() as fault_here:
+        if fault.startswith("route-"):
+            fault_here.setattr(project_admission, "reserved_project_for_chat", transient)
+        elif fault.startswith("source-"):
+            fault_here.setattr(dialogue_retry, "resolve_pending", transient)
+        deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, update))
+    assert deferred and cursor.offset == 0
+    saved = cursor.held_target(update)
+    assert saved["pending_source"]["pending_row"] == dialogue_retry.pending_key("progress", row)
+    assert saved["card_message_id"] == anchor
+    assert len(chain.accepted) == before and len(chain.calls) == sent, "a busy read sends neither a turn nor a refusal"
+
+    dialogue_store.append(chain.data, "progress", row, idempotent=True)
+    edited = {**row, "text": "A later note", "content": "A later note"}
+    dialogue_store.append(chain.data, "progress", edited, idempotent=True)
+    replacement = format_address(row_address(edited))
+    asyncio.run(mirror({**edited, "row_address": replacement, "transport": _ROOT_ADDRESS, "delegation_role": "subagent"}))
+    assert chain.calls[-1][0] == "editMessageText" and chain.calls[-1][2] == target
+    assert chain.state._message_ref(chain.api, "123", 42, target)["row_address"] == replacement
+    new_anchor = _helper_card(chain, "running", "Writing the report", fail_edit=True)
+    assert new_anchor and new_anchor != anchor
+
+    sent = len(chain.calls)
+    deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, update))
+    assert not deferred and cursor.offset == 61 and cursor.held_target(update) is None and len(calls) == 2
+    assert len(chain.accepted) == before + 1
+    result = chain.accepted[-1]
+    assert result["reply_to"]["address"] == format_address(row_address(row))
+    assert result["reply_to"]["snippet"] == row["text"]
+    assert result["transport"]["reply_card_message_id"] == anchor
+    assert len([msg for msg in chain.queued if msg["client_message_id"] == "tg:123:42:60"]) == 1
+    assert len(chain.calls) == sent
+    fresh = chain.says(61, "Read the later note", reply=target)
+    assert fresh["reply_to"]["address"] == replacement and fresh["transport"]["reply_card_message_id"] == new_anchor
+
+
+@pytest.mark.parametrize("saved_original", [False, True], ids=["task-reference", "row-reference"])
+def test_first_replay_after_silent_edit_keeps_the_accepted_reply_without_a_cursor(owner_bot, monkeypatch, saved_original):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+
+    chain = owner_bot
+    anchor = _helper_card(chain, "scheduled", "Prepare the report")
+    mirror = _quiet(chain)
+    room = chain.project["chat_id"]
+    row, target = _mirror_pending(chain, room, stream="progress", task="helper", child=True)
+    if saved_original:
+        dialogue_store.append(chain.data, "progress", row, idempotent=True)
+    path = chain.api.state_dir / "reply_test_cursor.json"
+    update = {"update_id": 60, "message": _owner(60, "Read the earlier note", reply=target)}
+    inject, submissions = chain.plugin._inject, []
+
+    class InterruptedBeforeCursor(BaseException):
+        pass
+
+    async def observe_post(api, payload):
+        submissions.append(payload)
+        await inject(api, payload)  # the host's write wins before the Telegram poller can record its cursor
+        if len(submissions) == 1:
+            raise InterruptedBeforeCursor()
+
+    monkeypatch.setattr(chain.plugin, "_inject", observe_post)
+    with pytest.raises(InterruptedBeforeCursor):
+        asyncio.run(_deliver_reply_batch(chain, path, update))
+    first = chain.accepted[-1]
+    assert first["reply_to"]["address"] == (format_address(row_address(row)) if saved_original else "task:helper")
+    assert first["reply_to"]["telegram_room_chat_id"] == room
+
+    edited = {**row, "text": "A later note", "content": "A later note"}
+    dialogue_store.append(chain.data, "progress", edited, idempotent=True)
+    replacement = format_address(row_address(edited))
+    asyncio.run(mirror({**edited, "row_address": replacement, "transport": _ROOT_ADDRESS, "delegation_role": "subagent"}))
+    assert chain.calls[-1][0] == "editMessageText" and chain.calls[-1][2] == target
+    assert chain.state._message_ref(chain.api, "123", 42, target)["row_address"] == replacement
+    new_anchor = _helper_card(chain, "running", "Writing the report", fail_edit=True)
+    assert new_anchor and new_anchor != anchor and not path.exists()
+
+    sent = len(chain.calls)
+    deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, update))  # first replay sees B already saved
+    assert not deferred and cursor.offset == 61 and len(chain.calls) == sent
+    assert chain.accepted[-1] == first and len(submissions) == 2
+    assert submissions[1]["reply_to"] == submissions[0]["reply_to"]
+    assert [post["transport"]["reply_card_message_id"] for post in submissions] == [anchor, anchor]
+    assert len([msg for msg in chain.queued if msg["client_message_id"] == "tg:123:42:60"]) == 1
+    fresh = chain.says(61, "Read the later note", reply=target)
+    assert fresh["reply_to"]["address"] == replacement and fresh["transport"]["reply_card_message_id"] == new_anchor
+
+
+@pytest.mark.parametrize("new_bot", ["123", "456"], ids=["rotate-same-bot", "replace-bot"])
+def test_token_rotation_after_resolving_the_only_update_keeps_its_reply_only_for_the_same_bot(
+        owner_bot, monkeypatch, new_bot):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+
+    chain = owner_bot
+    plugin = chain.plugin
+    anchor = _helper_card(chain, "scheduled", "Prepare the report")
+    mirror = _quiet(chain)
+    row, target = _mirror_pending(chain, chain.project["chat_id"], stream="progress", task="helper", child=True)
+    dialogue_store.append(chain.data, "progress", row, idempotent=True)
+    original = format_address(row_address(row))
+    path = chain.api.state_dir / "reply_test_cursor.json"
+    update = {"update_id": 60, "message": _owner(60, "Read the earlier note", reply=target)}
+    read_target, binding = plugin._reply_target, plugin.binding_for(chain.api)
+
+    def read_and_rotate(*args, **kwargs):
+        selected = read_target(*args, **kwargs)
+        monkeypatch.setattr(chain.api, "get_settings", lambda _keys: {"TELEGRAM_BOT_TOKEN": f"{new_bot}:rotated-test"})
+        assert binding.read_now(chain.api)
+        return selected
+
+    before, sent = len(chain.accepted), len(chain.calls)
+    with monkeypatch.context() as fault:
+        fault.setattr(plugin, "_reply_target", read_and_rotate)
+        deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, update))
+    assert deferred and cursor.offset == 0 and path.exists()
+    assert len(chain.accepted) == before and len(chain.calls) == sent
+    held = cursor.held_target(update)
+    assert held["address"].startswith(original) and held["card_message_id"] == anchor
+
+    edited = {**row, "text": "A later note", "content": "A later note"}
+    dialogue_store.append(chain.data, "progress", edited, idempotent=True)
+    replacement = format_address(row_address(edited))
+    if new_bot == "123":
+        asyncio.run(mirror({**edited, "row_address": replacement, "transport": _ROOT_ADDRESS, "delegation_role": "subagent"}))
+        assert chain.calls[-1][0] == "editMessageText" and chain.calls[-1][2] == target
+    else:
+        # A different bot can reuse the same Telegram message number, with its own source and no old anchor.
+        chain.state._remember_message(chain.api, new_bot, 42, target, {"row_address": replacement, "progress": True})
+    restored = plugin.PollCursor(path, cursor.base, new_bot)
+    assert restored.held_target(update) == (held if new_bot == "123" else None)
+    deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, update))
+    assert not deferred and cursor.offset == 61 and cursor.held_target(update) is None
+    assert len(chain.accepted) == before + 1
+    result = chain.accepted[-1]
+    assert result["client_message_id"] == f"tg:{new_bot}:42:60"
+    assert result["reply_to"]["address"] == (original if new_bot == "123" else replacement)
+    assert result["transport"].get("reply_card_message_id") == (anchor if new_bot == "123" else None)
+
+
+@pytest.mark.parametrize("known_work", [False, True])
+def test_mirror_all_small_written_room_is_not_a_project_constraint(owner_bot, known_work):
+    from ouroboros.dialogue_retry import pending_key
+    from ouroboros.task_results import write_task_result
+
+    chain = owner_bot
+    chain.plugin.merge_settings(chain.api.state_dir, {"TELEGRAM_MIRROR_MODE": "all"})
+    task = "local-small-room-work" if known_work else "unproved-work"
+    if known_work:
+        write_task_result(chain.data, task, "running", chat_id=23)
+    row = {"ts": "2026-01-01T00:00:00Z", "chat_id": 23, "task_id": task, "direction": "system",
+           "type": "command_reply", "text": "Status from another chat", "role": "system"}
+    asyncio.run(chain.plugin._make_outbound(chain.api)({**row, "pending_row": pending_key("chat", row)}))
+    [(method, form, target)] = chain.calls
+    assert (method, form["chat_id"]) == ("sendMessage", "42")
+    reply = chain.says(61, "Tell me more", reply=target)
+    assert reply is not None and reply["chat_id"] == 42 and len(chain.calls) == 1
+    assert "reply_project_chat_id" not in reply["transport"]
+    if known_work:
+        assert reply["reply_to"]["address"] == f"task:{task}" and reply["reply_to"]["telegram_room_chat_id"] == 0
+    else:
+        assert not reply.get("reply_to")
+
+
+@pytest.mark.parametrize("text, mode, fault, permitted", [
+    ("/status", "safe", "retired", True), ("/bg stop", "full_access", "retired", True),
+    ("/bg stop", "full_access", "busy", True), ("/status", "strict", "retired", False),
+    ("/status", "safe", "source-busy", True), ("/bg stop", "full_access", "source-migrating", True),
+    ("/bg stop", "safe", "retired", False), ("/some_app_command", "full_access", "retired", False),
+])
+def test_global_control_replies_follow_command_mode_without_an_unproved_project(owner_bot, monkeypatch,
+                                                                                 text, mode, fault, permitted):
+    from ouroboros import dialogue_retry, project_admission, projects_registry as pr, store
+
+    chain = owner_bot
+    _row, target = _mirror_pending(chain, chain.project["chat_id"])
+    if fault == "retired":
+        pr.begin_project_deletion(chain.data, chain.project["id"])
+        pr.complete_project_deletion(chain.data, chain.project["id"])
+    elif fault.startswith("source-"):
+        def source_wait(*_args):
+            if fault == "source-busy":
+                raise store.StoreBusy("synthetic source read", reason="contention")
+            raise store.StoreMigrating("synthetic source import")
+
+        monkeypatch.setattr(dialogue_retry, "resolve_pending", source_wait)
+    else:
+        reserve = project_admission.reserved_project_for_chat
+        route_reads = []
+
+        def busy(*args, **kwargs):
+            route_reads.append(True)
+            if len(route_reads) == 1:
+                raise store.StoreBusy("synthetic routing read", reason="contention")
+            return reserve(*args, **kwargs)
+
+        monkeypatch.setattr(project_admission, "reserved_project_for_chat", busy)
+    update = {"update_id": 60, "message": {**_owner(60, text, reply=target), "date": 2_000_000_000}}
+    path = chain.api.state_dir / "reply_test_cursor.json"
+    deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, update, mode=mode))
+    assert not deferred and cursor.offset == 61 and cursor.held_target(update) is None
+    if permitted:
+        assert [row["text"] for row in chain.queued] == ["Plan the export as a project", text]
+        assert len(chain.calls) == 1 and not chain.accepted[-1].get("reply_to")
+        assert "reply_project_chat_id" not in chain.accepted[-1]["transport"]
+        if fault == "busy":
+            assert route_reads
+    else:
+        assert len(chain.queued) == 1 and len(chain.calls) == 2
+        notice = {"strict": "slash_blocked_strict", "safe": "slash_blocked_mode",
+                  "full_access": "reply_target_unavailable"}[mode]
+        # The client sends Telegram HTML, so `/menu` in the notice arrives as <code>/menu</code>.
+        assert chain.calls[-1][1]["text"] == chain.plugin.markdown_to_telegram_html(
+            chain.plugin._LOCALIZED_TEXTS["en"][notice])
+
+
+@pytest.mark.parametrize("hard_exit", [False, True], ids=["cursor-saved", "exit-before-cursor-save"])
+def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_starts(owner_bot, monkeypatch, hard_exit):
+    from supervisor import message_bus
+
+    chain = owner_bot
+    _row, target = _mirror_pending(chain, 1)
+    post, sent, spooled = chain.plugin._inject, [], []
+    path = chain.api.state_dir / "reply_test_cursor.json"
+    when = 2_000_000_000
+    monkeypatch.setattr(chain.plugin, "_POLL_GENERATION_STARTED", when)
+
+    class ImmediateExit(BaseException):
+        pass
+
+    async def inject(api, payload):
+        sent.append(payload["text"])
+        if payload["text"] == "/panic":
+            assert not path.exists(), "Panic runs before any cursor write"
+            assert not spooled and len(chain.calls) == 1, "Panic waits for neither the group writer nor a Bot API reply"
+            if hard_exit:
+                raise ImmediateExit
+        else:
+            await post(api, payload)
+
+    lookup = message_bus.accepted_chat_message
+
+    def accepted(*args):
+        assert sent == ["/panic"]
+        return lookup(*args)
+
+    monkeypatch.setattr(chain.plugin, "_inject", inject)
+    monkeypatch.setattr(message_bus, "accepted_chat_message", accepted)
+    starting_caption = _owner(62, "", reply=target)
+    starting_caption.update(caption="  /BG@fixturebot 1  ", document={"file_id": "unused"})
+    messages = [_owner(59, "/bg start", reply=target), _owner(60, "Read the earlier note", reply=target),
+                _owner(61, "/bg on"), starting_caption, _owner(63, "/evolve on"), _owner(64, "/review advice"),
+                _owner(65, "/restart"), _owner(66, "/panic", reply=target)]
+
+    def update(msg, date):
+        return {"update_id": msg["message_id"], "message": {**msg, "date": date}}
+
+    async def on_group(row):
+        spooled.append(row["update_id"])
+
+    group = {**_owner(58, "A group message"), "chat": {"id": -1001500, "type": "supergroup"}}
+    batch = [update(msg, when) for msg in (group, *messages)]
+    if hard_exit:
+        with pytest.raises(ImmediateExit):
+            asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
+        assert sent == ["/panic"] and not path.exists()
+        monkeypatch.setattr(chain.plugin, "_POLL_GENERATION_STARTED", when + 1)
+    else:
+        deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
+        assert deferred and sent == ["/panic"] and cursor.offset == 0
+    deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
+    assert not deferred and sent == ["/panic", "Read the earlier note"] and cursor.offset == 67 and spooled == [58]
+    asyncio.run(_deliver_reply_batch(chain, path, update(_owner(67, "/bg start"), when + 1)))
+    assert sent[-1] == "/bg start"  # a later explicit Start still enters the host normally
+
+
+def test_other_senders_and_groups_cannot_retire_an_owner_control(owner_bot):
+    chain = owner_bot
+    when = 2_000_000_000
+    messages = [_owner(59, "/bg on"),
+                {**_owner(60, "/panic"), "chat": {"id": -1001500, "type": "supergroup"}},
+                _owner(61, "/panic", chat=900), {**_owner(62, "/panic"), "from": {"id": "invalid"}}]
+    batch = [{"update_id": msg["message_id"], "message": {**msg, "date": when}} for msg in messages]
+    spooled = []
+
+    async def on_group(row):
+        spooled.append(row["update_id"])
+
+    path = chain.api.state_dir / "reply_test_cursor.json"
+    deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
+    assert not deferred and cursor.offset == 63 and spooled == [60]
+    assert [row["text"] for row in chain.queued] == ["Plan the export as a project", "/bg on"]
+    assert not chain.calls
 
 
 # --- where a turn's deliveries go: the proven address of the owner message behind them --------------------------

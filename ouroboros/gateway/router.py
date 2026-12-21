@@ -74,10 +74,12 @@ def _owner_answer_routes() -> list[BaseRoute]:
 
 def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
     """A room's saved messages as the owner's UI reads them from the dialogue store: its history pages
-    (``/api/chat/history``), the search of their words (``/api/chat/search``), the neighbour door, the
-    words reader over every room for a program on this computer (``/api/recall``), and, while Main's history
-    refuses for the Project registry, the read-only archive of what evidence places (``/api/chat/archive``)."""
+    (``/api/chat/history``), the search of their words (``/api/chat/search``), the saved rows of frames shown
+    before their write (``/api/chat/receipts``), the neighbour door, the words reader over every room for a program
+    on this computer (``/api/recall``), and, while Main's history refuses for the Project registry, the read-only
+    archive of what evidence places (``/api/chat/archive``)."""
     from ouroboros.gateway.chat_archive import make_chat_archive_endpoint
+    from ouroboros.gateway.chat_receipts import make_chat_receipts_endpoint
     from ouroboros.gateway.chat_search import make_chat_search_endpoint
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.gateway.history_attribution import recorded
@@ -86,6 +88,7 @@ def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
     # Each history GET is counted with why its client made it (history_attribution: in memory, telemetry only).
     return [Route("/api/chat/history", endpoint=recorded(make_chat_history_endpoint(data_dir))),
             Route("/api/chat/search", endpoint=make_chat_search_endpoint(data_dir)),
+            Route("/api/chat/receipts", endpoint=make_chat_receipts_endpoint(data_dir), methods=["GET"]),
             Route("/api/recall", endpoint=make_recall_endpoint(data_dir), methods=["GET"]),
             Route("/api/chat/archive", endpoint=make_chat_archive_endpoint(data_dir))]
 

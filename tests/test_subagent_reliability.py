@@ -68,7 +68,7 @@ def test_replay_learns_subagent_lineage_before_merging_card_rows():
     fanout = src[src.index("onWs('chat'"):src.index("onWs('message_annotation'")]
     # Live lineage must be known before progress or a final can resolve a
     # child card; ephemeral registration now lives in the early reference seam.
-    assert fanout.index("learnSubagentLineage(msg);") < fanout.index("updateLiveCardFromProgressMessage(msg,")
+    assert fanout.index("learnSubagentLineage(msg);") < fanout.index("updateLiveCardFromProgressMessage(msg, true)")
     assert fanout.index("learnSubagentLineage(msg);") < fanout.index("routeSubagentFinalMessageToCard(explicitTaskId, msg)")
     # A lineage-known child is minted as its parent's nested card by whichever
     # path reaches it first (#636) — no sticky force writer: the parent's anchor

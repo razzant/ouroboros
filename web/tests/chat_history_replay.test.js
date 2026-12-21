@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adoptsCardRowAddress, clearAnchoredCardRows, mergeHistoricalTimelineItem, compareHistoryPosition } from '../modules/chat_history_replay.js';
-import { mergePlacedCardRow } from '../modules/chat_row_placement.js';
+import { adoptsCardRowAddress, addressedBubble, clearAnchoredCardRows, mergeHistoricalTimelineItem, compareHistoryPosition, messagePlacementKey, priorHistoryBubble } from '../modules/chat_history_replay.js';
+import { lineReplyFields, mergePlacedCardRow } from '../modules/chat_row_placement.js';
+import { rootProgressSummary } from '../modules/chat_activity.js';
 import { updateLiveTimelineItem } from '../modules/chat_render_batch.js';
 import { delegatedActivityView, reconcileDelegatedItems } from '../modules/delegated_activity.js';
 
@@ -119,13 +120,76 @@ test('equal-time child lifecycle rows use source order, not page arrival order',
 
 test('equal-time identical narration retains physical identities in source order', () => {
     const record = { items: [], finished: true };
-    const summary = { visible: true, headline: 'Identical narration', phase: 'working', dedupeKey: 'same' };
-    const row = offset => ({ history_id: `progress:${offset}`,
+    const address = 'row:1@2026-09-12T12:00:00Z#111111111111';
+    const summary = { visible: true, headline: 'Identical narration', phase: 'working', dedupeKey: 'same', replyAddress: address };
+    const row = offset => ({ history_id: `progress:${offset}`, row_address: address,
         history_position: { source: 'progress', offset }, ts: '2026-09-12T12:00:00Z' });
     for (const offset of [20, 10, 30, 10]) mergeHistoricalTimelineItem(record, summary, row(offset), '12:00');
     assert.deepEqual(record.items.map(item => item.historyId), ['progress:10', 'progress:20', 'progress:30']);
     assert.equal(record.finished, true);
     assert.equal(compareHistoryPosition(row(10).history_position, row(20).history_position), -10);
+});
+
+test('different saved bubbles sharing an imported address never suppress or adopt one another', () => {
+    const address = 'row:1@2026-09-12T12:00:00Z#111111111111';
+    const frame = id => ({ role: 'assistant', row_address: address, stored_history_id: id });
+    const first = { dataset: { historyId: 'chat:10', rowAddress: address } };
+    const next = { dataset: { historyId: 'chat:20', rowAddress: address } };
+    assert.notEqual(messagePlacementKey({ reply: frame('chat:10') }), messagePlacementKey({ reply: frame('chat:20') }));
+    const replay = { reply: frame('chat:20'), historyId: 'chat:20' };
+    assert.equal(priorHistoryBubble(() => [first], replay, null, 'legacy', 1), undefined);
+    assert.equal(priorHistoryBubble(() => [first, next], replay, null, 'legacy', 1), next);
+    assert.equal(addressedBubble(() => [first, next], frame('chat:20')), next);
+    assert.equal(addressedBubble(() => [first, next], frame()), null, 'an address alone does not pick either physical row');
+});
+
+test('named root progress keeps physical identity through receipt-first and live-first delivery', () => {
+    const ts = '2026-09-12T12:00:00Z', prefix = `row:1@${ts}#`;
+    const frame = { type: 'chat', role: 'assistant', is_progress: true, narration: true, task_id: 'root', ts, content: 'Same words' };
+    const summaryOf = row => ({ ...rootProgressSummary(row), ...lineReplyFields(row) });
+    const put = (record, row) => {
+        const summary = summaryOf(row);
+        return updateLiveTimelineItem(record, summary, { syntheticKey: summary.dedupeKey, headline: summary.headline, ts, rawTs: ts });
+    };
+    const saved = (offset, char, content = frame.content) => ({ ...frame, content, row_address: prefix + char.repeat(12),
+        history_id: `progress:${offset}`, history_position: { source: 'progress', offset } });
+    const replay = (record, row) => mergeHistoricalTimelineItem(record, summaryOf(row), row, ts);
+    const pending = `pending:progress:1@${ts}#${'a'.repeat(64)}`;
+    const corrected = { ...saved(20, 'c', 'Revised words'), reply_author_label: 'Ouroboros' };
+    const late = { ...frame, pending_row: pending, stored_history_id: corrected.history_id, row_address: prefix + 'b'.repeat(12) };
+    const first = { ...frame, stored_history_id: 'progress:10', row_address: prefix + 'a'.repeat(12) };
+    const early = { ...frame, pending_row: pending };
+    for (const historyFirst of [true, false]) {
+        const record = { items: [] };
+        put(record, first);
+        if (historyFirst) replay(record, corrected); else put(record, early);
+        const line = record.items[1];
+        if (!historyFirst) {
+            // The receipt names the original node, but has no corrected words or physical order.
+            Object.assign(line, { replyAddress: late.row_address, storedHistoryId: late.stored_history_id });
+            replay(record, corrected);
+        }
+        assert.equal(put(record, late).timelineUpdate, 'duplicate-skip');
+        put(record, early);
+        replay(record, saved(10, 'a'));
+        assert.deepEqual(record.items.map(item => [item.historyId, item.replyAddress, item.headline, item.count]), [
+            ['progress:10', first.row_address, 'Same words', 1], ['progress:20', corrected.row_address, 'Revised words', 1],
+        ]);
+        assert.equal(record.items[1], line, 'reconciliation keeps the displayed occurrence');
+        assert.equal(line.pendingRow, pending);
+        assert.equal(line.replyAuthorLabel, 'Ouroboros');
+        assert.deepEqual(line.historyPosition, corrected.history_position);
+    }
+
+    for (const conflicting of ['historyId', 'sourceHistoryId', 'storedHistoryId']) {
+        const name = saved(30, 'd');
+        const line = { [conflicting]: 'progress:31', replyAddress: name.row_address, headline: 'Existing', lineKey: 'old' };
+        const record = { items: [line] };
+        replay(record, name);
+        assert.equal(record.items.length, 2, `${conflicting} prevents equal-address adoption`);
+        assert.equal(line.headline, 'Existing');
+        assert.ok(record.items.some(item => item.historyId === 'progress:30'));
+    }
 });
 
 test('equal-time identical child speech keeps distinct source rows through live redelivery', () => {

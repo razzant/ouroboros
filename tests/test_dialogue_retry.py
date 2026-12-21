@@ -14,54 +14,8 @@ from ouroboros.chat_references import projection_fields
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import message_bus as bus
 from tests._dialogue import chat_rows, progress_rows
-
-
-@pytest.fixture(autouse=True)
-def isolated_retry(monkeypatch):
-    # Isolate both retry state and the card facts updated after a successful drain.
-    for name, value in (
-        ("_rows", OrderedDict()), ("_bytes", 0), ("_counts", dict.fromkeys(retry._counts, 0)),
-        ("_in_flight", None), ("_wake", None), ("_requested", threading.Event()),
-        ("_retry_after", 0.0), ("_eviction_burst", False),
-    ):
-        monkeypatch.setattr(retry, name, value)
-    for name, value in (("_newest", OrderedDict()), ("_owed", OrderedDict()), ("_late", {}), ("_arrivals", 0)):
-        monkeypatch.setattr(cards, name, value)
-    frames = []
-    monkeypatch.setattr(utils, "_log_sink", frames.append)
-    return frames
-
-
-def seed(root, monkeypatch, mode="PERSIST"):
-    monkeypatch.setattr(store, "_journal_mode", lambda *_: mode)
-    ds.append(root, "chat", {"ts": "seed", "chat_id": 1, "text": "seed"})
-    ds._plan_first(root)
-    with ds.transaction(root, write=False) as conn:
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == mode.lower()
-        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
-
-
-@contextlib.contextmanager
-def pinned(root, *, writer=False):
-    conn = sqlite3.connect(ds.path(root), isolation_level=None)
-    conn.execute("BEGIN IMMEDIATE" if writer else "BEGIN")
-    conn.execute("SELECT * FROM dialogue").fetchall()
-    try:
-        yield conn
-    finally:
-        conn.rollback()
-        conn.close()
-
-
-def bridge(root, monkeypatch):
-    frames = []
-    transport = bus.LocalChatBridge({})
-    transport._broadcast_fn = frames.append
-    monkeypatch.setattr(bus, "DATA_DIR", root)
-    monkeypatch.setattr(bus, "load_state", lambda: {"owner_id": 1})
-    monkeypatch.setattr(bus, "get_bridge", lambda: transport)
-    monkeypatch.setattr(bus, "publish_event", lambda *_a, **_k: None)
-    return frames
+from tests._dialogue import isolated_retry as isolated_retry
+from tests._dialogue import pin_retry_store as pinned, retry_bridge as bridge, seed_retry_store as seed
 
 
 @pytest.mark.parametrize("mode", ["PERSIST", "WAL"])

@@ -3,7 +3,8 @@
 ``GET /api/chat/history`` projects the dialogue store's stored chat and progress rows
 (``state/dialog.sqlite``) plus a few synthesized ones (``gateway/history.py``); ``GET /api/chat/search``
 reads a room's saved messages for a word search (``gateway/chat_search.py``); ``GET /api/recall`` is the
-neighbour door over the words reader (``gateway/recall.py``).
+neighbour door over the words reader (``gateway/recall.py``); ``GET /api/chat/receipts`` names the saved
+rows of live frames shown while their write was held (``gateway/chat_receipts.py``).
 """
 
 from __future__ import annotations
@@ -693,11 +694,43 @@ class ChatArchiveResponse(TypedDict, total=False):
     limits: List[str]
 
 
+class ChatRowSavedOutbound(TypedDict):
+    """WS ``chat_row_saved``, and one row of ``ChatReceiptsResponse``: the row a live frame named ``pending_row``
+    (its write waited) is saved, with the identity its room's history gives it (``gateway/chat_receipts.receipt``).
+    The frame that showed it takes these fields (Reply, history position); it carries no words and is no second
+    message. A row history shows as no message of its own has none: a merge receipt's carrier (history may rewrite
+    its shown words) or a routing picker's list."""
+
+    type: Literal["chat_row_saved"]
+    pending_row: str  # the name the frame carried: pending:<chat|progress>:<chat_id>@<ts>#<sha256>
+    chat_id: int  # the room the row is written in
+    ts: str
+    task_id: str
+    stored_history_id: str  # the row's history_id, "<chat|progress>:<seq>" (dialogue_store.Row)
+    row_address: str
+    row_client_message_id: NotRequired[str]
+    reply_author_label: NotRequired[str]
+    reply_author_default: NotRequired[Literal[True]]
+    reply_excerpt_disabled: NotRequired[Literal[True]]
+    room_revisions: NotRequired[Dict[str, int]]
+    also_rooms: NotRequired[List[int]]
+    project_thread: NotRequired[bool]
+
+
+class ChatReceiptsResponse(TypedDict):
+    """``GET /api/chat/receipts?chat_id=<room>&pending=<name>`` (1..32 names): the named rows already saved and shown
+    in that room by its history's rule; an unsaved, unknown or elsewhere row is absent, never an error. It writes
+    nothing and marks nothing read; ``profile_scope`` as history's."""
+
+    receipts: List[ChatRowSavedOutbound]
+    profile_scope: NotRequired[str]
+
+
 __all__ = [
     "ChatHistoryPosition", "PresenceContact", "PlaceHistoryAttention", "PlaceHistoryImport", "PlaceHistoryReaction", "PlaceHistoryFacts",
     "ChatHistoryQuiz", "ChatHistoryCard", "HistoricalTerminal", "ChatHistoryMessage",
     "ChatHistoryCoverage", "ChatHistoryWindow", "ChatHistoryAnchor", "ChatHistoryResponse",
     "ChatSearchAttachment", "ChatSearchLink", "ChatSearchQuestion", "ChatSearchCandidate", "ChatSearchSpan",
     "ChatSearchResponse", "RecallReader", "RecallField", "RecallRow", "RecallSearchResponse", "RecallRowResponse",
-    "ChatArchiveRoom", "ChatArchiveMessage", "ChatArchiveResponse",
+    "ChatArchiveRoom", "ChatArchiveMessage", "ChatArchiveResponse", "ChatRowSavedOutbound", "ChatReceiptsResponse",
 ]

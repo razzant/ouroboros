@@ -976,7 +976,7 @@ def _handle_send_links(evt: Dict[str, Any], ctx: Any) -> None:
 @_on_consumer
 def _handle_send_card(evt: Dict[str, Any], ctx: Any) -> None:
     """Publish a stored card: its chat row, or a ``card_state`` update for a replaced body."""
-    from ouroboros.card_store import load_card, record_publication
+    from ouroboros.card_store import load_card
     from supervisor.card_delivery import send_card, send_card_state
 
     try:
@@ -987,7 +987,6 @@ def _handle_send_card(evt: Dict[str, Any], ctx: Any) -> None:
         if evt.get("replace") is True:
             send_card_state(ctx.bridge, record)
             return
-        record = record_publication(ctx.DRIVE_ROOT, record["card_id"], chat_id) or record
         ok, err = send_card(ctx.bridge, record, chat_id, task_id=str(evt.get("task_id") or ""),
                             interactive=evt.get("interactive") is True)
         if not ok:
