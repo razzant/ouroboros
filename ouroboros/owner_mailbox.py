@@ -842,40 +842,61 @@ def owner_attachment_manifest(
     return manifests
 
 
-def _later_work_reply_attachments(drive_root, task_id, canonical_root, lower, entry, accounts):
-    """A direct Reply's original upload names the same staged basename as ``stage_quoted``.
+def addressed_work_reply_source(canonical_root, task_id, entry):
+    """The exact row an addressed work Reply names, never its render or another store's quote."""
+    from ouroboros.owner_relay import KIND_RELAY, owner_row_source
 
-    Only name an existing copy in this recipient's store. The folderless materializer checks its bytes
-    against this identity as it copies; an upload in the chat store alone supplies no file.
-    """
-    from ouroboros.artifacts import _safe_attachment_name, task_artifact_dir_path
+    rows = entry.get("owner_rows")
+    if (entry.get("kind") != KIND_RELAY or entry.get("work_reply") is not True or entry.get("host_carried") is not None
+            or entry.get("source_task_id") or not isinstance(rows, list) or len(rows) != 1):
+        return None
+    row = rows[0]
+    if not isinstance(row, dict) or row.get("source") != "web" or row.get("direction") != "in":
+        return None
+    root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or str(canonical_root)
+    if not isinstance(root, str) or pathlib.Path(root) != canonical_root:
+        return None
+    ref, _ = owner_row_source(row)
+    return ref if entry.get("msg_id") == f"relay:work-reply:{ref['row_sha256']}:{task_id}" else None
+
+
+def addressed_attachment_source(canonical_root, task_id, entry):
+    """Name a file-carrying letter's original. The caller verifies its owner, position and own-room grant."""
+    from ouroboros.project_dialogue import owner_message_ref_is_valid
+
+    if entry.get("kind") != KIND_OWNER_TEXT:
+        return addressed_work_reply_source(canonical_root, task_id, entry)
+    if (entry.get("recorded_kind", KIND_OWNER_TEXT) != KIND_OWNER_TEXT or entry.get("host_carried") is not None
+            or entry.get("origin_suppressed") or entry.get("relay")
+            or not (entry.get("attachment_manifest") or "attachment_manifest_ref" in entry)):
+        return None
+    ref = entry.get("origin_message_ref")
+    return ref if (owner_message_ref_is_valid(ref) and "row_sha256" in ref
+                   and entry.get("client_message_id") == ref["client_message_id"]) else None
+
+
+def addressed_attachment_rows(drive_root, task_id, entry, row):
+    """Read the verified letter's own staged manifest, or its direct Reply's actual staged copies."""
+    from ouroboros.artifacts import _safe_attachment_name, resolve_attachment_manifest, task_artifact_dir_path
     from ouroboros.chat_chain import _FULL_DIGEST
     from ouroboros.chat_uploads import row_attachments, upload_id
-    from ouroboros.owner_held_state import attachment_after_cut
-    from ouroboros.owner_relay import owner_row_source
-    from ouroboros.project_dialogue import owner_message_entry
-    from ouroboros.work_reply import verified_relay_rows
 
-    for _, row, source_root, _ in verified_relay_rows(canonical_root, entry, accounts):
-        if not (row.get("source") == "web" and row.get("attachments")
-                and pathlib.Path(source_root).resolve() == canonical_root):
+    if entry.get("kind") == KIND_OWNER_TEXT:
+        yield from resolve_attachment_manifest(drive_root, task_id, entry)
+        return
+    # stage_quoted uses the original upload id as its staged basename. A canonical upload by
+    # itself supplies no file; the downstream reader/materializer checks this copy's bytes.
+    base = task_artifact_dir_path(drive_root, task_id)
+    for item in row_attachments(row):
+        uid, digest, size = upload_id(item.get("upload")), item.get("sha256"), item.get("size")
+        if (not uid or item.get("unavailable") or not _FULL_DIGEST.fullmatch(str(digest or ""))
+                or type(size) is not int or size < 0):
             continue
-        source, _ = owner_row_source(row)
-        if entry["msg_id"] != f"relay:work-reply:{source['row_sha256']}:{task_id}":
-            continue  # only the host's exact Reply delivery, not a quote about it
-        found = owner_message_entry(canonical_root, source, require_imported=False)
-        if found is None or not attachment_after_cut(lower, found.seq):
-            continue
-        base = task_artifact_dir_path(drive_root, task_id)
-        for item in row_attachments(found.row, canonical_root):
-            uid, digest, size = upload_id(item.get("upload")), item.get("sha256"), item.get("size")
-            if (not uid or item.get("unavailable") or not _FULL_DIGEST.fullmatch(str(digest or ""))
-                    or type(size) is not int or size < 0):
-                continue
-            relpath = f"attachments/{_safe_attachment_name(uid)}"
-            path = base / relpath
-            if not path.is_symlink() and path.is_file():
-                yield {"status": "staged", "root": "artifact_store", "relpath": relpath, "sha256": digest, "size": size}
+        relpath = f"attachments/{_safe_attachment_name(uid)}"
+        path = base / relpath
+        if not path.is_symlink() and path.is_file():
+            yield {"status": "staged", "root": "artifact_store", "relpath": relpath, "sha256": digest, "size": size,
+                   "label": item.get("name"), "mime": item.get("mime"), "is_image": item.get("is_image")}
 
 
 def later_addressed_attachments(drive_root: pathlib.Path, task_id: str, canonical_root: pathlib.Path,
@@ -885,36 +906,40 @@ def later_addressed_attachments(drive_root: pathlib.Path, task_id: str, canonica
     The original chat coordinate distinguishes new ingress from older mail or replays independently of time.
     Only typed addressed mail with an exact, resolvable owner row qualifies; a passive or teller relay is not delivery.
     """
-    from ouroboros.artifacts import resolve_attachment_manifest
     from ouroboros.owner_held_state import attachment_after_cut
-    from ouroboros.owner_relay import KIND_RELAY
     from ouroboros.owner_words import owner_place_accounts, owner_row
-    from ouroboros.project_dialogue import owner_message_entry, owner_message_ref_is_valid
+    from ouroboros.project_dialogue import owner_message_entry
 
-    seen, accounts = set(), {}
-    canonical_key = str(canonical_root)
+    seen, accounts = set(), None
     for entry in iter_mail_records(_mailbox_path(drive_root, task_id)):
-        key, kind = entry.get("msg_id"), entry.get("kind")
-        reply = kind == KIND_RELAY and entry.get("work_reply") is True and entry.get("host_carried") is None
-        if (kind != KIND_OWNER_TEXT and not reply) or not isinstance(key, str) or not key or key in seen:
+        key = entry.get("msg_id")
+        if not isinstance(key, str) or not key or key in seen or not (ref := addressed_attachment_source(canonical_root, task_id, entry)):
             continue
         seen.add(key)
-        if reply:
-            yield from _later_work_reply_attachments(drive_root, task_id, canonical_root, lower, entry, accounts)
-            continue
-        if not (entry.get("attachment_manifest") or "attachment_manifest_ref" in entry):
-            continue
-        ref = entry.get("origin_message_ref")
-        if (not owner_message_ref_is_valid(ref) or "row_sha256" not in ref
-                or entry.get("client_message_id") != ref["client_message_id"]):
-            continue
         found = owner_message_entry(canonical_root, ref, require_imported=False)
         if found is None or not attachment_after_cut(lower, found.seq):
             continue
-        if canonical_key not in accounts:
-            accounts[canonical_key] = owner_place_accounts(canonical_root)
-        if owner_row(found.row, canonical_root, accounts=accounts[canonical_key]):
-            yield from resolve_attachment_manifest(drive_root, task_id, entry)
+        if accounts is None:
+            accounts = owner_place_accounts(canonical_root)
+        if owner_row(found.row, canonical_root, accounts=accounts):
+            yield from addressed_attachment_rows(drive_root, task_id, entry, found.row)
+
+
+def addressed_card_press(root, entry):
+    """One task mailbox's direct living-card delivery, without a physical owner chat row."""
+    from ouroboros.answer_facts import living_card_input
+    from ouroboros.card_store import late_press_ref
+
+    if entry.get("kind") != KIND_CARD_INPUT or not (press := late_press_ref(entry.get("card_press"))):
+        return {}
+    delivery = entry.get("card_delivery")
+    if not isinstance(delivery, dict) or delivery.get("canonical_root") != str(root):
+        return {}
+    card, request = press["card_id"], press["request_id"]
+    if (delivery.get("card_id"), delivery.get("request_id"), entry.get("msg_id")) != (
+            card, request, f"card_input:{card}:{request}"):
+        return {}
+    return living_card_input(entry, root)
 
 
 def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict[str, Any]) -> None:

@@ -1602,7 +1602,7 @@ def test_publication_reprobes_an_effective_child_root_after_it_changes(serving, 
     def fake_probe(_root, roots=frozenset(), **_kwargs):
         return (tuple(sorted(roots)), revision[0])
 
-    def produce(_direct, _checkout, _authors, _folder_waits):
+    def produce(_direct, _checkout, _authors, _folder_waits, _model_catalog):
         productions.append(1)
         return {"fields": {}, "task_bindings": {}, "roots": [child], "jobs": {}}
 

@@ -40,6 +40,9 @@ export function normalizeRoute(raw) {
     return model ? { model, use_local: raw.use_local === true } : null;
 }
 
+/** The configured local artifact as a concrete pick; a following route may name a different model with Local on. */
+export const catalogLocalRoute = (index) => index?.rows.find((entry) => entry.lane === 'local')?.route || null;
+
 export const sameRoute = (a, b) => Boolean(a && b) && a.model === b.model && Boolean(a.use_local) === Boolean(b.use_local);
 /** One string per route, for a DOM attribute and a set. */
 export const routeKey = (route) => (route ? `${route.use_local ? 'local' : 'route'}|${route.model}` : '');

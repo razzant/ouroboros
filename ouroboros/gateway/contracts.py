@@ -32,7 +32,7 @@ from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-e
 )
 from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-exports
     ComputersFields, MainChatChoice, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
-    WorkStateFields, ModelRoutingResult,
+    WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
@@ -742,7 +742,7 @@ class ActiveDirectTurn(WorkLeadFields):
     carrier: NotRequired[str]  # a lane row: awaiting (no carrier holds it yet) or worker; a worker-held running root: worker
 
 
-class ActiveChatActivity(ActiveDirectTurn):  # global root census (kind also presence); phase and control facts keep their own authority
+class ActiveChatActivity(ActiveDirectTurn, ModelRoutingResultFields):  # global root census (kind also presence); phase and control facts keep their own authority
     run_title: NotRequired[ActivityRunTitle]
     last_line: NotRequired[str]  # visible model narration, never host notes or display reasoning; empty when not recorded
     last_line_at: NotRequired[str]
@@ -1175,10 +1175,9 @@ class QuestionRoom(TypedDict, total=False):
     row_address: str  # its card's one row where it was published (a Reply's address); absent unless exactly one
 
 
-class TaskDetailResponse(CompletionLineFields, total=False):
+class TaskDetailResponse(CompletionLineFields, ModelRoutingResultFields, total=False):
     """Open ``GET /api/tasks/{task_id}`` result: stored keys pass through beside typed projections."""
 
-    model_routing_result: ModelRoutingResult
     artifacts: List[Dict[str, Any]]  # Open result rows; a nested file carries additive ``relpath``. measured: false identifies a stat-only listing, not a verified capture; size is bytes.
     # Per result directory: {name, files, size, excluded, available} for its ``?archive=`` ZIP.
     artifact_archives: Dict[str, Dict[str, Any]]  # Rows use one confined stat per member; excluded counts omissions. Offer the ZIP only if available.

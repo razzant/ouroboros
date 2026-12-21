@@ -299,6 +299,52 @@ test('the fact owns its dedicated model slot and a repaint of the meta line neve
     assert.deepEqual([...run.children], [node], 'no separator to strand when the next fact wraps');
 });
 
+test('a queued rules choice names no route until the lead arrives; the open model sheet stays anchored', async () => {
+    const c = card();
+    assert.equal(c.paint({ lead: lead('', 'rules'), queued: true, processing: { choice: 'economy' } }), true);
+    const anchor = c.fact();
+    assert.equal(c.said('name'), 'By my rules');
+    assert.equal(c.said('pillTier'), '');
+    assert.equal(c.record.leadModelDetail, 'By my rules');
+    assert.match(anchor.getAttribute('aria-label'), /^By my rules,/);
+    assert.equal(c.reads.catalog, 0, 'the undecided fact requests no provider descriptor');
+    anchor.click();
+    await flush();
+    const popup = c.popup();
+    assert.equal(popup.querySelector('.card-model-pop-words').textContent, 'Model for this work · By my rules');
+    assert.ok(c.rows().every((row) => !row.selected), 'neither Main nor a named route has been assigned');
+    assert.deepEqual(c.reads.processing, [], 'there is no route to price');
+
+    c.paint({ lead: lead(GLM, 'rules'), queued: false });
+    assert.equal(c.fact(), anchor);
+    assert.equal(c.popup(), popup);
+    assert.equal(c.said('name'), 'glm-5.3');
+    assert.equal(c.said('why'), 'by your rules');
+    assert.equal(c.rows().find((row) => row.key === `route|${GLM}`)?.selected, true, 'the open list marks the lead once it arrives');
+    closeCardModel();
+});
+
+test('an owner can replace the queued rules choice with Main or a named model', async () => {
+    for (const [key, body, model, basis] of [
+        ['main', { action: 'follow' }, ASTRA, 'main'],
+        [`route|${GLM}`, { action: 'set', model: GLM, use_local: false }, GLM, 'owner'],
+    ]) {
+        const c = card({ answer: { ok: true, task_id: 't1', applied: 'at_start', lead: lead(model, basis) } });
+        c.paint({ lead: lead('', 'rules'), queued: true });
+        c.fact().click();
+        await flush();
+        await c.take(key);
+        // DOM dispatch does not await the model POST. Wait for its receipt, without publishing a newer state body.
+        await flush();
+        assert.deepEqual(c.calls, [['t1', body]]);
+        assert.deepEqual(c.toasts, [[APPLIED_WORDS.at_start, 'ok']]);
+        assert.equal(c.record.lead.model, model);
+        assert.equal(c.record.lead.basis, basis);
+        assert.notEqual(c.said('name'), 'By my rules');
+        assert.equal(c.popup(), null);
+    }
+});
+
 test('a choice and a pending switch are separate facts whose text can wrap without a trailing dot', () => {
     const c = card();
     c.paint({ lead: lead(GLM, 'owner') });

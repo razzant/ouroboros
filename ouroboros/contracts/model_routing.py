@@ -10,6 +10,11 @@ the router read (``ouroboros/work_sources.py``):
   wordless press), the ref of its verified Reply or opening decision (or ``None``), the sender's selected words
   (``str`` or ``None``; separate from the full target and only when that authored message is readable), and
   ``[{ref, name, mime, size}]`` attachments (``ref`` ``None`` when their text is not readable).
+  For a promoted assignment, ``objective_truncated`` describes the cut of ``objective`` independently of ``text``;
+  ``objective_available`` means the full objective is inline or readable via ``objective_ref``. Without source
+  access a cut objective has no ref and is unavailable. With attachment access ``later_attachments`` carries
+  verified files addressed to this work after its opening, including file-only input; this leaves ``attachments``
+  as the opening files. A later file shares its act's ``after_order`` when the host can place it.
 - ``conversation``: ``{rows: [{ref, author, ts, text, truncated}], next}``; rows are in stored page order and ``next``
   is the earlier page ref. A linked target included outside the page has ``out_of_page: true`` and no position in it.
   An ordinary row's optional ``has_reply: true`` identifies a recorded Reply; it conveys neither target nor visibility.
@@ -19,17 +24,22 @@ the router read (``ouroboros/work_sources.py``):
   accompany it. A plain Reply to a past decision leaves ``opening: false``. A Reply to a published question without
   a confirmed answer links a ``question`` source with its offered terms and contributes no decision. Card sources
   require decision reads. ``corrections`` carries authored owner words separately, without card or mail renderings.
-  Both lists share an optional ``after_order`` (1..N): the relative position among their admitted later acts with a
-  verified position in the chat stream. Opening, earlier and unplaced acts have no ordinal. Use it across the lists
-  instead of comparing timestamps or list positions. ``read_source("work").sources`` carries the same projection.
+  Corrections, decisions and later files share an optional ``after_order`` (1..N) over their distinct, verified
+  later acts. Opening, earlier and unplaced acts have no ordinal. Use it instead of timestamps or list positions.
+  ``read_source("work").sources`` carries the same source projection. An addressed card delivered only to the
+  mailbox can be known as later without a comparable chat position.
 - ``options``: ``[{id, name, model, local, available, reason}]`` and ``default``, the id the host considers when
   the router abstains. ``available`` means the recipient is confirmed in this policy snapshot and the option is
   not known to require payment at a reached budget limit. The host checks again at dispatch.
 
 Fields are additive: a router ignores what it does not know. A truncated text, a page's ``next`` and every ``ref``
-continue through ``PluginAPI.read_source`` (``"work"`` is the work itself). For ``kind: "decision"``, concatenate the
+continue through ``PluginAPI.read_source`` (``"work"`` is the work itself). A truncated memory summary has a separate
+``summary_ref`` (``kind: "memory_summary"``); the note's ``ref`` reads only its body. For ``kind: "decision"``, concatenate the
 ``text`` slices, then decode a JSON object with the two masked strings ``question`` (published terms) and ``answer``
-(recorded choice and any comment). Reading a ``message`` can yield a single verified Reply target in ``refs`` and
+(recorded choice and any comment). The decision page can also carry ``after_opening: true`` and its existing
+``after_order``, or an ``after_slot`` for a decision first found on demand: the count of captured ordered acts
+before it. Slot k is between acts k and k+1 (slot 0 comes first); decisions in one slot have no relative order.
+Reading a ``message`` can yield a single verified Reply target in ``refs`` and
 optional masked ``reply_excerpt`` (the recorded selection from that target). Read the target separately and use
 its ``kind``. The message read never follows another hop; an unavailable target supplies no ref or excerpt.
 A router that lacks what it needs abstains rather than guessing.

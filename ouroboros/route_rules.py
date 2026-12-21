@@ -2,8 +2,8 @@
 
 Admission. A room, or the Main chat, whose saved choice is the rules (``composer_cognition``: ``{"kind": "rules",
 "fallback"}``) admits its work on the carrier its ordinary choice stamps, exactly as that choice alone would (a copied
-fallback stays a copy), and adds the work's intent (``INTENT_KEY``): the policy revision its acceptance confirmed, its
-destination room, and whether the saved rules keep it on this computer (``local_only``: every option runs here), all
+fallback stays a copy), and adds the work's intent (``INTENT_KEY``): the policy revision or proven absence at
+acceptance, the destination room and whether the saved rules keep it on this computer (every option runs here), all
 from the settings that acceptance read (``admission_carriers``; a Send's ``new_work_choice`` stamps them). Nothing else
 is read there: under Q only the saved profile of the settings the door read before Q
 (``routing_policy.policy_revision``), else nothing, and the worker checks the rules live. ``start_task`` from work that
@@ -54,7 +54,7 @@ from ouroboros import route_choice
 log = logging.getLogger(__name__)
 
 SOURCE = "rules"
-INTENT_KEY = "model_routing"  # metadata: {"revision", "room", "inherited", "local_only", "decided", "carried", "halt"}
+INTENT_KEY = "model_routing"  # metadata: revision, policy_absent, room, inherited, local_only, decided, carried, halt
 RESULT_KEY = "model_routing_result"  # public: {"status", "model", "reason"} on the document, ctx and live frames
 MARK_KEY = "model_routing_dispatch"  # document only: {"token", "revision"} written before the router is asked
 HALT_KEY = "model_routing_halt"  # document only: {"kind", "detail"} of the halt a later attempt repeats
@@ -62,7 +62,6 @@ LOCAL_KEY = "model_routing_local_only"  # document only: True while local-only r
 REVISION_KEY = "routing_revision"  # ctx.task_metadata: the confirmed revision ``extension_routing`` checks
 APPROVAL_KEY = "routing_approval"  # metadata beside the ruled lead: the approval its sends stand on (``lead_send``)
 STATUSES = ("selected", "default", "unavailable")
-REASON_CHARS = 280
 DECISION_DEADLINE_SEC = 300.0
 _OWNER_ACTS = ("owner", *route_choice.CITED_LEAD_SOURCES)
 _WORDS = {
@@ -72,7 +71,9 @@ _WORDS = {
     "unknown": "An earlier start may already have asked the router; it is not asked again.",
     "room": "This work moved to another room after it was accepted.",
     "off": "The routing rules are off now.",
+    "off_at_admission": "The routing rules were off when this work was accepted.",
     "changed": "The routing rules changed after this work was accepted.",
+    "unbound": "No routing revision was confirmed when this work was accepted.",
     "limit": "The total budget is spent, and the router's model would be paid.",
     "sources": "The router could not read this work.",
     "deadline": "The router did not answer in time.",
@@ -112,11 +113,12 @@ def intent(metadata: Any) -> Optional[dict]:
         found["carried"] = _result(str(kept["status"]), str(kept.get("model") or ""), str(kept.get("reason") or ""))
     if isinstance(halt, Mapping) and halt.get("kind") in _HALTS:  # a Continue's predecessor ended on it
         found["halt"] = {"kind": str(halt["kind"]), "detail": str(halt.get("detail") or "")}
-    return {**found, **{key: True for key in ("inherited", "local_only") if value.get(key) is True}}
+    return {**found, **{key: True for key in ("inherited", "local_only", "policy_absent") if value.get(key) is True}}
 
 
 def admission_carriers(choice: Mapping, copied: bool, room: str, settings: Optional[Mapping],
-                       revision: Any = None, *, live: bool = False, local_only: Any = None) -> dict:
+                       revision: Any = None, *, live: bool = False, local_only: Any = None,
+                       policy_absent: Any = None) -> dict:
     """The carriers work admitted on a room's saved ``choice`` starts with: its lead (the room's model, else a recorded
     follow of Main) and, for the rules, their ordinary carrier with this work's intent. Its revision and local-only fact
     are the acceptance's (``revision``, ``local_only``) or those of the ``settings`` read before Q; ``live`` (outside
@@ -132,13 +134,17 @@ def admission_carriers(choice: Mapping, copied: bool, room: str, settings: Optio
         return {}
     if not rules:
         return {route_choice.LEAD_KEY: lead}
-    readable = settings is not None or live
+    if live and settings is None and (view := route_choice.route_settings_view()) is not None:
+        settings = view[0]
     if not isinstance(revision, str):
-        revision = _revision(settings) if readable else ""
+        revision = _revision(settings) if settings is not None else ""
     if not isinstance(local_only, bool):
-        local_only = readable and saved_local_only(settings)
+        local_only = settings is not None and saved_local_only(settings)
+    if not isinstance(policy_absent, bool):
+        policy_absent = settings is not None and saved_routing_absent(settings)
     return {route_choice.LEAD_KEY: lead, INTENT_KEY: {"revision": revision, "room": str(room or ""),
-                                                      **({"local_only": True} if local_only else {})}}
+                                                      **({"local_only": True} if local_only else {}),
+                                                      **({"policy_absent": True} if policy_absent and not revision else {})}}
 
 
 def _revision(settings: Optional[Mapping]) -> str:
@@ -163,29 +169,45 @@ def saved_local_only(settings: Optional[Mapping]) -> bool:
     return bool(saved) and all(option["use_local"] for option in saved["options"])
 
 
+def saved_routing_absent(settings: Optional[Mapping]) -> bool:
+    """Proven absence in an admission's settings snapshot; unreadable or malformed is not off."""
+    from ouroboros.routing_policy import SETTINGS_KEY
+
+    if settings is None:
+        if (view := route_choice.route_settings_view()) is None:
+            return False
+        settings = view[0]
+    value = settings.get(SETTINGS_KEY)
+    return value is None or (isinstance(value, Mapping) and "policy" in value and value["policy"] is None)
+
+
 def start_intent(ctx: Any, project_id: str) -> tuple:
     """``start_task``'s carriers for work it starts without a model of its own, from work its rules route: that work's
     own intent, for it alone, unless its destination binds a model (a room's own model or rules, or the Main chat's
     saved model or rules, outranks the starter's). ``({}, "")`` otherwise."""
-    if intent(getattr(ctx, "task_metadata", None)) is None:
+    previous = intent(getattr(ctx, "task_metadata", None))
+    if previous is None:
         return {}, ""
     from ouroboros.composer_cognition import main_chat_choice, model_choice_binds, project_model_choice, read_room
-    from ouroboros.routing_policy import get_policy, policy_revision
     from ouroboros.tool_access_paths import canonical_data_root
 
-    try:
-        room = read_room(canonical_data_root(ctx), project_id, unregistered=True) if project_id else None
-        own = ((model_choice_binds(room) or project_model_choice(room).get("kind") == SOURCE) if room
-               else room is None and main_chat_choice()["model_choice"].get("kind") in ("model", SOURCE))
-        if own or get_policy() is None:
+    with route_choice.live_route_scope():
+        try:
+            room = read_room(canonical_data_root(ctx), project_id, unregistered=True) if project_id else None
+            view = route_choice.route_settings_view() if room is None else None
+            own = ((model_choice_binds(room) or project_model_choice(room).get("kind") == SOURCE) if room
+                   else view is not None and main_chat_choice(view[0])["model_choice"].get("kind") in ("model", SOURCE))
+        except (OSError, ValueError):
+            log.warning("Destination choice unreadable before admitting the started work", exc_info=True)
+            own = False  # only a proven destination choice outranks inheritance; admission checks it again
+        if own or (state := _profile()[0]) == "off":
             return {}, ""
-        revision, local = policy_revision(), saved_local_only(None)
-    except (OSError, ValueError):
-        log.warning("Routing rules not handed to the started work", exc_info=True)
-        return {}, ""
+        revision = "" if state == "unreadable" else _revision(None)
+        local = saved_local_only(None) or (state in _LOST and previous.get("local_only"))
     return ({INTENT_KEY: {"revision": revision, "room": str(project_id or ""), "inherited": True,
                           **({"local_only": True} if local else {})}},
-            " My human's routing rules choose that work's model when it starts, for that work alone.")
+            (" My human's routing rules choose that work's model when it starts, for that work alone."
+             if state == "active" else " That work inherits my human's routing rules; their confirmation is unavailable now."))
 
 
 def door_refuses(paths: Iterable[Iterable[Any]], paid: Callable[[Any], Optional[bool]]) -> Optional[bool]:
@@ -205,27 +227,36 @@ def _on(work: Mapping, route: Mapping) -> dict:
     return {**work, "metadata": metadata}
 
 
+def _evaluator_route(evaluator: Mapping) -> tuple:
+    """Price the evaluator's own role as ``model_waitable`` resolves it, with no tools or server search."""
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.provider_models import provider_for_model
+
+    model, local = evaluator["model"], evaluator["use_local"]
+    tier = resolve_processing_preference("model_router", model=model, use_local=local)
+    return model, provider_for_model(model, use_local=local) == "local", tier, False
+
+
 def door_paths(work: Any, read: str) -> list:
     """The other ways an undecided work may open at a reached global limit: the router's model, then each option, as
     ``usage_admission.task_route`` tuples. A supervisor door (``warm``, ``cache``) reads only the saved rules in the
     settings view, never their recipients; the worker's own gate (``fetch``) takes only confirmed ones."""
     it = intent(work.get("metadata")) if isinstance(work, Mapping) else None
-    if it is None or it.get("decided") or isinstance(work.get(RESULT_KEY), Mapping):
+    if it is None or not it.get("revision") or it.get("decided") or isinstance(work.get(RESULT_KEY), Mapping):
         return []
     from ouroboros import routing_policy
     from ouroboros.usage_admission import task_route
 
     try:
-        if read == "fetch":
-            policy = routing_policy.get_policy()
-            evaluator = policy and routing_policy.ask_binding(policy["router"], router=True)
-        else:
-            policy = routing_policy.normalize_policy(routing_policy.saved_profile()["policy"])
-            evaluator = policy and policy["evaluator"]
-        if not evaluator or (it.get("revision") and it["revision"] != routing_policy.policy_revision()):
-            return []
-        router = task_route(_on(work, evaluator))
-        return [[router, task_route(_on(work, option))] for option in policy["options"]]
+        with route_choice.live_route_scope():
+            if it["revision"] != routing_policy.policy_revision():
+                return []
+            policy = (routing_policy.get_policy() if read == "fetch" else
+                      routing_policy.normalize_policy(routing_policy.saved_profile()["policy"]))
+            if policy is None:
+                return []
+            router = _evaluator_route(policy["evaluator"])
+            return [[router, task_route(_on(work, option))] for option in policy["options"]]
     except Exception:
         log.debug("Routing rules give no other door path", exc_info=True)
         return []
@@ -485,9 +516,11 @@ def carried(predecessor: Mapping) -> dict:
     it, mark, approval = intent(held) or {}, predecessor.get(MARK_KEY), held.get(APPROVAL_KEY)
     found = predecessor.get(RESULT_KEY) if isinstance(predecessor.get(RESULT_KEY), Mapping) else {}
     halt = predecessor.get(HALT_KEY) if isinstance(predecessor.get(HALT_KEY), Mapping) else it.get("halt")
-    if (not it and not found) or (_owner_act(predecessor) and not (halt and halt.get("kind") == "stopped")):
+    if (not it and not found) or (owner_act(predecessor) and not (halt and halt.get("kind") == "stopped")):
         return {}
-    local = {"local_only": True} if predecessor.get(LOCAL_KEY) is True or it.get("local_only") else {}
+    facts = {key: True for key in ("policy_absent", "local_only") if it.get(key)}
+    if predecessor.get(LOCAL_KEY) is True:
+        facts["local_only"] = True
     revision = mark.get("revision") if isinstance(mark, Mapping) else held.get(REVISION_KEY)
     if halt:
         kind = str(halt.get("kind")) if halt.get("kind") in _HALTS else "unrecorded"
@@ -501,8 +534,8 @@ def carried(predecessor: Mapping) -> dict:
         kept = {"carried": _result("unavailable", "", _WORDS["unknown"])}
     else:
         return {INTENT_KEY: {**{key: value for key, value in it.items() if key in ("revision", "room", "inherited")},
-                             **local}}
-    return {INTENT_KEY: {"decided": kept["carried"]["status"], **kept, **local},
+                             **facts}}
+    return {INTENT_KEY: {"decided": kept["carried"]["status"], **kept, **facts},
             **({REVISION_KEY: revision} if isinstance(revision, str) and revision else {}),
             **({APPROVAL_KEY: approval} if isinstance(approval, str) and approval and not halt else {})}
 
@@ -528,7 +561,7 @@ def _lead(row: Optional[Mapping]) -> Optional[dict]:
     return route_choice.lead_snapshot(((row or {}).get("metadata") or {}).get(route_choice.LEAD_KEY))
 
 
-def _owner_act(row: Optional[Mapping]) -> bool:
+def owner_act(row: Optional[Mapping]) -> bool:
     """My human chose this work's model (``owner_model``: the act's receipt is durable on the document, and its lead
     is theirs: their own model, one their cited words chose, or an explicit Follow of Main). Return and wait happen
     only on running work, and work runs without a routing record only on their act."""
@@ -539,12 +572,18 @@ def _owner_act(row: Optional[Mapping]) -> bool:
     lead = _lead(row)
     if lead and lead["source"] in _OWNER_ACTS:
         return True
-    return bool(lead and lead["source"] == "main" and (act.get("action") == "follow" or (
-        act.get("action") in ("return", "wait") and not isinstance(row.get(RESULT_KEY), Mapping))))
+    if not lead or lead["source"] != "main":
+        return False
+    if act.get("action") == "follow":
+        return True
+    from ouroboros.owner_model import primary_choice_id
+
+    return act.get("action") in ("return", "wait") and (
+        bool(primary_choice_id(act)) or not isinstance(row.get(RESULT_KEY), Mapping))
 
 
 def _result(status: str, model: str, reason: str) -> dict:
-    return {"status": status, "model": model, "reason": " ".join(str(reason or "").split())[:REASON_CHARS]}
+    return {"status": status, "model": model, "reason": reason}
 
 
 def _adopt(ctx: Any, metadata: dict, row: Mapping) -> None:
@@ -558,7 +597,7 @@ def _adopt(ctx: Any, metadata: dict, row: Mapping) -> None:
             metadata[key] = held[key]
         elif key != route_choice.LEAD_KEY:
             metadata.pop(key, None)
-    result, mark, owner = row.get(RESULT_KEY), row.get(MARK_KEY), _owner_act(row)
+    result, mark, owner = row.get(RESULT_KEY), row.get(MARK_KEY), owner_act(row)
     if not (isinstance(result, Mapping) and result.get("status") in STATUSES and result.get("model")):
         if owner:
             metadata.pop(INTENT_KEY, None)  # they chose before the rules did: nothing of the rules stays
@@ -613,8 +652,8 @@ class _Decision:
         self.local_only, self.token = bool(it.get("local_only")), ""
 
     def steered(self, row: Optional[Mapping]) -> bool:
-        """My human chose this work's model (``_owner_act``): their act stands, before admission or meanwhile."""
-        return _owner_act(row)
+        """My human chose this work's model (``owner_act``): their act stands, before admission or meanwhile."""
+        return owner_act(row)
 
     def facts(self) -> dict:
         """The document-only facts every record of this decision keeps (the local-only rules it was routed under)."""
@@ -670,7 +709,7 @@ class _Decision:
         """``unavailable``: the admitted ordinary carrier runs, if it may: never while the rules are unread or a
         recipient they need is unconfirmed (lost consent halts; ``checked``: the caller just read that), never to the
         cloud for local-only rules."""
-        if not checked:
+        if not (checked or self.it.get("policy_absent")):
             state = _profile()[0]
             if state in _LOST:
                 return self.halt(_LOST[state], state)
@@ -750,7 +789,8 @@ def decide(ctx: Any, task: Mapping, metadata: dict) -> Optional[dict]:
             run.steered(row) or (isinstance(result, Mapping) and result.get("model"))):
         _adopt(ctx, metadata, row)  # my human's act, or an earlier attempt's decision
         return None
-    run.local_only = bool(run.local_only or row.get(LOCAL_KEY) is True or saved_local_only(None))
+    run.local_only = bool(run.local_only or row.get(LOCAL_KEY) is True
+                          or (not it.get("policy_absent") and saved_local_only(None)))
     if stored:
         return run.again(row)  # an earlier attempt's halt stands until my human's own model act (a Stop, always)
     if halted:  # a Continue's predecessor ended on it: so does this one, recorded on its own document
@@ -760,47 +800,45 @@ def decide(ctx: Any, task: Mapping, metadata: dict) -> Optional[dict]:
     if run.admitted and it.get("inherited") and run.admitted["source"] == "room" and not run.admitted.get("copied"):
         metadata.pop(INTENT_KEY, None)  # the destination room bound a model of its own by admission: it outranks
         return None
-    state, policy = _profile()
-    if state in _LOST:  # the rules unread now, or a recipient they need unconfirmed: lost consent, no other model
-        return run.halt(_LOST[state], state)
-    now, left = time.monotonic(), _time_left(ctx, task)
-    if left is not None and left <= 0:  # its own time is spent: no lead opens, and no router is asked
-        return run.record(_result("unavailable", "", _WORDS["expired"]))
-    if row.get(MARK_KEY):
-        return run.fallback(_WORDS["unknown"], checked=True)  # an earlier dispatch's outcome is unknown: never again
-    if it.get("room") and it["room"] != str(task.get("project_id") or metadata.get("project_id") or ""):
-        return run.fallback(_WORDS["room"], checked=True)
-    if policy is None:
-        return run.fallback(_WORDS["off"], checked=True)
-    from ouroboros import routing_policy
+    from ouroboros.extension_routing import model_router_publication
+    from ouroboros.work_sources import open_work_sources
 
-    try:
-        current = routing_policy.policy_revision()
-        evaluator = routing_policy.ask_binding(policy["router"], router=True)
-    except Exception:
-        log.warning("Routing rules unreadable at the start of %s", run.task_id, exc_info=True)
-        return run.halt("unread")
-    if not current:  # the profile changed under this read: nothing proves the rules stand or are off
-        return run.halt("unread")
-    if it.get("revision", current) not in ("", current):
-        return run.fallback(_WORDS["changed"], checked=True)
-    if not evaluator:  # the router's own agreement fell since the profile was read
-        return run.halt("consent", "router")
+    with route_choice.live_route_scope():
+        state, policy = ("off", None) if it.get("policy_absent") else _profile()
+        if state in _LOST:  # the rules unread now, or a recipient they need unconfirmed: no other model
+            return run.halt(_LOST[state], state)
+        now, left = time.monotonic(), _time_left(ctx, task)
+        if left is not None and left <= 0:  # this work's own time is spent
+            return run.record(_result("unavailable", "", _WORDS["expired"]))
+        if row.get(MARK_KEY):  # an earlier dispatch's outcome is unknown: never again
+            return run.fallback(_WORDS["unknown"], checked=True)
+        if it.get("room") and it["room"] != str(task.get("project_id") or metadata.get("project_id") or ""):
+            return run.fallback(_WORDS["room"], checked=True)
+        if policy is None:
+            return run.fallback(_WORDS["off_at_admission" if it.get("policy_absent") else "off"], checked=True)
+        current = _revision(None)
+        if not current:
+            return run.halt("unread")
+        if not (accepted := it.get("revision")) or accepted != current:
+            return run.fallback(_WORDS["changed" if accepted else "unbound"], checked=True)
+        evaluator = {**policy["evaluator"], "reads": policy["reads"]}  # active_profile confirmed this exact snapshot
     if _pays(task, evaluator):
-        return run.fallback(_WORDS["limit"], checked=True)
+        return run.fallback(_WORDS["limit"])
+    publication = model_router_publication(policy["router"])
+    if publication is None:
+        return run.fallback(_WORDS["router"].format(code="not_found"))
     try:
-        from ouroboros.work_sources import open_work_sources
-
-        sources = open_work_sources(task, ctx=ctx, reads=list(evaluator.get("reads") or ()))
+        reads = evaluator["reads"] if "read_sources" in publication["permissions"] else ()
+        sources = open_work_sources(task, ctx=ctx, reads=list(reads))
     except Exception:
         log.warning("Work sources unavailable to the router of %s", run.task_id, exc_info=True)
-        return run.fallback(_WORDS["sources"], checked=True)
+        return run.fallback(_WORDS["sources"])
     return _ask(run, policy, current, evaluator, sources, now + min(DECISION_DEADLINE_SEC, (
-        DECISION_DEADLINE_SEC if left is None else left)))
+        DECISION_DEADLINE_SEC if left is None else left)), publication=publication)
 
 
 def _ask(run: _Decision, policy: Mapping, revision: str, evaluator: Mapping, sources: Any,
-         deadline: float) -> Optional[dict]:
+         deadline: float, *, publication: Mapping) -> Optional[dict]:
     """Mark the dispatch, ask the router once by ``deadline`` (monotonic: its own bound or this work's remaining
     time, the nearer, which ``extension_routing`` enforces), check the answer again after it, record the lead."""
     from ouroboros import routing_policy
@@ -828,7 +866,8 @@ def _ask(run: _Decision, policy: Mapping, revision: str, evaluator: Mapping, sou
     try:
         from ouroboros.extension_routing import dispatch_model_router
 
-        answer = dispatch_model_router(run.ctx, policy["router"], request, sources=sources, deadline=deadline)
+        answer = dispatch_model_router(run.ctx, policy["router"], request, sources=sources, deadline=deadline,
+                                       publication=publication)
     except Exception as exc:
         code = _code(exc)
         if code in ("stopped", "recipient_unconfirmed"):
@@ -849,9 +888,9 @@ def _ask(run: _Decision, policy: Mapping, revision: str, evaluator: Mapping, sou
     if not approval:  # its agreement is gone since: no other model takes its place
         return run.halt("consent", "lead")
     if answer is None:  # at a reached limit a paid default is no choice of the router's: the ordinary carrier runs
-        return (run.fallback(_WORDS["paid_default"]) if default["id"] in paid
+        return (run.fallback(_WORDS["paid_default"]) if _paid(run.task, (default,))
                 else run.settle(chosen, "default", _WORDS["abstained"], approval))
-    return run.settle(chosen, "selected", str(answer.get("reason") or ""), approval)
+    return run.settle(chosen, "selected", answer["reason"], approval)
 
 
 def _availability(routing_policy: Any, revision: str) -> Mapping:
@@ -881,30 +920,15 @@ def _window(evaluator: Mapping) -> Optional[int]:
     if evaluator.get("use_local"):
         return None
     try:
-        from dataclasses import replace
-
-        from ouroboros import capability_evidence as ce
-        from ouroboros.context_window import resolve_window, route_observation_scope
+        from ouroboros.llm_helper_window import cached_helper_window
         from ouroboros.llm_routing import resolve_target
 
         target = resolve_target(str(evaluator.get("model") or ""))
-        provider = str(target.get("provider") or "")
-        if provider in ("", "claudexor", "local"):
-            return None
-        identity = target.get("capability_route") or target
-        model = str(identity.get("model") or target.get("requested_model") or target.get("resolved_model") or "")
-        route = dict(provider=provider, model=model, base_url=identity.get("base_url", ""), options={}, use_local=False)
-        root = ce.canonical_evidence_root()
-        evidence = ce.probe(root, provider=provider, model=model, base_url=route["base_url"], allow_fetch=False,
-                            include_response_limit=False, target=target, api_key=target.get("api_key", ""))
-        record = resolve_window(evidence, 0, root=root, publish=False,
-                                observation_fp=route_observation_scope(route, None, target=target))
-        if record.input and record.input.source == "accepted":  # an accepted input is a lower bound, not a window
-            record = replace(record, input=None)
-        return int(record.usable) if record.usable else None
+        if target.get("provider") != "local" and (window := cached_helper_window(target, publish=False)) is not None:
+            return window[0].usable
     except Exception:
         log.debug("Router window unknown before routing", exc_info=True)
-        return None
+    return None
 
 
 def _time_left(ctx: Any, task: Mapping) -> Optional[float]:
@@ -953,8 +977,9 @@ def _pays(task: Mapping, evaluator: Mapping) -> bool:
     runs without paying for a router). An unreadable answer leaves it to that call's own reservation."""
     try:
         from ouroboros.usage_admission import needs_paid_admission
+        from ouroboros.usage_origin import payer_root
 
-        return bool(needs_paid_admission(_on(task, evaluator)))
+        return needs_paid_admission(_evaluator_route(evaluator), root=payer_root(task))
     except Exception:
         log.debug("Router admission unreadable before routing", exc_info=True)
         return False

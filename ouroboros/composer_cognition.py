@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import re
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -143,9 +144,21 @@ def ordinary_model_choice(choice: Mapping[str, Any]) -> dict:
     return dict(choice)
 
 
-def project_processing_choice(project: Mapping[str, Any]) -> str:
-    """A Project's own processing tier, or ``""`` (Default) for a row without a readable one."""
+def _project_saved_tier(project: Mapping[str, Any]) -> str:
     return _tolerant_tier(project.get("processing_choice"), f"Project {project.get('id')!r}")
+
+
+def project_processing_choice(project: Mapping[str, Any]) -> str:
+    """The Project's own tier for new work. A legacy Ultrafast beside Rules names no recipient."""
+    tier = _project_saved_tier(project)
+    return "" if tier == "ultrafast" and project_model_choice(project)["kind"] == "rules" else tier
+
+
+RULES_ULTRAFAST_REFUSAL = "Ultrafast requires a concrete recipient. Choose a model before confirming it."
+
+
+class ChatRouteUnconfirmed(ValueError):
+    """The chat's Ultrafast was not confirmed for the recipient of new work; nothing was saved."""
 
 
 def main_chat_saved(settings: Mapping[str, Any]) -> tuple[dict, str, str]:
@@ -359,11 +372,15 @@ def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, se
     # An Ultrafast confirmed for one destination is assigned with it, so the work asks it of that one alone.
     extra = {}
     if saved["model_choice"]["kind"] == "rules":  # what the rules' intent keeps of this acceptance (``route_rules``)
-        from ouroboros.route_rules import saved_local_only
+        from ouroboros.route_choice import live_route_scope
+        from ouroboros.route_rules import saved_local_only, saved_routing_absent
         from ouroboros.routing_policy import policy_revision
 
-        extra = {"routing_revision": policy_revision(settings), "routing_room": str(saved.get("project_id") or ""),
-                 **({"routing_local_only": True} if saved_local_only(settings) else {})}
+        # An empty revision alone cannot distinguish no policy from an unreadable one. Keep the three facts from one view.
+        with live_route_scope() if settings is None else nullcontext():
+            extra = {"routing_revision": policy_revision(settings), "routing_room": str(saved.get("project_id") or ""),
+                     **({"routing_local_only": True} if saved_local_only(settings) else {}),
+                     **({"routing_policy_absent": True} if saved_routing_absent(settings) else {})}
     return {"model_choice": saved["model_choice"], "processing_choice": saved["processing_choice"], **extra,
             **{key: saved[key] for key in ("model_choice_copied", "processing_route", "processing_connection") if key in saved}}
 
@@ -463,6 +480,10 @@ def _apply_project_model_choice(project: dict, current: dict) -> tuple[dict, dic
     if current != previous and project.pop("processing_choice_copied", None) is True:
         # A tier copied once from Main drops when the room rejoins Main or moves to another model.
         project.pop("processing_choice", None)
+    if "rules" in (previous["kind"], current["kind"]) and _project_saved_tier(project) == "ultrafast":
+        # No recipient is bound by the rules. A legacy tier left on a ruled room must not come back on exit either.
+        project.pop("processing_choice", None)
+        project.pop("processing_choice_copied", None)
     if current == MAIN_REFERENCE:
         project.pop("model_choice", None)
     else:
@@ -686,6 +707,8 @@ def update_project_processing_choice(drive_root: Any, project_id: str, tier: Any
     current = normalize_call_tier(tier)
 
     def change(project: dict) -> tuple[str, str]:
+        if current == "ultrafast" and project_model_choice(project)["kind"] == "rules":
+            raise ChatRouteUnconfirmed(RULES_ULTRAFAST_REFUSAL)
         previous = project_processing_choice(project)
         project.pop("processing_choice_copied", None)
         if current:

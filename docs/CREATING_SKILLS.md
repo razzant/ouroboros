@@ -2568,28 +2568,24 @@ The host checks between whole calls for extensions that never ask. Bundled `unix
 
 ### Model routers, `ask_model` and `read_source`
 
-With `plugin_api: "2.8"` an extension can choose the model a work starts on and ask the owner's configured model from
-its own code, in both execution modes. The host keeps the provider key, the payment, the recipient check, Stop and the
-deadline.
+With `plugin_api: "2.8"` an extension can route new work and ask a configured model from its own code in either
+execution mode. The host keeps the key and enforces budget, recipient, Stop and deadline. Routing and tool bindings
+follow the confirmed publication's accepted bytes and installation. Replacement code needs fresh confirmation in
+Settings › Models; a matching skill or router name does not carry the grant.
 
 `api.register_model_router(name, handler, *, title, description="", timeout_sec=30)` (permission `model_router`)
-publishes `<skill>:<name>`; `title` and `description` name it in Settings › Models. While the owner's routing rules name
-it, the host calls the synchronous `handler(request)` at most once per work, before the work's model is bound, for at
-most `timeout_sec` (1–300 s), counted from the call's start (out of process, its child's start included), or less if
-the work's own time ends sooner. The request (`ouroboros.model_route/1`, `ouroboros/contracts/model_routing.py`) carries
-the owner's `rules`, the `room`, the evaluator `model`, the `work` (its own words, the ref of the message it answers,
-its attachments and `reply_excerpt`, the sender's selected text when the target is readable, otherwise `null`), the
-`conversation`, the owner's `decisions`, the offered `options` (`{id, name, model, local, available,
-reason}`) and the `default`; fields are additive. Answer `{"option": <an offered, available id>, "reason": <short
-text>}`, or `None` to abstain, and the host takes the `default`. A router that lacks what it needs abstains rather than
-guessing. Any other answer, an exception or a late answer is refused, and which model runs then is the host's decision.
-Conversation pages follow the source room and its moved work. An admitted correction from the current Project can
-link its exact Reply there without adding that room's history. Corrections hold the owner's own later words, each
-with its `reply_to` and `reply_excerpt`. Card terms, including a living card's plain publication, need decision reads.
-A permitted Reply without a bound answer links the published terms (`kind: "question"`); a late press links its
-recorded decision instead. `work.text` keeps only the typed words of an opening form. A later recorded decision has
-`after_opening: true`; a living-card press carried only by mail without a bindable chat row remains a gap.
-Staged-file reports do not become conversation text.
+publishes `<skill>:<name>` in Settings › Models. When the active rules name it, the synchronous `handler(request)`
+runs at most once per work, before the lead is bound. Its `timeout_sec` (1–300 s) includes child startup and is
+bounded by the time left for the work. See [`ouroboros.model_route/1`](../ouroboros/contracts/model_routing.py)
+for request, answer and source fields. Return an available offered option with its reason or `None` to abstain;
+the host tries the configured default on abstention and owns fallback after refusal.
+
+Read only what bears on the choice. Conversation paging follows the source room; an addressed correction in the
+current Project can link its Reply there without adding that room's history. Later verified files, including a
+file-only correction, have their own refs; the opening attachment list stays intact. Use the contract's order and
+slot facts for later acts, keeping unordered acts uncertain. For example, when “use the revised brief” follows an
+accepted card answer, read the decision's terms and answer, then the file addressed with the correction. If the
+relative order or the decisive source is unavailable and would change the choice, abstain.
 
 Inside the router's call, and inside a tool call made for a task:
 
@@ -2598,26 +2594,21 @@ Inside the router's call, and inside a tool call made for a task:
   `{"role": "system" | "user" | "assistant", "content": str}`, without tools. It returns `{"text", "model",
   "truncated", "usage"}` (`usage`: `input_tokens`, `output_tokens`, `cost_usd`, each `None` when unknown), paid from
   the calling work's budget.
-- `api.read_source(ref, *, start=0, limit=None)` (permission `read_sources`) reads one source of the calling work:
-  `"work"`, or a ref from the router's request or an earlier page's `refs`. A page is `{"ref", "kind", "author", "ts",
-  "text", "complete", "next", "refs"}`. Follow `next` to reconstruct `text` before parsing JSON: a conversation page
-  holds a row array and points back with `previous`; a decision holds `{"question": str, "answer": str}`; a file
-  whose bytes hold no text is an empty page with a `text_unavailable` gap. The host reads only what the owner allows
-  for this work, by ref rather than path or memory address.
+- `api.read_source(ref, *, start=0, limit=None)` (permission `read_sources`) reads `"work"` or a granted ref from
+  this invocation. Join `text` slices via `next` before parsing JSON. A message read can give a verified Reply ref;
+  read that target separately and use its kind to distinguish published terms from a recorded answer. Non-text
+  files report `text_unavailable`. Use the source contract above for page fields and further references.
 
-Both calls are synchronous; in process call them off the event loop. They answer only while the call runs: at
-`register`, in an unload callback, a route, a WebSocket handler, a companion or a thread started without the call's
-context they raise `unbound` (out of process the child stays bound to its call, all threads, until it returns). A
-refusal is a `HostCallError` with a `code`: `not_permitted`, `unbound`, `not_found`, `too_large` (arguments or answer
-over 16 MiB), `stopped`, `budget`, `deadline`, `model_unavailable`, `recipient_unconfirmed` (the owner no longer
-confirms that model), `context_overflow` (the request did not fit the bound model's context window), `failed` or
-`invalid`. The host reads Stop, the routing rules and the owner's binding again once a model is free, before each
-send and after each read: a page read under a grant the owner narrowed meanwhile is
-withheld, and a router whose call met a withdrawn consent has its answer refused. A router without `read_sources`
-receives the request with no conversation, decisions or memory and no ref to follow, and inside a router's call
-`read_memory` is `unavailable`: a router reads its work only through `read_source`. Out of process, the child of a
-router, or of a tool whose skill declares `ask_model` or `read_sources`, carries these calls on its stdout, so the
-extension's own prints go to stderr.
+Both calls are synchronous; call them off the event loop in process. Bindings end when the handler returns, including
+in a child before async cleanup, and expired calls cannot answer. Registration, routes, WebSocket handlers,
+companions, unload callbacks and threads without the call's context have no binding. Child host calls use stdout;
+the extension's prints go to stderr. Refusals are `HostCallError` (`HOST_CALL_CODES` in the linked contract).
+
+The host rechecks the publication, Stop and the grant at the read/send boundaries, including after a model slot
+wait. It withholds a page whose grant changed while it read, or a router answer after consent was withdrawn. Once
+a tool receives a page, later sends in that invocation use the same route, recipient and read grant. A different
+binding requires a fresh invocation and fresh reads under that binding. Without `read_sources`, routing gets no
+related sources or refs; `read_memory` remains unavailable inside the router.
 
 ### Reporting a permission the skill lacks
 

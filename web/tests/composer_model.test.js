@@ -1992,6 +1992,27 @@ test('rules saved elsewhere since the sheet showed them refuse the choice: the r
     r.controls.destroy();
 });
 
+test('a Rules receipt leaves no Ultrafast on the capsule or strip before another state body arrives', async () => {
+    for (const projectId of ['', 'p7']) {
+        const r = room({ projectId, tier: 'ultrafast' });
+        r.controls.syncState(r.state({ model_routing: RULES() }));
+        assert.equal(r.tierWord(), 'Ultrafast');
+        // The previous Main server omitted its post-write tier. The current Project receipt gives Default explicitly.
+        r.modelAnswer.value = { ...RULED(projectId), ...(projectId ? { processing_choice: '' } : {}) };
+        await r.open();
+        await r.take('rules');
+        await r.controls.pendingSave();
+        assert.deepEqual([r.value(), r.tierWord()], ['By my rules', '']);
+        assert.notEqual(r.el.dataset.tier, 'ultrafast');
+        await r.open();
+        const offered = r.strip().querySelectorAll('.model-tier-seg').filter((node) => !node.hidden);
+        assert.ok(offered.some((node) => node.dataset.tier === 'standard'), 'ordinary choices still work under Rules');
+        assert.ok(offered.every((node) => node.dataset.tier !== 'ultrafast'), 'Ultrafast is not offered under Rules');
+        assert.deepEqual([r.tierPosts(), r.asked], [[], []]);
+        r.controls.destroy();
+    }
+});
+
 test('Save and use hands the confirmed profile to its suspended composer and arms one message before any new state read', async () => {
     const r = room({ projectId: '' });
     r.controls.syncState(r.state({ model_routing: { ...RULES('r1'), policy: null } }));

@@ -108,6 +108,37 @@ def test_same_message_and_reply_target_keep_distinct_sender_selections(tmp_path)
         assert hidden.request["work"]["reply_to"] is None and hidden.request["work"]["reply_excerpt"] is None
 
 
+def test_exact_reply_to_main_project_answer_uses_its_author_not_the_host_notice(tmp_path, monkeypatch):
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from supervisor import message_bus
+
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    # A Project completion mirror is evidence of an existing registry, not of a new profile.
+    atlas = create_project(tmp_path, "atlas", settings={})
+    foreign = create_project(tmp_path, "foreign", settings={})
+    answer, passage = "**Atlas**\n\nUse the wide chart", "wide chart"
+    row = message_bus.log_chat("system", 1, 0, "Internal lifecycle notice", record_type="project_completion_summary",
+                               message_meta={"completion_answer": answer, "project_id": atlas["id"]})
+    reply = stored_reply(ingress_reply(tmp_path, {"reply_to": _reply(row)["address"],
+                                                 "reply_excerpt": {"text": passage, "start_utf16": len("Atlas\n\nUse the ")}}))
+    task = _send(tmp_path, _row(tmp_path, 2, "Go ahead", reply_to=reply))
+    ctx = _ctx(tmp_path, task)
+    view = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"])
+    work = view.request["work"]
+    assert work["reply_excerpt"] == passage
+    target = view.read_source(work["reply_to"])
+    assert (target["kind"], target["author"], target["text"]) == ("message", "Ouroboros", answer)
+    assert "Internal lifecycle notice" not in json.dumps((target, view.request))
+    assert all(item.get("out_of_page") for item in view.request["conversation"]["rows"])
+    assert work_sources.open_work_sources(task, ctx=ctx, reads=["decisions"]).request["work"]["reply_to"] is None
+    other = _send(tmp_path, _row(tmp_path, 3, "Go ahead", chat=foreign["chat_id"], reply_to=reply))
+    hidden = work_sources.open_work_sources(other, ctx=_ctx(tmp_path, other, project=foreign["id"]), reads=["conversation"])
+    assert hidden.request["room"] == {"kind": "project", "name": foreign["name"]}
+    assert hidden.request["work"]["reply_to"] is None and hidden.request["work"]["reply_excerpt"] is None
+    assert {"kind": "reply", "code": "not_found"} in hidden.request["gaps"]
+    assert passage not in json.dumps(hidden.request)
+
+
 @pytest.mark.parametrize("stamps", [(32, 21, 33), (23, 23, 23)], ids=["out-of-time-order", "equal-times"])
 def test_selected_reply_has_a_page_position_only_if_the_page_holds_it(tmp_path, stamps):
     before = _row(tmp_path, 1, "Before the original", direction="out")
@@ -242,6 +273,38 @@ def test_published_quiz_decision_reaches_reader_from_far_away(tmp_path, monkeypa
     assert answer_row["truncated"] and answer_row["text"] == decision["answer"]
     assert answer_row["ref"] in page["refs"]
     assert json.loads(_read_all(history, answer_row["ref"], size=31)) == full
+
+
+@pytest.mark.parametrize("answer_first", [True, False], ids=["before-correction", "after-correction"])
+def test_on_demand_late_decision_orders_against_unchanged_captured_correction(tmp_path, answer_first):
+    card = _row(tmp_path, 1, "Which module?", direction="out", type="quiz", task_id=ASKER,
+                client_message_id=f"quiz_publication:{ASKER}:{QUIZ}",
+                quiz={"quiz_id": QUIZ, "question": "Which module?", "options": ["UI", "Storage"]})
+    message = _row(tmp_path, 2, "I prefer the first", reply_to=_reply(card))
+    task = _send(tmp_path, _row(tmp_path, 3, "Have a look"))
+
+    def answer():
+        _row(tmp_path, 5, "host answer display", direction="out", type="quiz_answer", source="owner_quiz_answer",
+             task_id=ASKER, client_message_id=f"quiz_answer:{ASKER}:{QUIZ}",
+             quiz={"quiz_id": QUIZ, "state": "answered", "answered_index": 1, "answered_at": _stamp(5)})
+
+    if answer_first:
+        answer()
+    correction = _row(tmp_path, 5, "Actually keep the first option")
+    task["metadata"]["owner_corpus"] = [{**owner_row_source(correction)[0], "source": "direct_incoming"}]
+    if not answer_first:
+        answer()
+    view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation", "decisions"])
+    assert view.request["decisions"] == []
+    indexed, = view.request["corrections"]
+    assert indexed["after_order"] == 1
+    earlier = next(row for row in view.request["conversation"]["rows"] if row["text"] == message["text"])
+    ref, = view.read_source(earlier["ref"])["refs"]
+    decision = view.read_source(ref, limit=11)
+    assert (decision["kind"], decision["ts"], decision["after_opening"]) == ("decision", indexed["ts"], True)
+    assert decision["after_slot"] == (0 if answer_first else 1) and "after_order" not in decision
+    assert "pressed option 2" in json.loads(_read_all(view, ref))["answer"]
+    assert view.read_source("work")["sources"]["corrections"][0]["after_order"] == 1
 
 
 def test_reply_to_an_open_card_keeps_the_terms_without_making_a_choice(tmp_path):
@@ -416,6 +479,7 @@ def test_selected_start_source_and_destination_project_are_distinct(tmp_path, mo
     assert view.request["room"] == {"kind": "project", "name": "Destination Room"}
     assert view.request["work"]["text"] == "Yes, implement it"
     assert view.request["work"]["objective"] == "Drafted by the running agent"
+    assert view.request["work"]["objective_available"] is True and view.request["work"]["objective_truncated"] is False
     assert [row["text"] for row in view.request["conversation"]["rows"]] == [plan["text"]]
     assert moved["text"] not in json.dumps(view.request)
     note, = view.request["memory"]
@@ -426,6 +490,61 @@ def test_selected_start_source_and_destination_project_are_distinct(tmp_path, mo
     excerpt = view.read_source(hook["sources"]["conversation"])
     assert json.loads(excerpt["text"])[0]["text"] == plan["text"]
     assert "source project notes" not in json.dumps(view.request)
+
+
+def test_long_promoted_objective_is_marked_apart_from_actual_opening_text(tmp_path):
+    task = _send(tmp_path, _row(tmp_path, 1, "Do it"))
+    objective = "Ada, write a small parser.\n" * 450 + "Retain the original header."
+    task.update(source="promote_chat_to_task", objective=objective)
+    view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=[])
+    work = view.request["work"]
+    assert (work["text"], work["truncated"], work["objective_truncated"], work["objective_available"]) == ("Do it", False, True, True)
+    portal = view.read_source("work")
+    assert portal["sources"]["objective_truncated"] is True and work["objective_ref"] in portal["refs"]
+    assert _read_all(view, work["objective_ref"]) == objective
+
+
+def test_telegram_physical_collision_and_directed_reply_keep_separate_logical_pages(tmp_path, monkeypatch):
+    from supervisor import message_bus
+    from tests.test_chat_references import _bot_message, _drain, _reply_world, _route, _web_bridge
+
+    bridge, _ = _web_bridge(tmp_path, monkeypatch)
+    project = _reply_world(tmp_path)
+    chat = project["chat_id"]
+
+    def physical(mid, words):
+        row, _ = message_bus.accept_local_message(bridge, tmp_path, words, chat_id=chat, user_id=chat,
+                                                  client_message_id=f"tg:123:{chat}:{mid}", source="skill:telegram",
+                                                  transport={"kind": "telegram", "conversation_id": str(chat), "bot_id": "123"})
+        return row
+
+    physical(10, "Older physical owner words")
+    _drain(bridge)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    meta, _ = owner_row_source(physical(11, "A physical opener"))
+    _drain(bridge)
+    message_bus.send_with_budget(chat, "Physical owner's answer", task_id="ordinary-turn", progress_meta={"origin_message_ref": meta})
+    _row(tmp_path, 2, "Private Project words", chat=chat, direction="out")
+    _row(tmp_path, 3, "Main conversation", direction="out")
+    opening = physical(12, "Finish it")
+    started, _, _ = _route(bridge, tmp_path, monkeypatch, opening, chat=chat)
+    ((args, settings),) = started
+    assert args[0] == chat and not settings["task_metadata"].get("project_id")
+    ordinary = _send(tmp_path, opening)
+    view = work_sources.open_work_sources(ordinary, ctx=_ctx(tmp_path, ordinary), reads=["conversation"])
+    assert view.request["room"] == {"kind": "main", "name": "Main"}
+    assert [row["text"] for row in view.request["conversation"]["rows"]] == [
+        "Older physical owner words", "A physical opener", "Physical owner's answer", "Main conversation"]
+
+    opening = _bot_message(bridge, tmp_path, "task:helper", mid=13, text="And for the project?")
+    started, _, _ = _route(bridge, tmp_path, monkeypatch, opening)
+    ((args, settings),) = started
+    assert args[0] == chat and settings["task_metadata"]["project_id"] == project["id"]
+    directed = _send(tmp_path, opening)
+    directed.update(chat_id=chat, project_id=project["id"])
+    view = work_sources.open_work_sources(directed, ctx=_ctx(tmp_path, directed, project=project["id"]), reads=["conversation"])
+    assert view.request["room"] == {"kind": "project", "name": project["name"]}
+    assert [row["text"] for row in view.request["conversation"]["rows"]] == ["Private Project words"]
 
 
 def test_project_pages_find_rows_written_in_main_before_a_move(tmp_path):
@@ -508,6 +627,70 @@ def test_only_addressed_mail_reads_and_does_not_acknowledge(tmp_path):
     hidden = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["decisions"])
     assert not hidden.read_source("work")["sources"]["corrections"]
     assert mail.read_bytes() == before and drain_owner_entries(tmp_path, task["id"])[0]["msg_id"] == "a"
+
+
+def test_host_direct_work_reply_contributes_exact_words_and_selection_not_passive_copies(tmp_path):
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from ouroboros.owner_relay import owner_quote, write_relay
+
+    task = _send(tmp_path, _row(tmp_path, 1, "Let's plan"))
+    proposal = _row(tmp_path, 2, "Keep the original labels", direction="out", task_id=task["id"])
+    selected = stored_reply(ingress_reply(tmp_path, {"reply_to": _reply(proposal)["address"],
+                                                     "reply_excerpt": {"text": "original labels", "start_utf16": 9}},
+                                          route_work=True))
+    addressed = _row(tmp_path, 3, "Proceed with that version", reply_to=selected)
+    passive = _row(tmp_path, 4, "Unrelated but also authored")
+    for row, routed in ((addressed, True), (passive, False)):
+        digest = owner_row_source(row)[0]["row_sha256"]
+        _, fresh = write_relay(tmp_path, task["id"], relay_id=f"work-reply:{digest}", note="",
+                               quotes=[owner_quote(tmp_path, row)], chat_id=1, teller_task_id="",
+                               work_reply=True, host_carried=None if routed else {"went_to": "routed:head"})
+        assert fresh
+    view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"])
+    correction, = view.request["corrections"]
+    assert (correction["text"], correction["author"], correction["reply_excerpt"], correction["after_order"]) == (
+        addressed["text"], "Owner", "original labels", 1)
+    assert view.read_source(correction["reply_to"])["text"] == proposal["text"]
+    hidden = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["decisions"])
+    assert not hidden.request["corrections"]
+    assert passive["text"] not in json.dumps(view.request)
+
+
+def test_addressed_live_presses_keep_only_sealed_card_terms_in_decisions(tmp_path):
+    from ouroboros.owner_mailbox import KIND_CARD_INPUT
+    from supervisor.card_delivery import card_identity
+
+    card_id = "card_" + "a4" * 8
+    card = _row(tmp_path, 1, "Transport fallback only", direction="out", task_id=ASKER, type="card",
+                card=card_identity({"card_id": card_id, "title": "Current layout", "kind": "components", "revision": 1}))
+    task = _send(tmp_path, _row(tmp_path, 2, "Draft the layout"))
+    for request, label, in_chat in (("second", "Accept wide layout", True), ("third", "Keep a backup", False)):
+        press = {"task_id": ASKER, "card_id": card_id, "request_id": request,
+                 "submission": {"label": label, "title": "Current layout", "values": {}, "form": False, "at": _stamp(3)}}
+        client = f"card_input:{card_id}:{request}"
+        if in_chat:
+            row = _row(tmp_path, 3, "Forwarded press bubble", reply_to=_reply(card), ingress_accepted=True,
+                       client_message_id=client, card_press=press)
+            kwargs = {"client_message_id": client, "origin_message_ref": owner_row_source(row)[0]}
+        else:
+            kwargs = {"kind": KIND_CARD_INPUT, "card_delivery": {"card_id": card_id, "request_id": request,
+                                                                  "canonical_root": str(tmp_path)}}
+        assert write_owner_message(tmp_path, "Host rendering only", task["id"], msg_id=client, card_press=press, **kwargs)
+    ctx = _ctx(tmp_path, task)
+    view = work_sources.open_work_sources(task, ctx=ctx, reads=["decisions"])
+    second, third = view.request["decisions"]
+    assert [(item["opening"], item["after_opening"], item.get("after_order")) for item in (second, third)] == [
+        (False, True, 1), (False, True, None)]
+    assert [item["question"] for item in (second, third)] == ["Current layout\nAccept wide layout", "Current layout\nKeep a backup"]
+    assert all("wrote no words" in item["answer"] and f"task {ASKER}" in item["answer"] for item in (second, third))
+    assert view.read_source(second["ref"])["after_order"] == 1
+    unplaced = view.read_source(third["ref"])
+    assert unplaced["after_opening"] is True and not {"after_order", "after_slot"} & unplaced.keys()
+    hidden = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"])
+    assert not hidden.request["decisions"] and not hidden.request["corrections"]
+    assert {"kind": "decisions", "code": "not_permitted"} in hidden.request["gaps"]
+    assert all(item not in json.dumps((view.request, hidden.request)) for item in (
+        "Transport fallback only", "Forwarded press bubble", "Host rendering only"))
 
 
 @pytest.mark.parametrize(("comment", "stamps"), [
@@ -838,11 +1021,13 @@ def test_moved_work_correction_links_only_its_exact_current_project_reply(tmp_pa
     question = _row(tmp_path, 8, "Which survey format?", chat=chat, direction="out", type="quiz", task_id=ASKER,
                     client_message_id=f"quiz_publication:{ASKER}:{QUIZ}",
                     quiz={"quiz_id": QUIZ, "question": "Which survey format?", "options": ["Portrait", "Landscape"]})
-    _row(tmp_path, 9, "Saved display", chat=chat, direction="out", type="quiz_answer", source="owner_quiz_answer",
-         task_id=ASKER, client_message_id=f"quiz_answer:{ASKER}:{QUIZ}",
-         quiz={"quiz_id": QUIZ, "state": "answered", "answered_index": 1, "comment": "Keep the wide chart"})
+    answered = _row(tmp_path, 9, "Saved display", chat=chat, direction="out", type="quiz_answer", source="owner_quiz_answer",
+                    task_id=ASKER, client_message_id=f"quiz_answer:{ASKER}:{QUIZ}",
+                    quiz={"quiz_id": QUIZ, "state": "answered", "answered_index": 1, "comment": "Keep the wide chart"})
     followup = _row(tmp_path, 10, "Use the format we chose", chat=chat, reply_to=_reply(question))
     task["metadata"]["owner_corpus"].append({**owner_row_source(followup)[0], "source": "direct_incoming"})
+    task["metadata"]["owner_corpus"].insert(-1, {**owner_row_source(answered)[0], "source": "owner_quiz_answer",
+                                                    "source_task_id": ASKER, "quiz_id": QUIZ})
     ctx = _ctx(tmp_path, task, project=project["id"])
     granted = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation", "decisions"])
     decision, = granted.request["decisions"]
@@ -850,6 +1035,7 @@ def test_moved_work_correction_links_only_its_exact_current_project_reply(tmp_pa
     assert correction["text"] == followup["text"] and correction["reply_to"] == decision["ref"]
     assert decision["after_opening"] and not decision["opening"] and "Keep the wide chart" in decision["answer"]
     assert decision["after_order"] == 3 and correction["after_order"] == 4
+    assert {"kind": "decisions", "code": "not_found"} not in granted.request["gaps"]
     assert granted.read_source(correction["ref"])["refs"] == [decision["ref"]]
     assert json.loads(_read_all(granted, decision["ref"])) == {k: decision[k] for k in ("question", "answer")}
     narrowed = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"])
@@ -907,6 +1093,73 @@ def test_staged_bytes_without_text_read_as_a_named_gap_beside_utf8_without_a_typ
     later = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["attachments"])
     with pytest.raises(ValueError, match="^not_found$"):  # changed bytes are a failed read, not a file without text
         later.read_source(later.request["work"]["attachments"][1]["ref"])
+
+
+def test_later_files_belong_to_their_exact_mail_rows_and_do_not_replace_opening_files(tmp_path):
+    task = _send(tmp_path, _row(tmp_path, 1, "Use my notes"))
+
+    def stage(name, text):
+        path = tmp_path / name
+        path.write_text(text, encoding="utf-8")
+        return stage_task_attachments(tmp_path, task["id"], [{"path": str(path), "label": name}])
+
+    task.update(attachment_manifest_projection(tmp_path, task["id"], stage("opening.txt", "opening instructions")))
+    for stamp, name, owner_words, trusted in (
+            (2, "correction.txt", "Use the corrected notes", True),
+            (3, "additional.txt", "", True), (4, "wrong-input.txt", "", False)):
+        manifest = stage(name, f"staged text from {name}")
+        row = _row(tmp_path, stamp, owner_words or "Host placeholder", ingress_accepted=True,
+                   text_placeholder=not owner_words)
+        assert write_owner_message(tmp_path, owner_words + " [host file report]", task["id"], msg_id=f"file-{stamp}",
+                                   client_message_id=row["client_message_id"] if trusted else "other source",
+                                   origin_message_ref=owner_row_source(row)[0], attachment_manifest=manifest)
+    ctx = _ctx(tmp_path, task)
+    for scopes in (["attachments"], ["conversation", "attachments"]):
+        view = work_sources.open_work_sources(task, ctx=ctx, reads=scopes)
+        work = view.request["work"]
+        [opening], [correction, additional] = work["attachments"], work["later_attachments"]
+        assert [row["name"] for row in (opening, correction, additional)] == ["opening.txt", "correction.txt", "additional.txt"]
+        assert [row["after_order"] for row in (correction, additional)] == [1, 2]
+        assert _read_all(view, opening["ref"]) == "opening instructions"
+        portal = view.read_source("work")
+        assert portal["sources"]["later_attachments"] == [correction, additional]
+        assert {row["ref"] for row in (correction, additional)} <= set(portal["refs"])
+        assert [_read_all(view, row["ref"], size=7) for row in (correction, additional)] == [
+            "staged text from correction.txt", "staged text from additional.txt"]
+        assert {"kind": "attachments", "code": "not_found"} in view.request["gaps"]
+        text = view.request["corrections"]
+        assert [(row["text"], row["after_order"]) for row in text] == (
+            [("Use the corrected notes", correction["after_order"])] if "conversation" in scopes else [])
+        assert all(value not in json.dumps(view.request) for value in ("Host placeholder", "host file report", "wrong-input.txt"))
+    hidden = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"])
+    assert "later_attachments" not in hidden.request["work"]
+    with pytest.raises(ValueError, match="^not_found$"):
+        hidden.read_source(additional["ref"])
+
+
+def test_long_masked_project_summary_is_separately_readable_from_the_body(tmp_path, monkeypatch):
+    project = create_project(tmp_path, "survey", name="Survey", settings={})
+    shelf = tmp_path / "projects" / "survey" / "knowledge"
+    shelf.mkdir(parents=True)
+    secret = "synthetic-secret-in-note-summary"
+    monkeypatch.setattr(work_sources, "configured_secret_values", lambda: (secret,))
+    summary = "A note about the field measurements. " * 50 + secret + " has a separate conclusion."
+    (shelf / "survey.md").write_text(f"---\ntitle: Survey\nsummary: {summary}\nprivate_metadata: arbitrary marker\n---\nBody only.",
+                                    encoding="utf-8")
+    task = _send(tmp_path, _row(tmp_path, 1, "Use the notes", chat=project["chat_id"]))
+    ctx = _ctx(tmp_path, task, project=project["id"])
+    view = work_sources.open_work_sources(task, ctx=ctx, reads=["memory"])
+    note, = view.request["memory"]
+    assert note["truncated"] and "separate conclusion" not in note["summary"]
+    ref = note["summary_ref"]
+    assert ref != note["ref"] and view.read_source(ref)["kind"] == "memory_summary"
+    assert ref in view.read_source("work")["refs"]
+    assert _read_all(view, ref, size=23) == summary.replace(secret, "***")
+    assert view.read_source(note["ref"])["text"].strip() == "Body only."
+    hidden = work_sources.open_work_sources(task, ctx=ctx, reads=["conversation"])
+    assert hidden.request["memory"] == []
+    with pytest.raises(ValueError, match="^not_found$"):
+        hidden.read_source(ref)
 
 
 def test_a_note_gone_after_listing_leaves_the_other_notes_and_a_gap(tmp_path, monkeypatch):

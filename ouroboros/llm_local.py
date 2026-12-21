@@ -561,6 +561,10 @@ class _LocalLaneMixin:
         candidate = _finalized_physical_candidate(target, payload, "chat.completions")
         if not measure:
             return candidate
+        from ouroboros.routing_policy import guard_local_target
+
+        # A count contains the same text as a generation. Its own measurement slot may have waited too.
+        guard_local_target(target.get("local_dispatch_base_url"))
         measure_input = getattr(get_manager(), "measure_prepared_input", None)
         endpoint_port = _endpoint_port(target.get("local_dispatch_base_url")) if target.get("local_dispatch_base_url") else None
         if target.get("local_dispatch_base_url") and endpoint_port is None:
@@ -704,6 +708,8 @@ class _LocalLaneMixin:
         model_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send exactly the previously prepared complete local candidate."""
+        from ouroboros.routing_policy import guard_local_target
+
         client = self._get_local_client()
         # The queue, the measurement and the generation must name the endpoint this SDK actually
         # reaches: the client is snapshotted once, so its base_url is the address every later
@@ -734,6 +740,7 @@ class _LocalLaneMixin:
             before = _candidate_before_dispatch(candidate, request)
 
             def check_instance(reservation):
+                guard_local_target(client_base_url)
                 measured = local_target.get("local_input_measurement") or {}
                 if measured.get("supported"):
                     from ouroboros.local_model import get_manager
@@ -746,6 +753,7 @@ class _LocalLaneMixin:
                 return before(reservation)
 
             def send():
+                guard_local_target(client_base_url)
                 timeout = physical_dispatch_timeout(transport_timeout)
                 return client.chat.completions.create(**candidate, **({"timeout": timeout} if timeout is not None else {}))
 

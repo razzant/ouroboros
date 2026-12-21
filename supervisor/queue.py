@@ -561,29 +561,25 @@ def enqueue_task(
             return t
         if require_unique_id and task_id:
             # Exact-id ownership wins over malformed-depth replay.
-            live_duplicate = task_id in RUNNING or any(
+            if task_id in RUNNING or any(
                 isinstance(row, dict) and str(row.get("id") or "") == task_id
                 for row in PENDING
-            )
-            if live_duplicate:
-                if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
-                    ADMISSION_RESERVATIONS.pop(task_id, None)
-                t["_admission_blocked"] = "duplicate_task_id"
-                return t
-            try:
-                from ouroboros.routing_wait import is_own_admission_stub
-                from ouroboros.task_results import load_task_result
-                stored = load_task_result(DRIVE_ROOT, task_id, strict=True)
-                # The emitted promote stub (#1160) belongs to THIS admission token:
-                # its own enqueue reads around it, any other row still owns the id.
-                if stored and not is_own_admission_stub(stored, admission_token):
-                    if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
-                        ADMISSION_RESERVATIONS.pop(task_id, None)
-                    t["_admission_blocked"] = "duplicate_task_id"
-                    return t
-            except Exception:
-                log.warning("Fresh task-id lookup failed for %s", task_id, exc_info=True)
-                t["_admission_blocked"] = "task_id_lookup_failed"
+            ):
+                id_refusal = "duplicate_task_id"
+            else:
+                try:
+                    from ouroboros.routing_wait import is_own_admission_stub
+                    from ouroboros.task_results import load_task_result
+
+                    stored = load_task_result(DRIVE_ROOT, task_id, strict=True)
+                    # The emitted promote stub (#1160) belongs to THIS admission token:
+                    # its own enqueue reads around it, any other row still owns the id.
+                    id_refusal = "duplicate_task_id" if stored and not is_own_admission_stub(stored, admission_token) else ""
+                except Exception:
+                    log.warning("Fresh task-id lookup failed for %s", task_id, exc_info=True)
+                    id_refusal = "task_id_lookup_failed"
+            if id_refusal:
+                t["_admission_blocked"] = id_refusal
                 if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
                     ADMISSION_RESERVATIONS.pop(task_id, None)
                 return t

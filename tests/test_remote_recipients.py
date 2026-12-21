@@ -97,6 +97,17 @@ def _settings(main=HERE, *, trust=STORE, enabled=True, grants=None, **slots):
     return {**doc, **slots}
 
 
+def _ruled_settings(*, store=STORE):
+    from ouroboros.routing_policy import SETTINGS_KEY
+
+    lead = {"model": THERE, "use_local": False}
+    return _settings(trust=store, **{SETTINGS_KEY: {
+        "policy_version": "consented-rules", "policy": {"router": "test:choose", "rules": "Choose the test lead.",
+            "evaluator": {"model": HERE, "use_local": False},
+            "options": [{"id": "parent", "name": "Parent", **lead}], "default": "parent", "reads": []},
+        "approvals": {"lead:parent": {"binding": lead, "recipient": _who(store=store)}}}})
+
+
 def _scopes(view):
     return {send["scope"] if send["scope"] != "room" else send["room_name"]
             for found in view["recipients"] for send in found["sends"]}
@@ -141,7 +152,7 @@ def _target(model):
     from ouroboros.provider_models import claudexor_engine, parse_claudexor_model
 
     source, native = parse_claudexor_model(model)
-    return {"connection": claudexor_engine(model), "source": source, "resolved_model": native}
+    return {"connection": claudexor_engine(model), "source": source, "resolved_model": native, "usage_model": model}
 
 
 # --- the recipient and what is shown before the write --------------------------------------------------------------
@@ -458,6 +469,46 @@ def test_a_wait_switch_for_a_catalog_role_confirms_its_new_recipient(composer):
     assert _admitted(CIRRUS, role, waiter=waiter)
     assert not _admitted(THERE, role, waiter=waiter)
     assert not _admitted(CIRRUS, role, waiter=waiter, in_check=True)
+
+
+@pytest.mark.parametrize("project_id", ["", "garden"], ids=["main", "project"])
+def test_a_ruled_lead_lends_only_its_frozen_recipient_to_an_inheriting_nanny(composer, project_id):
+    from ouroboros import route_choice, route_rules, routing_policy
+    from ouroboros.supervisor_route import capture_cognitive_route
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    root, _client = composer
+    settings = _ruled_settings()
+    _write(settings)
+    lead = {"source": "rules", "model": THERE, "use_local": False}
+    approval = routing_policy.lead_approval(lead, settings=settings)
+    assert approval
+    parent = {"lead": lead, route_rules.APPROVAL_KEY: approval}
+    write_task_result(root, "parent", "running", project_id=project_id, metadata=parent)
+    if project_id:
+        _bind(root, {"parent": project_id})
+    actor = {"selected_subagent_id": "spruce", "route": {"kind": "agent_session", "engine": OTHER}}
+    ctx = types.SimpleNamespace(task_metadata=parent, active_model=MEADOW, active_use_local=False,
+        task_model_override=THERE, task_route_source="rules",
+        primary_route={"model": THERE, "use_local": False, "role": "lead"},
+        route_choice=route_choice.explicit("fallback"), context_fit_plan=types.SimpleNamespace(model_role="fallback:0"))
+    cognitive = capture_cognitive_route(ctx, actor, settings)
+    assert (cognitive["model"], cognitive["source_role"], cognitive[route_rules.APPROVAL_KEY]) == (THERE, "lead", approval)
+    write_task_result(root, "nanny", "running", root_task_id="parent", parent_task_id="parent",
+                      configured_subagent=actor, parent_cognitive_route=cognitive)
+    # Reopen from storage with no in-process rule dispatch or waiting consent.
+    waiter = types.SimpleNamespace(task=load_task_result(root, "nanny", strict=True))
+    role = "subagent:spruce"
+    with usage_scope(UsageScope(task_id="nanny", root_task_id="parent", drive_root=root)):
+        assert _admitted(THERE, role, waiter=waiter)
+        assert not _admitted(THERE_TOO, role, waiter=waiter)  # same source/store does not supply another model
+        assert not _admitted(MEADOW, role, waiter=waiter)  # the leaf's engine trust is not cognition consent
+        assert not _admitted(THERE, role, waiter=waiter, in_check=True)
+        _write(_ruled_settings(store=STORE_AGAIN))
+        with pytest.raises(ClaudexorUnavailable) as refused:
+            recipients.admit_send(_Receiver(store=STORE_AGAIN), _target(THERE), role, waiter=waiter)
+        assert refused.value.code == recipients.SEND_REFUSAL
 
 
 @pytest.mark.parametrize("launch", [False, True], ids=["whole-maps", "launch-maps"])
@@ -928,6 +979,82 @@ def test_who_receives_is_the_recipient_reached_and_a_refused_purpose_sends_nothi
     with pytest.raises(ClaudexorModelNotDispatched):
         send(THERE, "main", "a7")
     assert receivers[ENGINE].uploads == []
+
+
+@pytest.mark.parametrize("action", ["return", "wait"])
+def test_rules_confirmation_serves_a_primary_return_and_upload_without_granting_manual_choice(composer, monkeypatch, action):
+    from ouroboros import llm_claudexor, owner_model, route_rules, routing_policy
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, _ModelInvocation
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_store import patch_document
+    from ouroboros.tools.control_models import tactical_switch_refusal
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    root, _client = composer
+    _q, _state, workers = _install_queue(root, monkeypatch)
+    task_id = "rule-work"
+    settings = _ruled_settings()
+    _write(settings)
+    lead = {"source": "rules", "model": THERE, "use_local": False}
+    approval = routing_policy.lead_approval(lead, settings=settings)
+    assert approval and _record() == []
+    metadata = {"lead": lead, route_rules.APPROVAL_KEY: approval}
+    task = {"id": task_id, "type": "task", "root_task_id": task_id, "chat_id": 1, "metadata": metadata}
+    workers.RUNNING[task_id] = {"task": task, "lead": {"model": HERE, "use_local": False, "basis": "fallback"}}
+    write_task_result(root, task_id, "running", **{key: value for key, value in task.items() if key != "id"})
+    assert load_task_result(root, task_id)["metadata"][route_rules.APPROVAL_KEY] == approval
+    ctx = types.SimpleNamespace(task_id=task_id, drive_root=root / "execution", budget_drive_root=root,
+                                root_task_id=task_id, task_metadata=metadata,
+                                primary_route={"model": THERE, "role": "lead", "use_local": False})
+    assert tactical_switch_refusal(ctx, THERE, False)  # an ordinary model choice cannot inherit the rules' consent
+    assert not tactical_switch_refusal(ctx, THERE, False, role="lead")
+    assert tactical_switch_refusal(ctx, THERE_TOO, False, role="lead")
+    result, _, _ = owner_model.admit(task_id, {"request_id": "confirmed", "action": action})
+    assert result["lead"]["pending"] == {"model": THERE, "use_local": False}
+    admitted = load_task_result(root, task_id)["metadata"]
+    assert admitted["lead"] == lead and admitted[route_rules.APPROVAL_KEY] == approval
+    assert recipients.STARTED_KEY not in admitted
+
+    receiver = _Receiver()
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda *_a, **_kw: receiver)
+    data = b'{"synthetic": "ruled work"}'
+
+    def upload(attempt):
+        invocation = _ModelInvocation(_target(THERE), {}, {"model_role": "lead", "timeout": 30})
+        try:
+            invocation.prepare(types.SimpleNamespace(attempt_id=attempt, drive_root=root), canonical_bytes=data,
+                               sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+        finally:
+            invocation.close()
+
+    with usage_scope(UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id)):
+        upload("chosen")
+        assert receiver.uploads == [data]
+        with routing_policy.lead_dispatch(THERE, False, approval):
+            # A physical pin is not authorization if the canonical work has lost its proof.
+            patch_document(root, task_id, lambda row: {**row, "metadata": {"lead": lead}})
+            write_task_result(root, task_id, "running", metadata=metadata)  # the worker still has the old pair
+            assert route_rules.APPROVAL_KEY not in load_task_result(root, task_id)["metadata"]
+            assert tactical_switch_refusal(ctx, THERE, False, role="lead")
+            with pytest.raises(recipients.RecipientsUnconfirmed):
+                owner_model.admit(task_id, {"request_id": "no-proof", "action": action})
+            with pytest.raises(ClaudexorModelNotDispatched) as missing:
+                upload("pin-only")
+            assert missing.value.code == recipients.SEND_REFUSAL and receiver.uploads == [data]
+        patch_document(root, task_id, lambda row: {**row, "metadata": metadata})
+        receiver = _Receiver(store=STORE_AGAIN)
+        replacement = _ruled_settings(store=STORE_AGAIN)
+        new_approval = routing_policy.lead_approval(lead, settings=replacement)
+        assert new_approval and new_approval != approval
+        _write(replacement)
+        assert tactical_switch_refusal(ctx, THERE, False, role="lead")
+        with pytest.raises(recipients.RecipientsUnconfirmed):
+            owner_model.admit(task_id, {"request_id": "now-stale", "action": action})
+        with pytest.raises(ClaudexorModelNotDispatched) as refused:
+            upload("withheld")
+        assert refused.value.code == recipients.SEND_REFUSAL and receiver.uploads == []
+    assert load_task_result(root, task_id)["owner_model"]["request_id"] == "confirmed"
 
 
 def test_a_room_made_while_main_runs_on_a_server_starts_there_unconsented_and_its_fallback_answers(

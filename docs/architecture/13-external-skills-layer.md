@@ -62,9 +62,9 @@ Per-call children proxy tools, routes, WS, UI, settings, companions and model ro
 
 ### Model routers and work sources
 
-`extension_routing.py` exposes the registered router to [routing admission](06-2-model-calls-and-budget.md#routing-rules) and brokers the [PluginAPI calls](11-frozen-contracts-v1.md) (§11.1). A bound router or tool can request text from its owner-assigned model through the host's usage and recipient checks. The child uses its own stdio channel during the call; no provider key or general-purpose host endpoint is needed. Router, source and model grants stay separate from the [owner's recipient choices](07-configuration.md).
+`extension_routing.py` connects [routing admission](06-2-model-calls-and-budget.md#routing-rules) to [PluginAPI](11-frozen-contracts-v1.md) (§11.1). Host calls use the calling work's budget and the confirmed publication and recipient. Child stdio serves the handler's lifetime; cleanup has no binding. Grants name accepted bytes and installation, not a process generation. See [authoring model routers](../CREATING_SKILLS.md#model-routers-ask_model-and-read_source).
 
-`work_sources.py` resolves the admitted origin, its visible Reply, dialogue and confirmed decisions through existing records and attaches the granted material by invocation-local refs. This lets the extension ask for older pages or verified UTF-8 attachment text without building another copy of context, scanning unrelated rooms, or accepting a path from the extension. Unavailable sources remain gaps. The room where the request began and the project where it will run can differ.
+`work_sources.py` resolves the logical source room, verified Reply, decisions and addressed later material in existing records. Invocation-local refs reach older pages and permitted attachment text without scanning unrelated rooms or opening caller paths. A gap stays visible; a tool that reads a page keeps that recipient and read grant through its later sends.
 
 ### Service sign-in
 

@@ -1500,21 +1500,21 @@ def _child_main(input_path: str) -> None:
             ctx = _apply_tool_context_payload(ToolContext(repo_dir=repo_dir, drive_root=drive_root),
                                               dict(payload.get("ctx") or {}))
             call = bind_child_tool_call(skill_name, ctx)  # this call's Stop, for every thread of the child
+            from ouroboros.extension_routing import child_host_calls_open
 
             async def invoke():
                 nonlocal outcome
                 try:
-                    tool = _call_tool(str(payload.get("surface") or ""), dict(payload.get("args") or {}), ctx)
-                    value = await await_stop_bound_call(tool, ctx, call)
+                    with child_host_calls_open():
+                        tool = _call_tool(str(payload.get("surface") or ""), dict(payload.get("args") or {}), ctx)
+                        value = await await_stop_bound_call(tool, ctx, call)
                     # The wire snapshot owns even a mutable report while the loop finishes cleanup.
                     frozen = value if type(value) is str else json.loads(json.dumps(_json_safe(value)))
                     outcome = {"ok": True, "result": frozen}
                 except BaseException as exc:
                     outcome = _child_failure(skill_name, exc)
 
-            from ouroboros.extension_routing import child_host_calls_open
-            with child_host_calls_open():  # host calls while the tool runs, never at register or unload
-                asyncio.run(invoke())
+            asyncio.run(invoke())
         elif mode == "route":
             asyncio.run(_call_route(str(payload.get("surface") or ""), dict(payload.get("request") or {}), drive_root, repo_dir, skill, channel))
         elif mode == "router":

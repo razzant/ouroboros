@@ -90,7 +90,8 @@ def world(monkeypatch):
     state = SimpleNamespace(policy=POLICY, saved=POLICY, revision="r1", after=None, permitted=None, pays=False,
                             answer={"option": "large", "reason": "a long design question"}, error=None, crash=None,
                             calls=[], opening=("acme/cloud-ordinary", False), sources_error=None, state=None,
-                            window=None, left=None, recipient="confirmed-recipient")
+                            window=None, left=None, recipient="confirmed-recipient", reads=[],
+                            publication={"permissions": frozenset({"read_sources"})})
     store = Store(_row())
     state.store = store
 
@@ -137,11 +138,13 @@ def world(monkeypatch):
     monkeypatch.setattr(route_rules, "_time_left", lambda ctx, task: state.left() if callable(state.left) else state.left)
 
     def sources(task, *, ctx, reads):
+        state.reads.append(reads)
         if state.sources_error:
             raise ValueError(state.sources_error)
         return SimpleNamespace(request={"room": {"kind": "project", "name": "Room"}, "work": {"text": "hi"}})
 
-    def dispatch(ctx, router, request, *, sources, deadline):
+    def dispatch(ctx, router, request, *, sources, deadline, publication):
+        assert publication is state.publication
         state.calls.append({"router": router, "request": request, "mark": state.store.row.get(route_rules.MARK_KEY),
                             "local": state.store.row.get(route_rules.LOCAL_KEY), "deadline": deadline,
                             "revision": ctx.task_metadata.get(REVISION)})
@@ -152,6 +155,7 @@ def world(monkeypatch):
         return state.answer
 
     monkeypatch.setattr(work_sources, "open_work_sources", sources)
+    monkeypatch.setattr(extension_routing, "model_router_publication", lambda router: state.publication)
     monkeypatch.setattr(extension_routing, "dispatch_model_router", dispatch)
     return state
 
@@ -175,7 +179,7 @@ def test_admission_carries_ordinary_lead_and_intent_without_reading_recipients(m
     carriers = route_rules.admission_carriers(rules, False, "p1", {"k": "v"})
     assert carriers[LEAD] == {"source": "room", **LOCAL, "copied": True}  # the local ordinary, never Main
     assert carriers[INTENT] == {"revision": "r9", "room": "p1"} and seen == [{"k": "v"}]
-    # Under Q without a settings snapshot the intent is carried and the worker checks it live.
+    # Under Q without a settings snapshot the intent is carried without a revision that could authorize a router.
     assert route_rules.admission_carriers(rules, False, "p1", None)[INTENT] == {"revision": "", "room": "p1"}
     assert len(seen) == 1
     # The acceptance's own revision is kept as given; a Main-following ordinary records the follow.
@@ -202,6 +206,15 @@ def test_admission_records_local_only_rules_from_the_same_settings(monkeypatch):
     assert "local_only" not in route_rules.admission_carriers(rules, False, "p1", {"k": "v"}, local_only=False)[INTENT]
 
 
+def test_admission_distinguishes_no_saved_policy_from_an_unknown_settings_read():
+    from ouroboros.routing_policy import SETTINGS_KEY
+
+    rules = {"kind": "rules", "fallback": {"kind": "model", **LOCAL}}
+    assert route_rules.admission_carriers(rules, False, "", {})[INTENT]["policy_absent"] is True
+    assert "policy_absent" not in route_rules.admission_carriers(rules, False, "", None)[INTENT]
+    assert "policy_absent" not in route_rules.admission_carriers(rules, False, "", {SETTINGS_KEY: "bad"})[INTENT]
+
+
 def test_new_work_carriers_keep_the_acceptance_revision_room_and_local_only():
     assigned = {"model_choice": {"kind": "rules", "fallback": {"kind": "model", **CLOUD}},
                 "processing_choice": "", "routing_revision": "r7", "routing_room": "p1"}
@@ -212,6 +225,8 @@ def test_new_work_carriers_keep_the_acceptance_revision_room_and_local_only():
         "revision": "r7", "room": "p1", "local_only": True}
     main = {**assigned, "routing_room": ""}  # the Main chat's rules: work without a room
     assert route_choice.new_work_carriers(main)[INTENT] == {"revision": "r7", "room": ""}
+    off = {**main, "routing_revision": "", "routing_policy_absent": True}
+    assert route_choice.new_work_carriers(off)[INTENT] == {"revision": "", "room": "", "policy_absent": True}
 
 
 # --- the decision ----------------------------------------------------------------------------------------------------
@@ -237,6 +252,20 @@ def test_selected_option_is_recorded_before_it_runs_and_router_asked_once(world)
     assert route_rules.decide(ctx2, task2, metadata2) is None
     assert len(world.calls) == 1 and metadata2[LEAD] == lead and ctx2.model_routing_result == SELECTED
     assert metadata2[REVISION] == "r1" and metadata2[APPROVAL] == LARGE_APPROVAL
+
+
+def test_the_accepted_router_reason_survives_record_and_continue_verbatim(world):
+    from ouroboros.contracts.model_routing import REASON_MAX_CHARS, route_answer
+
+    tail = "\n\n  Qualification: leave the ordinary choice for unrelated work."
+    reason = "a" * (REASON_MAX_CHARS - len(tail)) + tail
+    world.answer = route_answer({"option": "large", "reason": reason},
+                               {"options": [{"id": "large", "available": True}]})
+    ctx, task, metadata = _work()
+    assert route_rules.decide(ctx, task, metadata) is None
+    stored = world.store.row[route_rules.RESULT_KEY]
+    assert stored["reason"] == ctx.model_routing_result["reason"] == reason
+    assert route_rules.carried(world.store.row)[INTENT]["carried"] == stored
 
 
 def test_the_router_reads_its_models_window_only_from_held_evidence(world):
@@ -393,6 +422,10 @@ def test_changed_or_removed_rules_never_reach_the_router(world):
     route_rules.decide(ctx, task, metadata)
     assert world.calls == [] and ctx.model_routing_result["reason"] == route_rules._WORDS["changed"]
     world.store.row = _row()
+    ctx, task, metadata = _work({"revision": "", "room": ""})  # legacy or unreadable acceptance
+    route_rules.decide(ctx, task, metadata)
+    assert world.calls == [] and ctx.model_routing_result["reason"] == route_rules._WORDS["unbound"]
+    world.store.row = _row()
     world.policy = world.saved = None  # my human turned the rules off: the ordinary carrier runs as admitted
     ctx, task, metadata = _work()
     route_rules.decide(ctx, task, metadata)
@@ -453,6 +486,23 @@ def test_paid_router_at_reached_limit_keeps_the_ordinary_unpaid(world):
     ctx, task, metadata = _work()
     route_rules.decide(ctx, task, metadata)
     assert world.calls == [] and ctx.model_routing_result["reason"] == route_rules._WORDS["limit"]
+
+
+@pytest.mark.parametrize("has_grant", [False, True])
+def test_router_source_acquisition_uses_its_publication_permissions(world, has_grant):
+    world.publication = {"permissions": frozenset({"read_sources"} if has_grant else ())}
+    ctx, task, metadata = _work()
+    assert route_rules.decide(ctx, task, metadata) is None
+    assert world.reads == [POLICY["reads"] if has_grant else []]
+    assert len(world.calls) == 1 and ctx.model_routing_result == SELECTED
+
+
+def test_absent_router_is_unavailable_without_opening_sources_or_marking_dispatch(world):
+    world.publication = None
+    ctx, task, metadata = _work()
+    assert route_rules.decide(ctx, task, metadata) is None
+    assert world.reads == [] and world.calls == [] and route_rules.MARK_KEY not in world.store.row
+    assert ctx.model_routing_result["status"] == "unavailable" and metadata[LEAD] == {"source": "room", **CLOUD}
 
 
 def test_unreadable_sources_never_dispatch(world):
@@ -642,6 +692,20 @@ def test_start_intent_for_this_work_only(world, monkeypatch):
     assert route_rules.start_intent(SimpleNamespace(task_metadata={}), "fresh") == ({}, "")
     world.saved = LOCAL_POLICY
     assert route_rules.start_intent(ctx, "fresh")[0][INTENT]["local_only"] is True
+    # A ruled lead may still be working when the evaluator becomes unconfirmed. New work keeps the intent and
+    # local-only limit even if the Settings read itself can no longer recover the policy.
+    for state, revision, kind in (("recipient_unconfirmed", "r1", "consent"), ("unreadable", "", "unread")):
+        world.state, world.saved = state, None
+        ctx.task_metadata[INTENT]["local_only"] = True
+        fields, words = route_rules.start_intent(ctx, "fresh")
+        assert fields[INTENT] == {"revision": revision, "room": "fresh", "inherited": True, "local_only": True}
+        assert words and route_rules.start_intent(ctx, "existing") == ({}, "")
+        inherited, task, metadata = _work(fields[INTENT], lead={"source": "room", **CLOUD, "copied": True})
+        task["project_id"] = "fresh"
+        world.store.row = _row(intent=fields[INTENT])
+        assert route_rules.decide(inherited, task, metadata)["kind"] == kind
+        assert not world.calls and world.store.row[route_rules.LOCAL_KEY] is True
+    world.state = None
     world.policy = None
     assert route_rules.start_intent(ctx, "fresh") == ({}, "")
 
@@ -658,15 +722,19 @@ def test_window_is_read_from_held_evidence_and_never_fetched(monkeypatch):
         assert route["allow_fetch"] is False and route["include_response_limit"] is False
         return "held"
 
+    held = context_window.WindowRecord("scope", total=context_window.WindowLimit(64000, "total", "declared"))
+
     def window(evidence, reserve, *, root=None, publish=True, observation_fp=None, **_):
         assert (evidence, reserve, root, publish, observation_fp) == ("held", 0, "evidence", False, "scope")
-        return SimpleNamespace(usable=64000, input=None)
+        return held
 
     monkeypatch.setattr(capability_evidence, "probe", probe)
     monkeypatch.setattr(context_window, "route_observation_scope", lambda route, settings, target=None: "scope")
     monkeypatch.setattr(context_window, "resolve_window", window)
     assert route_rules._window({"model": "acme/evaluator", "use_local": False}) == 64000
     assert route_rules._window({"model": "local-router", "use_local": True}) is None and asked == ["acme/evaluator"]
+    held = context_window.WindowRecord("scope", input=context_window.WindowLimit(32000, "input", "accepted"))
+    assert route_rules._window({"model": "acme/evaluator", "use_local": False}) is None
     monkeypatch.setattr(llm_routing, "resolve_target", lambda model, *a, **k: {"provider": "claudexor"})
     assert route_rules._window({"model": "claudexor::codex=router", "use_local": False}) is None
     monkeypatch.setattr(llm_routing, "resolve_target", lambda model, *a, **k: (_ for _ in ()).throw(ValueError("x")))
@@ -677,8 +745,9 @@ def test_window_is_read_from_held_evidence_and_never_fetched(monkeypatch):
 
 
 def test_door_paths_and_refusal(world, monkeypatch):
-    from ouroboros import routing_policy, usage_admission
+    from ouroboros import model_slots, routing_policy, usage_admission
 
+    monkeypatch.setattr(model_slots, "resolve_processing_preference", lambda *a, **kw: "")
     monkeypatch.setattr(usage_admission, "task_route", lambda work: (work["metadata"][LEAD]["model"], False, "", False))
     _, task, _ = _work()
     assert route_rules.door_paths(task, "fetch") == [[("acme/evaluator", False, "", False), ("acme/small", False, "", False)],
@@ -693,6 +762,34 @@ def test_door_paths_and_refusal(world, monkeypatch):
     free["acme/evaluator"] = True
     assert route_rules.door_refuses([["ordinary"], ["acme/evaluator", "acme/small"]], paid) is True
     assert route_rules.door_refuses([["ordinary"], ["acme/small", None]], lambda r: None if r is None else free[r]) is None
+
+
+def test_both_money_gates_price_the_evaluator_without_the_leads_tier_or_search(world, monkeypatch):
+    from ouroboros import model_slots
+
+    # The work's own sends ask for Fast and have server web search, the evaluator gets its own role's tariff.
+    def preference(role, *, model, use_local):
+        assert (role, model, use_local) == ("model_router", "acme/evaluator", False)
+        return "standard"
+
+    def lead_route(work):
+        lead = work["metadata"][LEAD]
+        return lead["model"], lead["use_local"], "fast", True
+
+    free_evaluator = ("acme/evaluator", False, "standard", False)
+    free_alternative = ("local-small", True, "fast", True)
+    world.policy = world.saved = LOCAL_POLICY
+    world.answer = {"option": "small", "reason": "here"}
+    monkeypatch.setattr(model_slots, "resolve_processing_preference", preference)
+    monkeypatch.setattr(usage_admission, "task_route", lead_route)
+    monkeypatch.setattr(usage_admission, "needs_paid_admission", lambda work, *, root: work != free_evaluator)
+    ctx, task, metadata = _work()
+    paths = route_rules.door_paths(task, "fetch")
+    assert paths[0] == [free_evaluator, free_alternative]
+    assert route_rules.door_refuses(paths, lambda route: route not in (free_evaluator, free_alternative)) is False
+    assert route_rules.decide(ctx, task, metadata) is None
+    assert len(world.calls) == 1 and ctx.model_routing_result == {"status": "selected", "model": "local-small",
+                                                                  "reason": "here"}
 
 
 def test_only_the_ruled_lead_send_passes_its_dispatch_guard(world, monkeypatch):
@@ -995,7 +1092,7 @@ def ruled(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixture,
     from starlette.applications import Starlette
     from starlette.testclient import TestClient
 
-    from ouroboros import extension_routing, projects_registry, work_sources
+    from ouroboros import extension_registry_state, extension_routing, projects_registry, work_sources
     from ouroboros.gateway.owner_effort import owner_composer_routes
     from supervisor import workers
 
@@ -1008,6 +1105,12 @@ def ruled(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixture,
     monkeypatch.setattr(extension_routing, "model_routers", lambda: [{
         "id": "tide:choose", "title": "Tide", "description": "Choose", "available": True, "reason": ""}])
     monkeypatch.setattr(extension_routing, "model_tools", lambda: [])
+    monkeypatch.setattr(extension_registry_state, "live_publication", lambda name: {
+        "generation": "tide-gen", "installation": "tide-test-install", "content_hash": "a" * 64,
+        "runtime_identity": "", "skill_dir": "",
+    } if name == "tide" else None)
+    monkeypatch.setattr(extension_routing, "model_router_publication", lambda router: {
+        "permissions": frozenset({"read_sources"}), "extension_generation": "tide-gen"} if router == "tide:choose" else None)
     app = Starlette(routes=owner_composer_routes())
     app.state.drive_root = isolated_runtime
     client = TestClient(app)
@@ -1017,7 +1120,7 @@ def ruled(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixture,
     state = SimpleNamespace(root=isolated_runtime, client=client, token=chosen["choice_token"], calls=[],
                             answer={"option": "near", "reason": "a short question"}, settings=saved["revision"])
 
-    def dispatch(ctx, router, request, *, sources, deadline):
+    def dispatch(ctx, router, request, *, sources, deadline, publication):
         state.calls.append({"router": router, "request": request, "task_id": ctx.task_id,
                             "revision": ctx.task_metadata.get(REVISION)})
         return state.answer
@@ -1282,6 +1385,32 @@ def test_a_send_under_local_only_rules_stays_here_after_they_change(ruled, monke
     assert usage["reason_code"] == "model_routing_local" and usage[route_rules.RESULT_KEY]["model"] == "" and text
 
 
+def test_a_send_accepted_with_no_policy_does_not_adopt_a_new_router(ruled, monkeypatch):
+    from ouroboros import projects_registry
+    from ouroboros.composer_cognition import new_work_choice
+    from ouroboros.task_store import read_document
+    from supervisor import worker_chat_lane
+
+    root = ruled.root
+    room = projects_registry.get_project(root, "studio")
+    _confirm(ruled.client, None)  # removing rules keeps the saved choice's ordinary carrier
+    text = "Plan the garden"
+    assigned = new_work_choice(root, room["chat_id"], text, None, ruled.token)
+    assert assigned["routing_revision"] == "" and assigned["routing_policy_absent"] is True
+    task = worker_chat_lane._seed_task(room["chat_id"], text, None, None,
+                                       {"project_id": "studio", "new_work": assigned})
+    task["project_id"], task["_conversation_prepare"] = "studio", {"quiet": False}
+    worker_chat_lane.prepare_conversation_task(SimpleNamespace(), task, root)
+    _confirm(ruled.client, LOCAL_RULED)  # future local-only rules do not retroactively bind this task
+    assert route_rules.door_paths(task, "fetch") == [] and route_rules.door_paths(task, "warm") == []
+    ctx, metadata, halt = _worker_prepares(monkeypatch, root, task)
+    assert halt is None and not ruled.calls
+    assert metadata[LEAD] == {"source": "room", "model": ORDINARY, "use_local": False, "copied": True}
+    assert ctx.model_routing_result["reason"] == route_rules._WORDS["off_at_admission"]
+    continued = route_rules.carried(read_document(root, task["id"]))[INTENT]
+    assert continued["policy_absent"] is True and continued["carried"] == ctx.model_routing_result
+
+
 def test_my_humans_card_choice_before_the_worker_stands_over_the_rules(ruled, monkeypatch):
     from ouroboros import owner_model, projects_registry
     from ouroboros.composer_cognition import new_work_choice
@@ -1295,16 +1424,24 @@ def test_my_humans_card_choice_before_the_worker_stands_over_the_rules(ruled, mo
                                        {"project_id": "studio", "new_work": assigned})
     task["project_id"], task["_conversation_prepare"] = "studio", {"quiet": False}
     worker_chat_lane.prepare_conversation_task(SimpleNamespace(), task, root)
+    assert INTENT in task["metadata"] and not task["metadata"][INTENT].get("decided")
     queue.PENDING.append(task)  # it waits for a worker, with its document
     patch_document(root, task["id"], lambda current: None if current else {
         "id": task["id"], "status": "pending", "metadata": dict(task["metadata"])})
     # My human picks this work's model on its card while it waits: their receipt and their lead, durable.
-    receipt, _, _ = owner_model.admit(task["id"], {"action": "set", "request_id": "rq-near", **NEAR})
+    request_id = "rq-near"
+    receipt, _, _ = owner_model.admit(task["id"], {"action": "set", "request_id": request_id, **NEAR})
     assert receipt["ok"] is True and receipt["applied"] == "at_start"
-    assert task["metadata"][LEAD]["source"] == "owner" and INTENT in task["metadata"]  # the queue row mirrors it
+    expected = {"source": "owner", **NEAR}
+    stored = read_document(root, task["id"])
+    assert stored["owner_model"]["receipts"][request_id] == receipt
+    for carrier in (stored, task):  # the queue mirrors the committed removal of the undecided routing intent
+        metadata = carrier["metadata"]
+        assert {key: metadata[LEAD][key] for key in expected} == expected
+        assert INTENT not in metadata
     ctx, metadata, halt = _worker_prepares(monkeypatch, root, task)
     assert halt is None and ruled.calls == []  # their choice came first: the router is never asked
-    assert {key: metadata[LEAD][key] for key in ("source", "model", "use_local")} == {"source": "owner", **NEAR}
+    assert {key: metadata[LEAD][key] for key in expected} == expected
     assert INTENT not in metadata and getattr(ctx, "model_routing_result", None) is None
     stored = read_document(root, task["id"])
     assert route_rules.RESULT_KEY not in stored and route_rules.MARK_KEY not in stored

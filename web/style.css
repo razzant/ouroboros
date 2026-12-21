@@ -9267,7 +9267,7 @@ dialog .confirm-dialog.is-simple {
 .confirm-dialog-content {
     max-height: min(42vh, 380px);
     overflow-y: auto;
-    padding: 2px 12px 2px 0;
+    padding: 2px var(--space-3) var(--space-3) 0;
 }
 .confirm-dialog-content-frame { border-bottom: 1px solid var(--divider); }
 

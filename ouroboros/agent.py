@@ -871,12 +871,13 @@ class OuroborosAgent:
         # A call sends its own Nano base, the selectors and its feature's tools (``live_conversation``): its start is
         # fitted on that set, never on the standing work set an ordinary turn carries.
         nano_base = tuple(turn.feature.get("initial_tools", ())) if turn is not None else None
-        # The fit and loop see the settled lead, not the ordinary carrier from admission.
+        # Fit and dispatch share the opening effort of the settled lead. A saved start can
+        # give the fit a different route and effort; the loop restores those from its checkpoint.
         context_task = dict(task, metadata=task_metadata)
         with collector_rests(), measured_sections():  # each section's wall and CPU time rides on the build's context_memory_view receipt
-            route_resolver, effort = context_start_route(ctx, context_task, saved_start,
-                _initial_effort_for(context_task, str(task.get("type") or "").lower()),
-                resolver=getattr(turn, "resolve_route", None))
+            opening_effort = _initial_effort_for(context_task, str(task.get("type") or "").lower())
+            route_resolver, fit_effort = context_start_route(
+                ctx, context_task, saved_start, opening_effort, resolver=getattr(turn, "resolve_route", None))
             messages, cap_info = build_llm_messages(
                 env=self.env,
                 memory=self.memory,
@@ -886,7 +887,7 @@ class OuroborosAgent:
                 tool_schemas=initial_tool_schemas(self.tools, context_mode=get_context_mode(),
                                                   standing=nano_base is None, schema_names=nano_base),
                 tool_registry=self.tools, nano_base=nano_base,
-                reasoning_effort=effort,
+                reasoning_effort=fit_effort,
                 route_resolver=route_resolver,  # the fit's own route question, asked beside the build
             )
         # A reduction reaches the durable record, this dispatch's context, then [SUBTASK_OUTCOME].
@@ -920,8 +921,8 @@ class OuroborosAgent:
             ),
         )
 
-        cap_info["budget_remaining"] = budget_remaining
-        cap_info["budget_accounting_status"] = budget_accounting_status
+        cap_info.update(opening_effort=opening_effort, budget_remaining=budget_remaining,
+                        budget_accounting_status=budget_accounting_status)
         # An explicit executor pin that no route can honor ends the task UNRUN: the
         # caller reads this instead of the loop (D28 — the pin exists to keep the work
         # off metered API tokens, so re-routing it to paid native execution spends the
@@ -1145,12 +1146,10 @@ class OuroborosAgent:
         heartbeat_stop = self._start_task_heartbeat_loop(str(task.get("id") or ""))
         try:
             ctx, messages, cap_info = prepare_turn_step(self, task, self._prepare_task_context, task, authority_refusal)
-            budget_remaining = cap_info.get("budget_remaining")
-
-            usage: Dict[str, Any] = {}
             llm_trace: Dict[str, Any] = {"reasoning_notes": [], "tool_calls": []}
             task_type_str = str(task.get("type") or "").lower()
-            initial_effort = _initial_effort_for(dict(task, metadata=ctx.task_metadata) if ctx else task, task_type_str)
+            initial_effort = cap_info.get("opening_effort") or (
+                _initial_effort_for(dict(task, metadata=ctx.task_metadata), task_type_str) if ctx is not None else "")
             # The owner's first phase-6 UI directive: the LEDE must show that THIS
             # bubble / subagent runs on codex (a chip, not a badge). The fact is
             # recorded onto the live task metadata that `_subagent_progress_meta`
@@ -1251,7 +1250,7 @@ class OuroborosAgent:
                             incoming_messages=self._incoming_messages,
                             task_type=task_type_str,
                             task_id=str(task.get("id") or ""),
-                            budget_remaining_usd=budget_remaining,
+                            budget_remaining_usd=cap_info.get("budget_remaining"),
                             event_queue=self._event_queue,
                             initial_effort=initial_effort,
                             drive_root=self.env.drive_root,

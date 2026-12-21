@@ -1,6 +1,6 @@
 // Chat activity projections and census hydration; work_status.js owns the room's status word.
-import { META_PART_SEPARATOR, compactModel, coordinatorLine, executorIdentityMarkup, executorTitle, harnessPresentation, modelWords, selectionLane } from './harness_presentation.js';
-import { cardCoordinator, executorModelFact, modelText, requestedFact } from './executor_card_facts.js';
+import { META_PART_SEPARATOR, compactModel, executorIdentityMarkup, executorTitle, harnessPresentation, modelWords, selectionLane } from './harness_presentation.js';
+import { cardCoordinatorLine, executorModelFact, modelText, requestedFact } from './executor_card_facts.js';
 import { effortChipMarkup, effortFact } from './effort_chip.js';
 import { resultFilesItemHtml } from './result_files.js';
 import { modelHandoverFact } from './model_handover.js';
@@ -1528,7 +1528,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         // (source, connection, model, computer) enriches this row without adding a duplicate Model row.
         [session ? 'coordinator' : 'agent-model', session ? tx('Coordinator') : tx('Agent model'), !session && record.leadModelDetail
             ? `<span data-i18n-skip>${escapeHtml(record.leadModelDetail)}</span>`
-            : escapeHtml(coordinatorLine(cardCoordinator(record, chip, session, coordinator)))],
+            : escapeHtml(cardCoordinatorLine(record, chip, session, coordinator))],
         ['requested', tr('task.fact.requested', 'Requested'), escapeHtml(requestedFact(record.requestedExecutor, chip, model, record.modelExecution))],
         // A session child's solve response belongs to its coordinator; never label it as the delegated result's model.
         ['execution', session ? (execution?.observed ? tr('task.fact.coordinator_solve', 'Last coordinator solve response') : tr('task.fact.coordinator_execution',

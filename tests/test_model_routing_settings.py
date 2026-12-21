@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -45,13 +46,42 @@ def _provider(key=KEY):
 
 
 @pytest.fixture
-def ui(isolated_runtime, monkeypatch):  # noqa: F811 -- shared fixture
+def publications(monkeypatch):
+    from ouroboros import extension_registry_state as registry
+
+    # Stand in for the loader's published registrations, not the detached snapshots its readers receive.
+    extensions = {name: registry._ExtensionRegistrations(generation_digest=f"{name}-publication",
+                    content_hash=str(index) * 64, installation=f"{name}-installation")
+                  for index, name in enumerate(("tide", "sail"), start=1)}
+    sail = extensions["sail"]
+    sail.tools.append("fixture")
+    sail.api_instances.append(SimpleNamespace(_permissions={"ask_model"}, _granted_upper=frozenset()))
+    sail.loaded_skill = SimpleNamespace(manifest=SimpleNamespace(name="Sail"))
+    router = extension_routing.router_descriptor("tide", "choose", title="Tide", description="Choose")
+    routers = {router["id"]: router}
+    monkeypatch.setattr(registry, "_extensions", extensions)
+    monkeypatch.setattr(registry, "_model_routers", routers)
+    monkeypatch.setattr(registry, "_unloading", set())
+
+    def publish(skill, bundle):
+        with registry._lock:
+            if bundle is None:
+                del extensions[skill]
+                if skill == "tide":
+                    del routers[router["id"]]
+            else:
+                extensions[skill] = bundle
+                if skill == "tide":
+                    routers[router["id"]] = router
+
+    return SimpleNamespace(extensions=extensions, publish=publish)
+
+
+@pytest.fixture
+def ui(isolated_runtime, publications):  # noqa: F811 -- shared fixture
     save_owner({"OUROBOROS_MODEL": "openai::ordinary", "OUROBOROS_MAIN_CHAT_MODEL": "openai::ordinary",
                 "OUROBOROS_MAIN_CHAT_PROCESSING": "economy", "LOCAL_MODEL_SOURCE": "example/harbor",
                 "LOCAL_MODEL_FILENAME": "harbor.gguf", "OUROBOROS_CONNECTIONS": [_provider()]})
-    monkeypatch.setattr(extension_routing, "model_routers", lambda: [{
-        "id": "tide:choose", "title": "Tide", "description": "Choose", "available": True, "reason": ""}])
-    monkeypatch.setattr(extension_routing, "model_tools", lambda: [{"skill": "sail", "title": "Sail"}])
     app = Starlette(routes=[*owner_composer_routes(), Route(STATE, endpoint=api_state)])
     app.state.drive_root = isolated_runtime
     return TestClient(app)
@@ -300,6 +330,172 @@ def test_a_plugin_sends_check_reads_its_very_recipient_not_its_skill_or_model(ui
         check()  # not the recipient this send was admitted to
     with routing_policy.plugin_dispatch("sail", binding=TOOL) as fresh:
         fresh()
+
+
+@pytest.mark.parametrize(("subject", "actor", "changes"), [
+    ("tide:choose", "tide", {"content_hash": "a" * 64}),  # new reviewed bytes at the same installation
+    ("sail", "sail", {"installation": "sail-reinstalled"}),  # same release installed anew
+    ("sail", "sail", {"runtime_identity": "repository-replacement"}),  # repository payload without an install record
+])
+def test_binding_and_confirmation_follow_the_active_bytes_of_the_exact_installation(state_ui, publications,
+                                                                              subject, actor, changes):
+    ui = state_ui
+    router = actor == "tide"
+    original = publications.extensions[actor]
+    if "runtime_identity" in changes:
+        original = replace(original, installation="", runtime_identity="original-repository")
+        publications.publish(actor, original)
+    choice = {"policy": policy(), "tool_models": {"sail": TOOL}}
+    saved = _accept(ui, _body(**choice))
+    held = ui.get(STATE)
+    assert held.status_code == 200 and held.json()["model_routing"] == saved
+    generation = original.generation_digest
+    recorded = routing_policy.ask_grant(subject, router=router, generation=generation)
+    assert recorded[0] and recorded[1]
+    revision = routing_policy.policy_revision() if router else None
+    with routing_policy.plugin_dispatch(subject, router=router, revision=revision, generation=generation,
+                                        expected_grant=recorded) as check:
+        check()
+
+    # While stopped the capability goes away, not the saved choice. Reloading the same installation can use it again.
+    publications.publish(actor, None)
+    stopped = ui.get(STATE)
+    assert stopped.headers[GENERATION_HEADER] != held.headers[GENERATION_HEADER]
+    assert stopped.json()["model_routing"] == {**saved, ("routers" if router else "tools"): []}
+    assert routing_policy.ask_grant(subject, router=router) == (None, None)
+    reloaded = replace(original, generation_digest="reloaded-publication")
+    publications.publish(actor, reloaded)
+    held = ui.get(STATE)
+    assert held.headers[GENERATION_HEADER] != stopped.headers[GENERATION_HEADER]
+    assert held.json()["model_routing"] == saved
+    assert routing_policy.ask_grant(subject, router=router, generation=reloaded.generation_digest) == recorded
+    with pytest.raises(routing_policy.RoutingRecipientChanged):
+        check()
+
+    # Replace while stopped. No read sees the withdrawal, and the reloaded lists still have the same public rows.
+    publications.publish(actor, None)
+    replacement = replace(reloaded, generation_digest="replacement-publication", **changes)
+    publications.publish(actor, replacement)
+    pending = ui.get(STATE)
+    assert pending.headers[GENERATION_HEADER] != held.headers[GENERATION_HEADER]
+    view = pending.json()["model_routing"]
+    assert (view["revision"], view["routers"], view["tools"]) == (saved["revision"], saved["routers"], saved["tools"])
+    assert view["policy_needs_confirmation"] is router
+    assert view["tool_needs_confirmation"] == ([] if router else [actor])
+    assert "_publication" not in pending.text and "replacement-publication" not in pending.text
+    assert routing_policy.ask_grant(subject, router=router, generation=replacement.generation_digest) == (None, None)
+    assert ui.get(STATE).headers[GENERATION_HEADER] == pending.headers[GENERATION_HEADER]
+    picked = ui.post(CHAT, json={**RULES, "routing_revision": view["revision"]})
+    if router:
+        assert picked.status_code == 409 and picked.json()["code"] == "settings_changed_elsewhere", picked.text
+    else:
+        assert picked.status_code == 200 and picked.json()["model_choice"]["kind"] == "rules", picked.text
+    before = config.SETTINGS_PATH.read_bytes()
+    body = _body(**choice)
+    preview = ui.post(DOOR, json=body)
+    assert preview.status_code == 409, preview.text
+    proof = preview.json()["recipients"]["fingerprint"]
+    newer = replace(replacement, content_hash="b" * 64, generation_digest="newer-publication")
+    publications.publish(actor, newer)
+    refused = ui.post(DOOR, json={**body, "recipient_confirmation": {"fingerprint": proof}})
+    assert refused.status_code == 409 and config.SETTINGS_PATH.read_bytes() == before
+    assert refused.json()["recipients"]["fingerprint"] != proof
+    confirmed = _accept(ui, body)
+    assert not confirmed["needs_confirmation"] and confirmed["revision"] != view["revision"]
+    with routing_policy.plugin_dispatch(subject, router=router, generation=newer.generation_digest,
+                                        revision=routing_policy.policy_revision() if router else None) as fresh:
+        fresh()
+    with pytest.raises(routing_policy.RoutingRecipientChanged):
+        with routing_policy.plugin_dispatch(subject, router=router, generation=replacement.generation_digest,
+                                            revision=routing_policy.policy_revision() if router else None):
+            pytest.fail("the previous publication inherited the replacement's consent")
+    picked = ui.post(CHAT, json={**RULES, "routing_revision": confirmed["revision"]})
+    assert picked.status_code == 200 and picked.json()["model_choice"]["kind"] == "rules", picked.text
+
+
+def test_name_only_grants_keep_the_editor_choice_without_authorizing_use(ui, publications):
+    _accept(ui, _body(policy=policy(), tool_models={"sail": TOOL}))
+    old = _saved()
+    for name in ("router:tide:choose", "plugin_tool:sail"):
+        del old[routing_policy.SETTINGS_KEY]["approvals"][name]["publication"]
+    display = routing_policy.public_settings(old)
+    assert display["policy"]["router"] == "tide:choose" and display["tool_models"] == {"sail": TOOL}
+    assert display["policy_needs_confirmation"] and display["tool_needs_confirmation"] == ["sail"]
+    generation = publications.extensions["sail"].generation_digest
+    assert routing_policy.ask_grant("sail", settings=old, generation=generation) == (None, None)
+    assert routing_policy.ask_grant("tide:choose", router=True, settings=old) == (None, None)
+    assert routing_policy.lead_approval(API, settings=old) == routing_policy.lead_approval(API)
+
+
+@pytest.mark.parametrize("role", ["lead", "model_router", "plugin_tool"])
+def test_scoped_local_counts_and_sends_require_the_confirmed_launch_even_after_queue_wait(ui, monkeypatch, role):
+    from ouroboros import llm_local, local_model
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    manager = local_model.LocalModelManager()
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    monkeypatch.setattr(llm_local, "local_context_limits", lambda maximum, evidence=None: (0, maximum))
+    counts, sends = [], []
+    monkeypatch.setattr(manager, "measure_prepared_input", lambda payload, **_: counts.append(payload))
+    # Save before Start. B and A have the same display ID, but different repositories with the same nested filename.
+    assert not _accept(ui, _body(policy=policy(lead=LOCAL), tool_models={"sail": {**LOCAL, "reads": []}}))[
+        "needs_confirmation"]
+
+    def serve(repository):
+        model_path = f"/synthetic/models--{repository}--harbor/snapshots/revision/quant/harbor.gguf"
+        manager._status, manager._model_path, manager._serving_context_length = "ready", model_path, 8000
+        manager._proc = SimpleNamespace(pid=42 if repository == "example" else 43, poll=lambda: None)
+        manager._model_launch = {"selection": [LOCAL["model"], f"{repository}/harbor", LOCAL["model"]],
+                                 "artifact": f"hf:{repository}/harbor:quant/harbor.gguf"}
+
+    def create(**payload):
+        sends.append(payload)
+        return SimpleNamespace(model_dump=lambda: {"choices": [{"message": {"role": "assistant", "content": "OK"},
+                                                                 "finish_reason": "stop"}], "usage": {}})
+
+    client = LLMClient(api_key="unused")
+    sdk = SimpleNamespace(base_url="http://127.0.0.1:8766/v1/", chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(client, "_get_local_client", lambda: sdk)
+    late_restart = False
+    limit_send = llm_local.limit_physical_send
+
+    def wait_then_send(target, send):
+        dispatch = limit_send(target, send)
+
+        def after_wait():
+            if late_restart:
+                serve("other")
+            return dispatch()
+
+        return after_wait
+
+    monkeypatch.setattr(llm_local, "limit_physical_send", wait_then_send)
+
+    def dispatch():
+        if role == "lead":
+            return routing_policy.lead_dispatch(LOCAL["model"], True, routing_policy.lead_approval(LOCAL))
+        if role == "model_router":
+            return routing_policy.plugin_dispatch("tide:choose", router=True, revision=routing_policy.policy_revision())
+        return routing_policy.plugin_dispatch("sail")
+
+    def chat():
+        with usage_scope(UsageScope(drive_root=ui.app.state.drive_root, task_id="test-local-routing")), dispatch():
+            return client.chat([{"role": "user", "content": "Use these synthetic notes."}], **LOCAL, max_tokens=64)[0]
+
+    serve("other")
+    with pytest.raises(RoutingRefusal, match="Stop and start"):
+        chat()
+    assert not counts and not sends
+    serve("example")
+    assert chat()["content"] == "OK" and len(counts) == len(sends) == 1
+    late_restart = True  # after the successful measurement/preflight, but before the physical sender's slot
+    with pytest.raises(RoutingRefusal) as refused:
+        chat()
+    assert refused.value.code == ROUTING_REFUSED and len(counts) == 2 and len(sends) == 1
 
 
 def test_two_server_engines_on_one_host_confirm_as_two_recipients():

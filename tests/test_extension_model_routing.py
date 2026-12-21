@@ -44,6 +44,7 @@ TOOL = extension_surface_name(SKILL, "ask")
 ALL = ["tool", "model_router", "ask_model", "read_sources"]
 API = 'plugin_api: "2.8"\n'
 BINDING = {"model": "test/fast", "use_local": False, "reads": ["conversation", "decisions"]}
+RECIPIENT = {"local": "fixture-default"}
 ASK = ["ask_model", {"messages": [{"role": "system", "content": "Answer with one option id."},
                                   {"role": "user", "content": "Summarise the attached notes"}], "max_tokens": 16}]
 READ_WORK = ["read_source", {"ref": "work"}]
@@ -82,6 +83,11 @@ def _run(api, plan):
             else:
                 page = api.read_source(**args)
                 outcomes.append(["ok", page["ref"], page["text"], page.get("previous")])
+                if "after_page" in plan:
+                    ready, resume = map(pathlib.Path, plan["after_page"])
+                    ready.write_text("true")
+                    while not resume.exists():
+                        time.sleep(0.02)
         except Exception as exc:
             if plan.get("raise_host_error"):
                 raise
@@ -170,7 +176,7 @@ def policy(monkeypatch):
     ``vanish[(skill, router)] = n``: the owner's binding reads as gone for the next ``n`` reads."""
     from ouroboros import routing_policy
 
-    state = SimpleNamespace(revision="rev-1", bindings={(ROUTER, True): dict(BINDING)}, vanish={}, events=[],
+    state = SimpleNamespace(revision="rev-1", bindings={(ROUTER, True): dict(BINDING)}, recipients={}, vanish={}, events=[],
                             opened=[], on_read=None)
 
     def ask_binding(skill, *, router=False, settings=None):
@@ -182,13 +188,19 @@ def policy(monkeypatch):
     monkeypatch.setattr(routing_policy, "policy_revision", lambda settings=None: state.revision)
     monkeypatch.setattr(routing_policy, "ask_binding", ask_binding)
 
+    def ask_grant(skill, *, router=False, settings=None, generation=None):
+        route = ask_binding(skill, router=router, settings=settings)
+        return (route, state.recipients.get((skill, router), RECIPIENT)) if route is not None else (None, None)
+
+    monkeypatch.setattr(routing_policy, "ask_grant", ask_grant)
+
     @contextlib.contextmanager
-    def plugin_dispatch(skill, *, router, revision, binding):
+    def plugin_dispatch(skill, *, router, revision, generation, expected_grant):
         def check():
-            if ask_binding(skill, router=router) != binding:
+            if ask_grant(skill, router=router, generation=generation) != expected_grant:
                 raise routing_policy.RoutingRecipientChanged("the fixture's binding changed")
 
-        state.events.append(("enter dispatch", skill, router, revision, binding["model"]))
+        state.events.append(("enter dispatch", skill, router, revision, expected_grant[0]["model"]))
         yield check
         state.events.append(("exit dispatch",))
 
@@ -210,8 +222,9 @@ def model(monkeypatch, policy):
                                                       {"type": "text", "text": "fast"}]},
                     {"prompt_tokens": 40, "completion_tokens": 2, "cost": 0.0001})
 
-    def send(binding, messages, *, bound, revision, max_tokens, wall_deadline):
-        policy.sent.append({"kind": binding["kind"], "subject": binding["subject"], "model": bound["model"],
+    def send(binding, messages, *, grant, revision, max_tokens, wall_deadline):
+        policy.sent.append({"kind": binding["kind"], "subject": binding["subject"], "model": grant[0]["model"],
+                            "recipient": grant[1],
                             "revision": revision, "max_tokens": max_tokens, "messages": messages,
                             "remaining": wall_deadline - time.time()})
         if isinstance(policy.reply, BaseException):
@@ -498,13 +511,16 @@ def test_a_stop_refuses_the_routers_next_call_and_its_answer(tmp_path, monkeypat
     assert model.sent == []
 
 
-@pytest.mark.parametrize("change", ["unchanged", "withdrawn", "stop"])
-def test_a_plugin_send_rechecks_consent_after_its_real_model_slot_wait(tmp_path, monkeypatch, policy, change):
+@pytest.mark.parametrize("change, refused", [("unchanged", None), ("withdrawn", "recipient_unconfirmed"),
+                                             ("stop", "stopped"), ("disabled", "not_permitted")])
+def test_a_plugin_send_rechecks_consent_after_its_real_model_slot_wait(tmp_path, monkeypatch, policy, change, refused):
     import requests
 
     from ouroboros import model_concurrency as slots, pricing, request_wire_contract, usage_accounting
     from ouroboros.cancel_intents import request_cancel
+    from ouroboros.extension_registry_state import live_publication
     from ouroboros.llm import LLMClient
+    from ouroboros.skill_loader import save_enabled
     from tests._usage_store_testing import ledger_rows
 
     drive, error = _load(tmp_path, monkeypatch)
@@ -546,12 +562,16 @@ def test_a_plugin_send_rechecks_consent_after_its_real_model_slot_wait(tmp_path,
                 policy.bindings.pop((ROUTER, True))
             elif change == "stop":
                 request_cancel(drive, "root", reason="owner Stop", source="test", requested_stop_policy="immediate")
+            elif change == "disabled":
+                # The owner writes Off on the shared drive; this worker's registry has not reconciled.
+                save_enabled(drive, SKILL, False, actor="owner")
+                assert live_publication(SKILL) is not None
         if change == "unchanged":
             answer = future.result(timeout=30)
             assert json.loads(answer["reason"]) == [["ok", "fast", name, False]]
             assert len(sent) == 1 and [row["state"] for row in ledger_rows(drive)] == ["settled"]
         else:
-            _refused("recipient_unconfirmed" if change == "withdrawn" else "stopped", future.result, timeout=30)
+            _refused(refused, future.result, timeout=30)
             assert sent == [] and [row["state"] for row in ledger_rows(drive)] == ["released"]
 
 
@@ -587,7 +607,8 @@ def test_claudexor_rechecks_the_plugin_grant_at_upload_and_create(tmp_path, monk
     monkeypatch.setattr(routing, "_STOP_READ_SEC", 60.0)
     monkeypatch.setattr(routing_policy, "plugin_dispatch", PLUGIN_DISPATCH)
     monkeypatch.setattr(routing_policy, "_settings", lambda _: {})
-    monkeypatch.setattr(routing_policy, "_asked", lambda _skill, _router, _settings: (bound, dict(live)))
+    monkeypatch.setattr(routing_policy, "_asked", lambda *_args, **_kw: (bound, dict(live)))
+    monkeypatch.setattr(routing_policy, "ask_grant", lambda *_args, **_kw: (bound, dict(live)))
     monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: gateway)
     monkeypatch.setattr(model_slots, "resolve_processing_preference", lambda *args, **_kw: None)
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_args: pytest.fail("subscription must not fetch API pricing"))
@@ -643,6 +664,25 @@ def test_a_stop_ends_a_waiting_router_and_its_late_calls_are_refused(tmp_path, m
         gate.touch()
     if not isolated:  # the in-process router is still running; out of process its child was ended
         assert _recorded(record) == [["HostCallError", "stopped"]]
+    assert model.sent == []
+
+
+def test_durable_off_withholds_a_page_and_the_isolated_routers_answer(tmp_path, monkeypatch, model):
+    from ouroboros.extension_registry_state import live_publication
+    from ouroboros.skill_loader import save_enabled
+
+    drive, error = _load(tmp_path, monkeypatch, isolated=True)
+    assert error is None, error
+    publication = live_publication(SKILL)
+
+    def disable(_ref):
+        save_enabled(drive, SKILL, False, actor="owner")
+        assert live_publication(SKILL) == publication  # host worker still holds the old publication
+
+    record = tmp_path / "disabled.json"
+    _refused("not_permitted", _route, _ctx(drive), {"calls": [READ_WORK, ASK], "record": str(record)},
+             sources=Sources(on_read=disable))
+    assert json.loads(record.read_text()) == [["HostCallError", "not_permitted"]] * 2
     assert model.sent == []
 
 
@@ -715,11 +755,11 @@ def test_a_valid_answer_ready_only_at_the_calls_end_is_never_applied(tmp_path, m
                                                          time=time.time))  # this module's clock only
     real_decided, real_child = routing._decided, runner._run_child
 
-    def decided(binding):  # the reading after the router answered, while the call's end arrives
+    def decided(binding, **kwargs):  # the reading after the router answered, while the call's end arrives
         ends.append(binding["deadline"])
         if len(ends) == 2:
             clock.skew = binding["deadline"] - time.monotonic()
-        real_decided(binding)
+        real_decided(binding, **kwargs)
 
     def run_child(payload, **kwargs):
         children.append(kwargs.get("ends_at"))
@@ -780,6 +820,75 @@ def test_a_tool_asks_the_model_bound_to_its_skill_and_reads_what_the_owner_allow
     assert [(s["kind"], s["subject"], s["revision"]) for s in model.sent] == [("tool", SKILL, None)]
     assert 0 < model.sent[0]["remaining"] <= 60  # within the tool's own window
     assert model.opened == [["conversation"], ["decisions"]]  # opened again only when the owner's reads changed
+
+
+@pytest.mark.parametrize("change", ["unchanged", "route_and_reads", "same_route_new_recipient"])
+def test_an_ordinary_tools_pages_keep_the_same_recipient_until_its_call_ends(tmp_path, monkeypatch, model, change):
+    from ouroboros.tools.registry import ToolRegistry
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    drive, error = _load(tmp_path, monkeypatch)
+    assert error is None, error
+    pair = (SKILL, False)
+    model.bindings[pair] = {"model": "test/local", "use_local": True, "reads": ["conversation"]}
+    registry = ToolRegistry(repo_dir=REPO, drive_root=drive)
+    registry.set_context(_ctx(drive))
+    ready, resume = tmp_path / "page-returned", tmp_path / "continue"
+    plan = {"calls": [READ_WORK, ASK], "after_page": [str(ready), str(resume)]}
+
+    def call(plan):
+        result = registry.execute_result(TOOL, {"plan": json.dumps(plan)})
+        assert result.code == "OK", result
+        return json.loads(result.text)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(contextvars.copy_context().run, call, plan)
+        try:
+            assert _recorded(ready, within=15) is True
+            if change == "route_and_reads":
+                model.bindings[pair] = {"model": "test/cloud", "use_local": False, "reads": []}
+            elif change == "same_route_new_recipient":
+                model.recipients[pair] = {"local": "replacement"}
+        finally:
+            resume.touch()
+        page, answer = future.result(timeout=15)
+
+    assert page == ["ok", "work", "Summarise the attached notes", None]
+    if change == "unchanged":
+        assert answer == ["ok", "fast", "test/local", False]
+        assert [send["recipient"] for send in model.sent] == [RECIPIENT]
+    else:
+        assert answer == ["HostCallError", "not_permitted"] and not model.sent
+        assert call({"calls": [ASK]}) == [["ok", "fast", model.bindings[pair]["model"], False]]
+        assert [send["recipient"] for send in model.sent] == [model.recipients.get(pair, RECIPIENT)]
+
+
+def test_a_tool_child_closes_its_model_and_source_channel_in_the_handler_task(tmp_path, monkeypatch, model):
+    from ouroboros.tools.registry import ToolRegistry
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    body = "import asyncio\n" + PLUGIN.replace(
+        '    def ask(ctx, plan="{}"):\n        return json.dumps(_run(api, json.loads(plan)))',
+        '    async def ask(ctx, plan="{}"):\n'
+        '        plan = json.loads(plan)\n'
+        '        report = _run(api, plan["active"])\n'
+        '        asyncio.get_running_loop().call_soon(_run, api, plan["after"])\n'
+        '        return json.dumps(report)')
+    drive, error = _load(tmp_path, monkeypatch, isolated=True, body=body)
+    assert error is None, error
+    model.bindings[(SKILL, False)] = dict(BINDING)
+    registry = ToolRegistry(repo_dir=REPO, drive_root=drive)
+    registry.set_context(_ctx(drive))
+    record = tmp_path / "cleanup.json"
+    calls = [READ_WORK, ASK]
+    result = registry.execute_result(TOOL, {"plan": json.dumps({"active": {"calls": calls},
+                                                               "after": {"calls": calls, "record": str(record)}})})
+
+    assert result.code == "OK", result
+    assert json.loads(result.text) == [["ok", "work", "Summarise the attached notes", None],
+                                       ["ok", "fast", "test/fast", False]]
+    assert json.loads(record.read_text()) == [["HostCallError", "unbound"]] * 2
+    assert len(model.sent) == 1
 
 
 @pytest.mark.parametrize("isolated", [False, True], ids=["in_process", "out_of_process"])
@@ -850,14 +959,19 @@ def test_a_router_without_read_sources_receives_only_the_works_own_words(tmp_pat
            "truncated": False}
     request = _request({}, conversation={"rows": [row], "next": "conversation:1"},
                        decisions=[{"ref": "d1", "ts": "", "question": "Which?", "answer": "The short one"}],
-                       corrections=[row], memory=[{"ref": "n1", "title": "Notes", "summary": "Private notes"}],
+                       corrections=[row], memory=[{"ref": "n1", "title": "Notes", "summary": "Private notes",
+                                                   "summary_ref": "n1-summary"}],
                        memory_next="memory:2",
                        work={"text": "Summarise the attached notes", "ts": "", "truncated": False, "reply_to": "m1",
                              "reply_excerpt": "Keep it short", "objective_ref": "objective:1",
+                             "objective": "Only its opening", "objective_truncated": True, "objective_available": True,
+                             "later_attachments": [{"ref": "a2", "name": "new.txt", "mime": "text/plain", "size": 20}],
                              "attachments": [{"ref": "a1", "name": "notes.txt", "mime": "text/plain", "size": 12}]})
 
+    publication = routing.model_router_publication("eager:probe")
+    assert publication is not None and "read_sources" not in publication["permissions"]
     answer = routing.dispatch_model_router(_ctx(drive), "eager:probe", request, sources=Sources(),
-                                           deadline=time.monotonic() + 60)  # the call's one end, its child's start included
+                                           deadline=time.monotonic() + 60, publication=publication)
 
     assert answer == {"option": "fast", "reason": ""}
     lines = [json.loads(line) for line in record.read_text().splitlines()]
@@ -867,10 +981,33 @@ def test_a_router_without_read_sources_receives_only_the_works_own_words(tmp_pat
     (seen,) = [line[1] for line in lines if line[0] == "request"]
     assert seen["conversation"] == {"rows": [], "next": None}
     assert (seen["decisions"], seen["corrections"], seen["memory"], seen["memory_next"]) == ([], [], [], None)
-    assert seen["work"] == {**{k: v for k, v in request["work"].items() if k != "objective_ref"},
-                            "reply_to": None, "reply_excerpt": None,
+    assert seen["work"] == {"text": "Summarise the attached notes", "ts": "", "truncated": False,
+                            "reply_to": None, "reply_excerpt": None, "objective": "Only its opening",
+                            "objective_truncated": True, "objective_available": False,
                             "attachments": [{"ref": None, "name": "notes.txt", "mime": "text/plain", "size": 12}]}
     assert (seen["rules"], seen["options"], seen["default"]) == (request["rules"], request["options"], "large")
+
+
+def test_an_attachment_only_router_reads_a_staged_file_without_conversation(tmp_path, monkeypatch, model):
+    from ouroboros.artifacts import attachment_manifest_projection, stage_task_attachments
+
+    drive, error = _load(tmp_path, monkeypatch)
+    assert error is None, error
+    ctx = _ctx(drive)
+    data = tmp_path / "notes.txt"
+    data.write_text("Selected file for routing", encoding="utf-8")
+    manifest = stage_task_attachments(drive, "root", [{"path": str(data), "label": data.name}])
+    task = {"id": "root", "chat_id": 1, **attachment_manifest_projection(drive, "root", manifest)}
+    model.bindings[(ROUTER, True)] = {**BINDING, "reads": ["attachments"]}
+    view = OPEN_WORK_SOURCES(task, ctx=ctx, reads=["attachments"])
+    file, = view.request["work"]["attachments"]
+    assert file["ref"] and view.request["conversation"]["rows"] == []
+    plan = {"calls": [["read_source", {"ref": file["ref"]}], ["read_source", {"ref": "conversation:1"}]]}
+
+    answer = _route(ctx, plan, sources=view, **view.request)
+
+    assert json.loads(answer["reason"]) == [["ok", file["ref"], "Selected file for routing", None],
+                                              ["HostCallError", "not_found"]]
 
 
 def test_calls_outside_a_bound_call_or_beyond_the_declarations_are_refused(tmp_path, monkeypatch, model):
@@ -890,7 +1027,10 @@ def test_calls_outside_a_bound_call_or_beyond_the_declarations_are_refused(tmp_p
     _refused("unbound", api.read_source, "work")
 
     def bound_tool(ctx):
+        from ouroboros.extension_registry_state import extension_generation_digest
+
         outcome = invocation_outcome(ctx, TOOL, "op-1")
+        outcome["extension_generation"] = extension_generation_digest(SKILL)
         return _TOOL_OPERATION.set((ctx, TOOL, outcome))
 
     token = bound_tool(_ctx(drive))
@@ -936,7 +1076,8 @@ def test_route_binding_drift_is_latched_even_though_the_router_can_answer(tmp_pa
               "api_key": "fixture"}
     monkeypatch.setattr(routing_policy, "plugin_dispatch", PLUGIN_DISPATCH)
     monkeypatch.setattr(routing_policy, "_settings", lambda _: {})
-    monkeypatch.setattr(routing_policy, "_asked", lambda *_args: (bound, recipient))
+    monkeypatch.setattr(routing_policy, "_asked", lambda *_args, **_kw: (bound, recipient))
+    monkeypatch.setattr(routing_policy, "ask_grant", lambda *_args, **_kw: (bound, recipient))
     monkeypatch.setattr(llm_routing, "resolve_target", lambda *_args, **_kw: dict(target))
     monkeypatch.setattr(requests, "post", lambda *a, **kw: pytest.fail("the moved recipient received the request"))
     monkeypatch.setattr(requests.Session, "post", requests.post)
@@ -969,9 +1110,12 @@ def test_the_paid_send_runs_inside_the_routing_policys_dispatch_seam(tmp_path, m
         usage_accounting,
     )
     from ouroboros.extension_plugin_api import STEP_STOP
+    from ouroboros.extension_registry_state import extension_generation_digest
     from ouroboros.llm_openai_compatible import SERVICE_EFFORT
     from ouroboros.task_results import write_task_result
 
+    drive, error = _load(tmp_path, monkeypatch)
+    assert error is None, error
     events = policy.events
 
     @contextlib.contextmanager
@@ -1000,16 +1144,17 @@ def test_the_paid_send_runs_inside_the_routing_policys_dispatch_seam(tmp_path, m
                         lambda s: scope("usage", s.category, s.task_id, s.root_task_id, s.source))
     monkeypatch.setattr(llm, "LLMClient", lambda: "client")
     monkeypatch.setattr(llm_observability, "chat_observed", observed)
-    write_task_result(tmp_path, "work-1", "running", root_task_id="root")
-    ctx = SimpleNamespace(task_id="work-1", drive_root=str(tmp_path),
+    write_task_result(drive, "work-1", "running", root_task_id="root")
+    ctx = SimpleNamespace(task_id="work-1", drive_root=str(drive),
                           task_metadata={"root_task_id": "root", "routing_revision": "rev-1"})
     messages = [{"role": "user", "content": "hi"}]
 
     def call(kind, subject):
-        return {"kind": kind, "subject": subject, "source": ctx,
+        return {"kind": kind, "subject": subject, "source": ctx, "skill": SKILL,
+                "generation": extension_generation_digest(SKILL),
                 "record": {"phase_lock": threading.Lock(), "closed": False}}
 
-    routing._send(call("router", ROUTER), messages, bound=BINDING, revision="rev-1", max_tokens=32,
+    routing._send(call("router", ROUTER), messages, grant=(BINDING, RECIPIENT), revision="rev-1", max_tokens=32,
                   wall_deadline=time.time() + 5)
     assert events == [
         ("enter", "route reading"), ("route", "test/fast", False, "model_router"), ("exit", "route reading"),
@@ -1023,7 +1168,7 @@ def test_the_paid_send_runs_inside_the_routing_policys_dispatch_seam(tmp_path, m
     events.clear()
     tool = {"model": "test/local", "use_local": True, "reads": []}
     policy.bindings[(SKILL, False)] = dict(tool)
-    routing._send(call("tool", SKILL), messages, bound=tool, revision=None, max_tokens=None,
+    routing._send(call("tool", SKILL), messages, grant=(tool, RECIPIENT), revision=None, max_tokens=None,
                   wall_deadline=time.time() + 5)
     assert ("route", "test/local", True, "plugin_tool") in events
     assert ("enter dispatch", SKILL, False, None, "test/local") in events
@@ -1033,14 +1178,14 @@ def test_the_paid_send_runs_inside_the_routing_policys_dispatch_seam(tmp_path, m
     stopped = call("router", ROUTER)
 
     @contextlib.contextmanager
-    def stop_inside(skill, *, router, revision, binding):  # the owner presses Stop once the dispatch seam is held
+    def stop_inside(skill, **_kw):  # the owner presses Stop once the dispatch seam is held
         with stopped["record"]["phase_lock"]:
             stopped["record"][STEP_STOP] = {"reason": "cancelled", "note": "Stop is in force", "refusals": 0}
         yield lambda: None
 
     monkeypatch.setattr(routing_policy, "plugin_dispatch", stop_inside)
     events.clear()
-    _refused("stopped", routing._send, stopped, messages, bound=BINDING, revision="rev-1", max_tokens=None,
+    _refused("stopped", routing._send, stopped, messages, grant=(BINDING, RECIPIENT), revision="rev-1", max_tokens=None,
              wall_deadline=time.time() + 5)
     assert ("admitted", False) in events and not any(event[0] == "send" for event in events)
 
@@ -1090,10 +1235,19 @@ def test_a_failed_send_reaches_the_extension_as_its_code_alone(failure, code):
     assert refusal.code == code and "private" not in refusal.message
 
 
+def test_a_scoped_local_route_refusal_preserves_its_stop_start_guidance():
+    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal
+
+    words = "Stop and start the chosen local model."
+    refusal = routing._model_refusal(RoutingRefusal(ROUTING_REFUSED, words))
+    assert (refusal.code, refusal.message) == ("model_unavailable", words)
+
+
 def test_an_unfinished_reply_is_partial_text_and_a_declined_one_fails(model):
     from ouroboros._usage_response import UnusableReplyError
 
     binding = {"kind": "router", "subject": ROUTER, "source": SimpleNamespace(task_metadata={"routing_revision": "rev-1"}),
+               "generation": "fixture",
                "record": {"phase_lock": threading.Lock(), "closed": False}}
     args = {"messages": [{"role": "user", "content": "hi"}]}
     model.reply = UnusableReplyError("unfinished", {"role": "assistant", "content": "the first half"},

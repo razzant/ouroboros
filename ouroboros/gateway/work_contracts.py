@@ -118,7 +118,8 @@ class CitedModelWords(TypedDict):
 
 # A work's primary route and whose choice it is.
 class WorkPrimaryRoute(ChatModelRoute):
-    basis: str  # main | a role it follows | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence.
+    basis: str  # Followed role | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence | rules.
+    # Only an undecided rules projection carries an empty model; then use_local has no route to qualify.
     cited: NotRequired[CitedModelWords]
     copied: NotRequired[Literal[True]]  # ``room`` only: the model the room started with, never chosen there by its owner
 
@@ -362,6 +363,10 @@ class ModelRoutingResult(TypedDict):
     reason: str  # owner detail for this work's own routing decision
 
 
+class ModelRoutingResultFields(TypedDict, total=False):
+    model_routing_result: NotRequired[ModelRoutingResult]
+
+
 class OwnerChatModelResponse(TypedDict):
     ok: bool
     project_id: str  # '' for the Main chat.
@@ -545,11 +550,10 @@ class WorkFocus(TypedDict):
     at: Any
 
 
-class Work(WorkLeadFields):
+class Work(WorkLeadFields, ModelRoutingResultFields):
     """One request with its Continue episodes and live members."""
 
     work_id: str
-    model_routing_result: NotRequired[ModelRoutingResult]
     room: Any
     name: str
     kind: str  # direct | task.

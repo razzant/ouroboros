@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 SETTINGS_KEY = "OUROBOROS_MODEL_ROUTING"
 READS = ("conversation", "decisions", "attachments", "memory")
+_LIVE_PUBLICATION = object()
 
 
 def _sha(value: Any) -> str:
@@ -129,6 +130,24 @@ def _routing_roles(policy: dict | None, tool_models: dict) -> list[tuple[str, st
 
 def _grant_id(scope: str, name: str) -> str:
     return f"{scope}:{name}"
+
+
+def _live_plugin(name: str) -> dict | None:
+    from ouroboros.extension_registry_state import live_publication
+
+    return live_publication(name.split(":", 1)[0])
+
+
+def _plugin_identity(publication: Mapping | None) -> dict | None:
+    """The grant names accepted bytes and their installation, not a process's disposable generation."""
+    from ouroboros.skill_identity import is_release_digest
+
+    if not isinstance(publication, Mapping) or not is_release_digest(publication.get("content_hash")):
+        return None
+    for key in ("installation", "runtime_identity"):
+        if isinstance(value := publication.get(key), str) and value:
+            return {"content_hash": publication["content_hash"], key: value}
+    return None
 
 
 class RoutingRecipientChanged(RuntimeError):
@@ -255,13 +274,23 @@ def _recipient(route: Mapping, settings: Mapping, *, held: Mapping | None = None
     return actual, public
 
 
-def _grant(saved: dict, scope: str, name: str, route: dict, settings: Mapping) -> dict | None:
+def _grant(saved: dict, scope: str, name: str, route: dict, settings: Mapping, *,
+           publication: Any = _LIVE_PUBLICATION, permit_unpublished: bool = False) -> dict | None:
     approvals = saved["approvals"]
     if not isinstance(approvals, dict):
         return None
     approval = approvals.get(_grant_id(scope, name))
     if not isinstance(approval, dict) or approval.get("binding") != route or not isinstance(approval.get("recipient"), dict):
         return None
+    if scope != "lead":
+        held = approval.get("publication")
+        if not isinstance(held, dict) or not _plugin_identity(held):
+            return None  # an older name-only choice remains editable but proves no particular publication
+        if publication is _LIVE_PUBLICATION:
+            publication = _live_plugin(name)
+        # An absent router can still surface as unavailable on its own dispatch path. A replacement is a different grant.
+        if (not permit_unpublished or publication is not None) and _plugin_identity(publication) != held:
+            return None
     try:
         actual, _ = _recipient(route, settings, held=approval["recipient"])
     except (OSError, ValueError, RuntimeError):
@@ -280,7 +309,7 @@ def get_policy(settings: Mapping | None = None) -> dict | None:
     return active_profile(settings)[1]
 
 
-def active_profile(settings: Mapping | None = None) -> tuple[str, dict | None]:
+def active_profile(settings: Mapping | None = None, *, publication: Any = _LIVE_PUBLICATION) -> tuple[str, dict | None]:
     """A dispatch check, never under Q: active, off, unreadable or recipient_unconfirmed."""
     if settings is None:
         from ouroboros.route_choice import route_settings_view
@@ -296,8 +325,10 @@ def active_profile(settings: Mapping | None = None) -> tuple[str, dict | None]:
         return "unreadable", None
     if policy is None:
         return "off", None
-    if not policy_revision(settings) or not all(_grant(saved, scope, name, route, settings)
-                                                for scope, name, route in _routing_roles(policy, {})):
+    if not saved["policy_version"] or not all(
+        _grant(saved, scope, name, route, settings, publication=publication, permit_unpublished=True)
+        for scope, name, route in _routing_roles(policy, {})
+    ):
         return "recipient_unconfirmed", None
     return "active", policy
 
@@ -349,26 +380,38 @@ def option_availability(revision: str, *, settings: Mapping | None = None) -> di
             for option in policy["options"]} if policy else {}
 
 
-def _asked(skill: str, router: bool, settings: Mapping) -> tuple[dict | None, dict | None]:
+def _asked(skill: str, router: bool, settings: Mapping, *, generation: str | None = None,
+           require_live: bool = True) -> tuple[dict | None, dict | None]:
     saved = saved_profile(settings)
+    publication = _live_plugin(skill)
+    if (require_live and not publication) or (generation is not None and (
+            not generation or not publication or publication.get("generation") != generation)):
+        return None, None
     try:
         if router:
-            policy = get_policy(settings)
+            _, policy = active_profile(settings, publication=publication)
             if not policy or skill not in (policy["router"], policy["router"].split(":", 1)[0]):
                 return None, None
             route = {**policy["evaluator"], "reads": policy["reads"]}
-            recipient = _grant(saved, "router", policy["router"], route, settings)
+            recipient = _grant(saved, "router", policy["router"], route, settings,
+                               publication=publication, permit_unpublished=not require_live)
         else:
             route = normalize_tool_models(saved["tool_models"]).get(skill)
-            recipient = _grant(saved, "plugin_tool", skill, route, settings) if route else None
+            recipient = _grant(saved, "plugin_tool", skill, route, settings, publication=publication) if route else None
     except ValueError:
         return None, None
     return (route, recipient) if recipient is not None else (None, None)
 
 
 def ask_binding(skill: str, *, router: bool = False, settings: Mapping | None = None) -> dict | None:
-    """This skill's confirmed route and read kinds, independently for its router or ordinary tool."""
-    return _asked(skill, router, _settings(settings))[0]
+    """Configured binding for routing admission, which may still encounter an unavailable router at dispatch."""
+    return _asked(skill, router, _settings(settings), require_live=not router)[0]
+
+
+def ask_grant(skill: str, *, router: bool = False, settings: Mapping | None = None,
+              generation: str | None = None) -> tuple[dict | None, dict | None]:
+    """Read the confirmed route (including reads) and private model recipient for this live publication together."""
+    return _asked(skill, router, _settings(settings), generation=generation)
 
 
 def save_request(body: Any) -> dict:
@@ -407,12 +450,18 @@ def _description(scope: str, route: Mapping) -> str:
 
 def _new_grant(scope: str, name: str, route: dict, settings: Mapping,
                planned: dict, observed: dict) -> tuple[dict, dict]:
+    plugin = {}
+    if scope != "lead":
+        identity = _plugin_identity(_live_plugin(name))
+        if identity is None:
+            raise RoutingRecipientChanged("Turn on the reviewed extension before confirming its model binding.")
+        plugin = {"publication": identity}
     recipient, shown = _recipient(route, settings, planned=planned, observed=observed)
     entry = {**shown, "sends": [{"scope": scope, "role": {"router": "Routing evaluator", "lead": "Lead model",
                                                             "plugin_tool": "Plugin tool"}[scope],
                                  "model": route["model"], "carries": _description(scope, route),
                                  "option" if scope == "lead" else "skill": name}]}
-    return {"binding": route, "recipient": recipient}, entry
+    return {"binding": route, "recipient": recipient, **plugin}, entry
 
 
 def complete_save(before: Mapping, prepared: dict, plan: dict, request: dict, observed: dict) -> None:
@@ -454,12 +503,13 @@ def complete_save(before: Mapping, prepared: dict, plan: dict, request: dict, ob
             preview.append(row)
             recipient = new["recipient"]
             if account := recipient.get("account"):
-                name = account.split(":", 1)[1].split("#", 1)[0]
-                proof = [plan["before"].get(name), connection_revision(prepared, name, effective=dict(settings)),
+                connection_name = account.split(":", 1)[1].split("#", 1)[0]
+                proof = [plan["before"].get(connection_name),
+                         connection_revision(prepared, connection_name, effective=dict(settings)),
                          recipient.get("sdk_account")]
             else:
                 proof = recipient
-            witness.append((key, route, proof))
+            witness.append((key, route, proof, new.get("publication")))
     confirm_routing_recipients(preview, _sha([request, witness])[:32] if preview else "")
     if policy == saved["policy"] and tools == saved["tool_models"] and next_grants == grants:
         return
@@ -482,18 +532,26 @@ def public_settings(settings: Mapping | None = None, *,
 
         catalog = model_routing_catalog()
     routers, model_tools = catalog
+    publications = {row["id"]: row.get("_publication") for row in routers}
+    tool_publications = {row["skill"]: row.get("_publication") for row in model_tools}
     try:
         policy = normalize_policy(saved["policy"])
         pending_policy = (policy is not None and (not policy_revision(settings) or any(
-            _grant(saved, scope, name, route, settings) is None for scope, name, route in _routing_roles(policy, {}))))
+            _grant(saved, scope, name, route, settings, publication=publications.get(name), permit_unpublished=True)
+            is None for scope, name, route in _routing_roles(policy, {}))))
     except ValueError:
         policy, pending_policy = None, True
     try:
         tools = normalize_tool_models(saved["tool_models"])
-        pending_tools = [skill for skill, route in tools.items() if _grant(saved, "plugin_tool", skill, route, settings) is None]
+        pending_tools = [skill for skill, route in tools.items() if
+                         _grant(saved, "plugin_tool", skill, route, settings, publication=tool_publications.get(skill),
+                                permit_unpublished=True) is None]
     except ValueError:
         tools, pending_tools = {}, list(saved["tool_models"]) if isinstance(saved["tool_models"], dict) else []
-    return {"routers": routers, "tools": model_tools, "policy": policy, "tool_models": tools,
+    def choices(rows):
+        return [{key: value for key, value in row.items() if key != "_publication"} for row in rows]
+
+    return {"routers": choices(routers), "tools": choices(model_tools), "policy": policy, "tool_models": tools,
             "revision": settings_revision(settings), "policy_needs_confirmation": pending_policy,
             "tool_needs_confirmation": pending_tools, "needs_confirmation": bool(pending_policy or pending_tools)}
 
@@ -525,18 +583,21 @@ def _dispatch(route: dict, recipient: dict, *, role: str):
 
 
 @contextmanager
-def plugin_dispatch(skill: str, *, router: bool = False, revision: str | None = None, binding: dict | None = None):
+def plugin_dispatch(skill: str, *, router: bool = False, revision: str | None = None, binding: dict | None = None,
+                    generation: str | None = None, expected_grant: tuple | None = None):
     """Wrap the physical model invocation in the approved plugin recipient, without choosing another route. It yields
     ``check()``: the same confirmed route and recipient, read again from the current settings, else
     ``RoutingRecipientChanged`` (the same model on a replaced recipient is not the one admitted). A router's policy
     revision is checked here once; its later checks are its caller's (``extension_routing``)."""
     settings = _settings(None)
-    route, recipient = _asked(skill, router, settings)
-    if not route or (binding is not None and route != binding) or (router and revision != policy_revision(settings)):
+    route, recipient = ask_grant(skill, router=router, settings=settings, generation=generation)
+    if (not route or (binding is not None and route != binding) or
+            (expected_grant is not None and (route, recipient) != expected_grant) or
+            (router and revision != policy_revision(settings))):
         raise RoutingRecipientChanged("This extension's model recipient no longer matches its confirmed assignment.")
 
     def check() -> None:
-        if _asked(skill, router, _settings(None)) != (route, recipient):
+        if ask_grant(skill, router=router, generation=generation) != (route, recipient):
             raise RoutingRecipientChanged("This extension's model recipient changed or is no longer confirmed.")
 
     with _dispatch(route, recipient, role="model_router" if router else "plugin_tool"):
@@ -573,6 +634,25 @@ def unpinned():
         _SEND.reset(token)
 
 
+def guard_local_target(base_url: str | None) -> None:
+    """Keep a scoped local request on the owned launch of its approved model, including after a slot wait."""
+    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal, require_physical_dispatch_window
+
+    held = _SEND.get()
+    if held is None:
+        return
+    if held["route"]["use_local"]:
+        from ouroboros.local_model import get_manager
+
+        launch = get_manager().serving_artifact(for_routing=True)
+        if (launch and str(base_url or "").rstrip("/") == f"http://127.0.0.1:{launch['port']}/v1"
+                and _sha(launch.get("selection")) == held["recipient"].get("local")):
+            return
+    require_physical_dispatch_window()
+    raise RoutingRefusal(ROUTING_REFUSED, "The built-in runtime is not serving the confirmed model. "
+                         "Stop and start the chosen model in Settings → Models, then try again.")
+
+
 def guard_network_target(model: str, target: dict) -> None:
     """Enforce the approved route at the client boundary; the API account check also uses expect_connection."""
     from ouroboros.llm_attempt import ConnectionUnavailable
@@ -595,9 +675,9 @@ def guard_network_target(model: str, target: dict) -> None:
 def admit_subscription_gateway(gateway: Any, model: str, role: str) -> bool:
     """Check the real store, SSH principal and model source before a model operation uploads anything.
 
-    Return False for ordinary calls (which retain the usual remote grant checks),
-    True for scoped calls whose private recipient stands. A scoped role alone
-    confers nothing, and a scope never inherits the ambient Main account pin.
+    Return whether a private pin matched the actual gateway. For a remote lead,
+    ``remote_recipients.admit_send`` also checks the current work's consent.
+    A scoped role alone confers nothing, and a scope never inherits the ambient Main account pin.
     """
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.provider_models import claudexor_engine, parse_claudexor_model

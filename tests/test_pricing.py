@@ -584,6 +584,8 @@ def test_the_main_label_separates_the_chats_own_model_from_mains_authored_tier(m
     assert gaps(priced) == {"Main"}  # the owner's tariff for the chat's model brings its Fast chip under Main
     reported = {**empty, "AIMLAPI_API_KEY": "fixture", "OUROBOROS_MAIN_CHAT_MODEL": "aimlapi::vendor/chat"}
     assert spend_coverage(reported) == ([], [{"name": "Main", "condition": "reported"}])
+    assert spend_coverage({**reported, "OUROBOROS_MAIN_CHAT_RULES": True}) == spend_coverage(reported)
+    assert gaps({**priced, "OUROBOROS_MAIN_CHAT_RULES": True}) == gaps(priced)
 
 
 # What the limits can count of AI/ML API spend: a call counts only when its reply states its own price.
@@ -600,6 +602,45 @@ _NO_SEARCH = {"OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}  # the free backend carries
 
 def _api_helper(target_id, ident="helper"):
     return {"subagent_id": ident, "enabled": True, "route": {"kind": "api_model", "target_id": target_id}}
+
+
+def _routing_price_settings(*, evaluator, lead, tool):
+    return {**_NO_SEARCH, "OUROBOROS_MODEL": "claudexor::codex=fixture", "OPENAI_API_KEY": "fixture",
+            "AIMLAPI_API_KEY": _AIMLAPI_KEY, "OUROBOROS_SAFETY_MODE": "off",
+            "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off", "OUROBOROS_MAIN_CHAT_RULES": True,
+            "OUROBOROS_MODEL_ROUTING": {
+                "policy": {"router": "test-skill:route", "rules": "Choose a lead", "reads": [],
+                           "evaluator": {"model": evaluator, "use_local": False}, "default": "lead",
+                           "options": [{"id": "lead", "name": "Lead", "model": lead, "use_local": False},
+                                       {"id": "local", "name": "Local", "model": "local-fixture", "use_local": True}]},
+                "tool_models": {"test-skill": {"model": tool, "use_local": False, "reads": []}},
+            }}
+
+
+def test_spend_coverage_lists_configured_routing_and_tool_models_without_claiming_use():
+    from ouroboros.pricing import spend_coverage
+
+    settings = _routing_price_settings(evaluator="openai::fixture/evaluator", lead=_SONNET,
+                                       tool="openai::fixture/tool")
+    # The settings snapshot has neither approvals nor an installed plugin. This is price coverage, not readiness.
+    assert spend_coverage(settings) == (["Configured router model", "Configured plugin tool models"],
+                                        [{"name": "Configured lead options", "condition": _REPORTED}])
+    profile = settings["OUROBOROS_MODEL_ROUTING"]
+    assert spend_coverage({**settings, "OUROBOROS_MODEL_ROUTING": {**profile, "policy": None}}) == (
+        ["Configured plugin tool models"], [])
+    assert spend_coverage({**settings, "OUROBOROS_MODEL_ROUTING": {**profile, "tool_models": []}}) == (
+        ["Configured router model"], [{"name": "Configured lead options", "condition": _REPORTED}])
+
+
+def test_spend_coverage_tracks_the_rules_rooms_tier_only_on_its_lead():
+    from ouroboros.pricing import spend_coverage
+
+    route = "openai::priced-fixture"
+    settings = _routing_price_settings(evaluator=route, lead=route, tool=route)
+    settings["OUROBOROS_MANUAL_PRICING"] = {route: _RATES}
+    assert spend_coverage(settings) == ([], [])
+    assert spend_coverage({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == (
+        ["Configured lead options"], [])
 
 
 def test_a_role_on_aimlapi_is_partly_counted_never_hidden_and_never_not_counted():

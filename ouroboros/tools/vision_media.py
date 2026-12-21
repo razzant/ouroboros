@@ -349,20 +349,46 @@ def media_uploads(refs: Any) -> bool:
                or ref.get("mime") == "application/pdf") for ref in (refs if isinstance(refs, list) else []))
 
 
-def addressed_media_route(task: dict, task_id: str, refs: Any) -> "dict | None":
-    """The recipient of an addressed Reply's fresh original: the route the addressed work's next call opens on
-    (``usage_admission.task_route``), held for that work alone (``task_id``); None for a Reply without one."""
+def addressed_media_route(task: dict, task_id: str, refs: Any, *, root: Any) -> "dict | None":
+    """An addressed Reply's original goes to the work's recorded primary, for that physical work alone.
+
+    Read its current task document once, only for an original. A queue carrier is not a routing decision; a ruled
+    lead also needs the recipient approval it was chosen with. The document and settings are read off the mail lock.
+    An unconfirmed original still has a reference (and the Reply still has its words)."""
     if not media_uploads(refs):
         return None
+    from ouroboros import route_choice, route_rules, routing_policy, task_store
     from ouroboros.usage_admission import task_route
+    from ouroboros.usage_origin import payer_root
 
+    unconfirmed = {"task_id": task_id, "none": "the addressed work's route could not be confirmed when it was sent"}
     try:
-        model, local, _tier, _web = task_route(task)
-        pin = chosen_media_route({"kind": "model", "model": model, "use_local": local}, read=None)
-    except (OSError, ValueError, RuntimeError, KeyError):
-        pin = None
-    return {**(pin or {"none": "the addressed work's route could not be confirmed when it was sent"}),
-            "task_id": task_id}
+        row = task_store.read_document(payer_root(task, root), task_id) or {}
+        held = row.get("metadata") or {}
+        metadata = {**(task.get("metadata") or {}), **held}
+        result = row.get(route_rules.RESULT_KEY) or {}
+        intent = route_rules.intent(metadata)
+        status, steered = result.get("status"), route_rules.owner_act(row)
+        if not steered and (row.get(route_rules.HALT_KEY) or (
+                intent is not None and (status not in route_rules.STATUSES or not result.get("model")))):
+            return {**unconfirmed, "none": "the addressed work had no settled routing recipient when it was sent"}
+        lead = route_choice.lead_snapshot(metadata.get(route_choice.LEAD_KEY))
+        selected = status in ("selected", "default")
+        ruled = lead is not None and lead["source"] == route_rules.SOURCE
+        with route_choice.live_route_scope() as read:
+            if ruled or (selected and not steered):
+                approval = held.get(route_rules.APPROVAL_KEY)
+                if (not approval or not ruled or not selected or lead["model"] != result.get("model")
+                        or lead != route_choice.lead_snapshot(held.get(route_choice.LEAD_KEY))
+                        or routing_policy.lead_approval(lead) != approval):
+                    return unconfirmed
+            model, local, _tier, _web = task_route({**task, "metadata": metadata})
+            if not steered and not local and (row.get(route_rules.LOCAL_KEY) is True or (intent or {}).get("local_only")):
+                return {**unconfirmed, "none": "the addressed work's routing rules keep it on this computer"}
+            pin = chosen_media_route({"kind": "model", "model": model, "use_local": local}, read=read)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+        return unconfirmed
+    return {**pin, "task_id": task_id} if pin else unconfirmed
 
 
 def quoted_content(entry: dict, payload: dict, drive_root: Any, task_id: str) -> Any:

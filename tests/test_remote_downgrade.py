@@ -131,6 +131,22 @@ def test_a_room_on_a_computer_follows_main_on_a_key_or_this_macs_subscription(wo
     assert f"follow Main's model ({main})" in " ".join(remote_engines.downgrade_report(reads)["lines"])
 
 
+def test_the_downgrade_reports_remote_ordinary_choices_under_rules(world):
+    from ouroboros.composer_cognition import update_project_model_choice
+
+    for project_id in ("p1", "p2"):
+        update_project_model_choice(world["data"], project_id, {"kind": "rules"})
+    supported = frozenset(remote_engines.BINDING_KINDS)
+    rooms = [{"id": "p1", "name": "Build", "model": REMOTE}]
+    current = remote_engines.downgrade_report(supported)
+    assert current["rooms"] == rooms and current["lines"] == []
+    old = remote_engines.downgrade_report(supported - {"remote_room_model"})
+    assert old["rooms"] == rooms and old["kinds"] == ["remote_room_model"]
+    assert "ordinary route" in old["lines"][0] and "(Build) will follow Main's model" in old["lines"][0]
+    unknown = remote_engines.downgrade_report(None)
+    assert any("(Build) may follow Main's model" in line for line in unknown["lines"])
+
+
 def test_the_next_body_is_resolved_like_the_engine_pin(world, monkeypatch):
     """Restore, vcs_rollback and Replace to an older tree record a switch intent; adopt_commit binds a candidate;
     Update, vcs_pull_ff, vcs_revert and Restart leave the landed checkout (its committed HEAD, never the working

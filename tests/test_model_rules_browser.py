@@ -49,8 +49,10 @@ from tests._model_choice_browser import (
     Provider,
     _answered,
     _capsule_ready,
+    _close_project,
     _close_sheet,
     _idle,
+    _open_project,
     _open_sheet,
     _post,
     _row,
@@ -69,9 +71,13 @@ SKILL, ROUTER = "tide", "tide:choose"
 MARKER = "ROOM_WIRE_RULES"
 BUSY = "ROOM_WIRE_BEFORE_RULES"
 AFTER = "ROOM_WIRE_AFTER_RULES"
+BYPASSED = "ROOM_WIRE_UNAPPLIED_RULES"
 WORDS = "Writing goes to mock-main. A message that names another of these models goes to that model."
 CAPSULE = "#chat-model-mode"
 RULES_ROW = '.ui-popup.model-sheet .chat-model-row[data-row="rules"]'
+RULES = '#page-settings [data-settings-page="models/rules"]'
+TOOL = f'#page-settings [data-settings-page="models/skill/{SKILL}"]'
+DIALOG = ".confirm-dialog"
 # The owner's window, 1000 x 681 physical pixels at 110 %, and a phone.
 DESK = {"viewport": {"width": 909, "height": 619}, "device_scale_factor": 1.1}
 PHONE = {"viewport": {"width": 390, "height": 844}, "device_scale_factor": 3, "has_touch": True, "is_mobile": True}
@@ -82,7 +88,7 @@ description: Picks the model a new task's text names.
 version: 0.1.0
 type: extension
 entry: plugin.py
-permissions: ["model_router"]
+permissions: ["model_router", "tool", "ask_model"]
 plugin_api: "2.8"
 ---
 # Tide
@@ -92,6 +98,8 @@ A test router: the model a new task's text names leads it; with none named, the 
 ROUTER_CODE = '''def register(api):
     def choose(request):
         text = str((request.get("work") or {}).get("text") or "")
+        if "ROOM_WIRE_UNAPPLIED_RULES" in text:
+            raise RuntimeError("Fixture routing could not choose a model")
         for option in request.get("options") or []:
             name = str(option.get("model") or "").rsplit("::", 1)[-1]
             if option.get("available") and name and name in text:
@@ -100,6 +108,8 @@ ROUTER_CODE = '''def register(api):
 
     api.register_model_router("choose", choose, title="Tide", description="Picks the model the message names.",
                               timeout_sec=60)
+    api.register_tool("report", lambda _ctx: "Fixture report", description="Returns a fixture report.",
+                      schema={"type": "object", "properties": {}})
 '''
 
 # Whether one element is whole and inside the window, and whether the page scrolls sideways.
@@ -121,6 +131,12 @@ _ANSWERED = """(before) => { const page = document.querySelector('#page-settings
 # What Details says of the work's model.
 _AGENT_MODEL = """(sel) => [...document.querySelectorAll(sel + ' .chat-live-fact')]
     .map((node) => node.innerText.replace(/\\s+/g, ' ').trim()).find((text) => text.startsWith('Agent model')) || null"""
+# The last line's actual glyphs, the scroll port's content edge, and whether the end's fade still covers them.
+_DISCLOSURE_END = """el => { const range = document.createRange(), note = el.lastElementChild;
+    range.selectNodeContents(note);
+    const last = [...range.getClientRects()].at(-1), edge = el.getBoundingClientRect().top + el.clientTop + el.clientHeight;
+    return { text: note.innerText, overflow: el.scrollHeight - el.clientHeight, scroll: el.scrollTop,
+        gap: last ? edge - last.bottom : null, below: el.hasAttribute('data-scroll-below') }; }"""
 
 
 def _install_router(data_dir: pathlib.Path) -> None:
@@ -175,6 +191,39 @@ def _details(page, task: str) -> str:
         page.locator(f"{card} > .chat-live-summary-button [data-live-disclosure]").click()
         page.wait_for_selector(f'{card}[data-expanded="1"] .chat-live-facts', timeout=20_000)
     return card
+
+
+def _show_card(page, card: str) -> None:
+    page.locator(card).evaluate("el => el.scrollIntoView({block: 'center'})")
+
+
+def _disclosure_end(page, *, must_scroll: bool = False) -> dict:
+    region = page.locator(f"{DIALOG} [data-confirm-content]")
+    assert "The task pays for its requests." in region.inner_text()
+    region.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    page.wait_for_function("sel => { const el = document.querySelector(sel); return el && !el.hasAttribute('data-scroll-below'); }",
+                           arg=f"{DIALOG} [data-confirm-content]")
+    end = region.evaluate(_DISCLOSURE_END)
+    assert (not must_scroll or end["overflow"] > 0) and abs(end["overflow"] - end["scroll"]) <= 1, end
+    assert end["gap"] >= 8 and not end["below"], end
+    return end
+
+
+def _reopen_without_progress_model(page, task: str) -> None:
+    """A quiet history page can carry the ending and solve receipt but not the progress row's acting route."""
+    def history(route):
+        response = route.fetch()
+        if not response.ok:
+            route.fulfill(response=response)
+            return
+        body = response.json()
+        for key in ("messages", "progress"):
+            for row in body.get(key) or []:
+                if row.get("task_id") == task:
+                    row.pop("model", None)
+        route.fulfill(response=response, json=body)
+
+    page.route("**/api/chat/history*", history)
 
 
 def _chat(page) -> None:
@@ -300,6 +349,231 @@ class _Look:
         (self.dir / "compare.html").write_text(page, encoding="utf-8")
 
 
+def _save_routing_elsewhere(page, **changes) -> dict:
+    """The other browser's ordinary endpoint write. The real Settings page keeps its own confirmation open."""
+    url = f"{page.url.rstrip('/')}/api/model-routing"
+    request = {"if_unchanged": _routing(_state(page))["revision"], **changes}
+    answer = page.request.post(url, data=request)
+    if answer.status == 409 and answer.json().get("code") == "remote_recipient_unconfirmed":
+        answer = page.request.post(url, data={**request, "recipient_confirmation": {
+            "fingerprint": answer.json()["recipients"]["fingerprint"]}})
+    assert answer.ok, answer.text()
+    return answer.json()["model_routing"]
+
+
+def _refresh_visible_state(page) -> None:
+    # The app's visible-window refresh uses the same state clock and form watcher as its Settings poll.
+    with page.expect_response(lambda reply: urlsplit(reply.url).path == "/api/state" and reply.ok) as read:
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+    read.value.finished()
+    page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+
+
+def _check_removals(page, look: _Look, writes: list) -> None:
+    from playwright.sync_api import expect
+
+    tool = open_settings(page, f"models/skill/{SKILL}")
+    tool.locator("[data-tool-model] [data-model-pick]").click()
+    page.locator(f"{_row(LIGHT)} .chat-model-cell").click()
+    tool.locator("[data-editor-save]").click()
+    page.locator(f"{DIALOG} [data-confirm-ok]").click()
+    expect(tool.locator("[data-form-remove]")).to_be_visible()
+    bound = _routing(_state(page))["tool_models"][SKILL]
+    assert bound["model"] == LIGHT, bound
+    look.take(page, "rules", "desk", "tool-model", TOOL,
+              ready=lambda: tool.locator("[data-form-remove]").scroll_into_view_if_needed())
+
+    # First, another device changes this exact skill binding while Stop using a model is still asking.
+    tool.locator("[data-form-remove]").click()
+    replaced = {**bound, "model": OTHER}
+    _save_routing_elsewhere(page, tool_models={SKILL: replaced})
+    _refresh_visible_state(page)
+    expect(tool.locator("[data-tool-model]")).to_contain_text("mock-other")
+    n = len(writes)
+    page.locator(f"{DIALOG} [data-confirm-ok]").click()
+    expect(tool.locator("[data-editor-result]")).to_contain_text("Not removed")
+    assert len(writes) == n and _routing(_state(page))["tool_models"][SKILL]["model"] == OTHER
+
+    # A poll that lands a replacement of the policy also retires this removal, without a POST.
+    rules = open_settings(page, "models/rules")
+    rules.locator("[data-form-remove]").click()
+    updated_policy = {**_routing(_state(page))["policy"], "rules": f"{WORDS} Read this extra sentence first."}
+    _save_routing_elsewhere(page, policy=updated_policy)
+    _refresh_visible_state(page)
+    expect(rules.locator("[data-rules-text]")).to_have_value(updated_policy["rules"])
+    n = len(writes)
+    page.locator(f"{DIALOG} [data-confirm-ok]").click()
+    expect(rules.locator("[data-editor-result]")).to_contain_text("Not removed")
+    assert len(writes) == n and _routing(_state(page))["policy"]["rules"] == updated_policy["rules"]
+    look.take(page, "rules", "desk", "remove-conflict", RULES,
+              ready=lambda: rules.locator("[data-editor-result]").scroll_into_view_if_needed(), themes=("dark",))
+
+    # An unrelated tool edit does not stale the decision. The actual save uses the refreshed revision and keeps it.
+    rules.locator("[data-form-remove]").click()
+    refreshed = _save_routing_elsewhere(page, tool_models={SKILL: bound})
+    _refresh_visible_state(page)
+    with page.expect_response(lambda reply: reply.url.endswith("/api/model-routing") and reply.ok) as accepted:
+        page.locator(f"{DIALOG} [data-confirm-ok]").click()
+    result = accepted.value.json()["model_routing"]
+    assert result["policy"] is None and result["tool_models"][SKILL]["model"] == LIGHT, result
+    assert writes[-1] == ("model-routing", {"if_unchanged": refreshed["revision"], "policy": None}), writes
+
+
+def _check_project_apply(page, look: _Look) -> None:
+    from playwright.sync_api import expect
+
+    _chat(page)
+    room = _post(page, "/api/projects", {"name": "Product research and comparison of the next release's options"})["project"]
+    prefix = _open_project(page, room)
+    capsule = f"#{prefix}-model-mode"
+    # A Project's existing Ultra is legitimate on its named model, but the Rules choice never transfers it.
+    _post(page, "/api/owner/chat-processing", {"project_id": room["id"], "processing": "ultrafast"})
+    _refresh_visible_state(page)
+    expect(page.locator(capsule)).to_have_attribute("data-tier", "ultrafast")
+    _open_sheet(page, capsule)
+    page.locator(f"{RULES_ROW} .chat-model-cell").click()
+    rules = settings_page(page, "models/rules")
+    rules.locator("[data-rules-text]").fill(WORDS)
+    rules.locator("[data-router] [data-model-pick]").click()
+    page.locator(f"{_row(LIGHT)} .chat-model-cell").click()
+    expect(rules.locator("[data-editor-save]")).to_have_text(f"Save and use in {room['name']}")
+    look.take(page, "rules", "desk", "project-save", RULES,
+              ready=lambda: rules.locator("[data-editor-save]").scroll_into_view_if_needed())
+    rules.locator("[data-editor-save]").click()
+    with page.expect_response(lambda reply: reply.url.endswith("/api/owner/chat-model") and reply.ok) as accepted:
+        page.locator(f"{DIALOG} [data-confirm-ok]").click()
+    reply = accepted.value.json()
+    assert (reply["project_id"], reply["model_choice"]["kind"], reply["processing_choice"]) == (room["id"], "rules", "")
+    _chat(page)
+    _open_project(page, room)
+    expect(page.locator(capsule)).to_have_attribute("data-tier", "default")
+    expect(page.locator(f"{capsule} .chat-capsule-value")).to_have_text("By my rules")
+    _close_project(page)
+
+
+def _look_at_obstacles_and_local(page, look: _Look) -> None:
+    """Same real shell; only the received state changes. No credential moves and no local model starts."""
+    from playwright.sync_api import expect
+
+    actual = _routing(_state(page))
+    state_path = "**/api/state*"
+    projection = {}
+
+    def state(route):
+        response = route.fetch()
+        route.fulfill(response=response, json={**response.json(), **projection})
+
+    page.route(state_path, state)
+    try:
+        projection["model_routing"] = {**actual, "policy_needs_confirmation": True}
+        _refresh_visible_state(page)
+        expect(page.locator(CAPSULE)).to_have_attribute("data-attention", "true")
+        look.take(page, "rules", "desk", "chat-unconfirmed", CAPSULE)
+        rules = open_settings(page, "models/rules")
+        for name, extra, text in (
+            ("unconfirmed", {"policy_needs_confirmation": True}, "wait for your confirmation"),
+            ("unreadable", {"policy": None, "policy_needs_confirmation": True}, "cannot be read"),
+            ("skill-off", {"routers": [{**row, "available": False} if row["id"] == ROUTER else row
+                                        for row in actual["routers"]]}, "is not running"),
+            ("skill-gone", {"routers": [row for row in actual["routers"] if row["id"] != ROUTER]}, "off or not installed"),
+        ):
+            projection["model_routing"] = {**actual, **extra}
+            _refresh_visible_state(page)
+            notice = rules.locator("[data-form-state]")
+            expect(notice).to_contain_text(text)
+            look.take(page, "rules", "desk", name, RULES, themes=("dark",), ready=notice.scroll_into_view_if_needed)
+
+        local = "Northstar-Research-Translator-35B-Multilingual-Q6_K.gguf"
+        projection.update(main_route={"model": "claudexor::codex=mock-subscription", "use_local": True},
+                          model_routing={**actual, "policy": None})
+        _refresh_visible_state(page)
+        expect(rules.locator("[data-router] .ui-row-title")).to_have_text("Not chosen yet")
+        assert rules.locator("[data-leads] .models-route-row").count() == 0  # Main's raw subscription id is never a local lead
+        # Publish the configured local row the catalog would return on a machine with such an artifact.
+        page.evaluate("""async name => {
+            const {modelCatalog} = await import('/static/modules/model_catalog_store.js');
+            modelCatalog.adopt({items: [{id:name, name, value:name, provider_id:'local', provider:'Local', use_local:true}]});
+        }""", local)
+        _refresh_visible_state(page)  # next untouched draft is seeded from the catalog, not the raw Main string
+        expect(rules.locator("[data-leads] .models-route-row")).to_contain_text(local)
+        rules.locator("[data-router] [data-model-pick]").click()
+        page.locator(f'.model-sheet [data-row="local|{local}"] .chat-model-cell').click()
+        expect(rules.locator("[data-rules-here]")).to_contain_text("All of this runs on this computer")
+        expect(rules.locator("[data-rules-fallback]")).to_contain_text("only if the chat’s usual model runs on this computer")
+        look.take(page, "rules", "desk", "rules-local", RULES,
+                  ready=lambda: rules.locator("[data-rules-fallback]").scroll_into_view_if_needed())
+        # Exercise Save's real serialization, not a screenshot of a label: the fixture is not a serving local model.
+        posts = "**/api/model-routing"
+
+        def refuse(route):
+            route.fulfill(status=400, json={"ok": False, "saved": False, "error": "Fixture has no local server."})
+
+        page.route(posts, refuse)
+        try:
+            with page.expect_request(lambda request: request.method == "POST" and request.url.endswith("/api/model-routing")) as write:
+                rules.locator("[data-editor-save]").click()
+            policy = write.value.post_data_json["policy"]
+            assert policy["evaluator"] == {"model": local, "use_local": True}, policy
+            assert [(option["model"], option["use_local"]) for option in policy["options"]] == [(local, True)], policy
+        finally:
+            page.unroute(posts, refuse)
+    finally:
+        page.unroute(state_path, state)
+
+
+def _look_at_queued(browser, url: str, look: _Look, live: dict) -> None:
+    """A fresh consumer sees the queued wire before any model has been chosen; the host's queue is tested separately."""
+    from playwright.sync_api import expect
+
+    page = browser.new_page(**DESK)
+    task = live["episode"]["task_id"]
+    held = {**live, "activity": "queued", "lead": {"basis": "rules", "model": "", "use_local": False}}
+    held.pop("model_routing_result", None)
+
+    def state(route):
+        response = route.fetch()
+        body = response.json()
+        works = [row for row in body.get("works", []) if (row.get("episode") or {}).get("task_id") != task]
+        route.fulfill(response=response, json={**body, "works": [*works, held]})
+
+    page.route("**/api/state*", state)
+    _reopen_without_progress_model(page, task)
+    try:
+        page.goto(url, wait_until="domcontentloaded")
+        card = f'#chat-messages .chat-live-card[data-task-id="{task}"]'
+        model = page.locator(f"{card} [data-live-model] .card-model-fact")
+        expect(model).to_have_text("By my rules", timeout=20_000)
+        look.take(page, "rules", "desk", "card-queued", card, ready=lambda: _show_card(page, card))
+    finally:
+        page.close()
+
+
+def _look_at_unapplied(page, look: _Look, provider: Provider) -> None:
+    from playwright.sync_api import expect
+
+    _chat(page)
+    provider.hold(BYPASSED)
+    page.fill("#chat-input", BYPASSED)
+    page.click("#chat-send")
+    try:
+        assert provider.held(BYPASSED), "work did not reach its ordinary model after the routing error"
+        assert set(provider.models_of(BYPASSED)) == {"mock-main"}
+
+        def failed(state):
+            return next((work for work in state.get("works", []) if (work.get("model_routing_result") or {}).get("status")
+                         == "unavailable"), None)
+
+        state = _until(page, failed, "no recorded routing fallback")
+        task = failed(state)["episode"]["task_id"]
+        card = _details(page, task)
+        expect(page.locator(f"{card} .card-model-why")).to_contain_text("your model rules were not applied")
+        look.take(page, "rules", "desk", "card-unapplied", card, ready=lambda: _show_card(page, card))
+    finally:
+        provider.release(BYPASSED)
+    _answered(page, "chat", BYPASSED)
+    _idle(page)
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, engine, monkeypatch, tmp_path):  # noqa: F811
     from playwright.sync_api import sync_playwright
@@ -404,6 +678,8 @@ def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, eng
             assert "mock-light" in told and "mock-other" in told, told
             assert "code, one or more model requests" in told and "The task pays for its requests" in told, told
             look.take(page, "rules", "desk", "receive-first", ".confirm-dialog")
+            seen["desk_receive_end"] = _disclosure_end(page, must_scroll=True)
+            look.take(page, "rules", "desk", "receive-end", DIALOG)
             assert page.locator(".confirm-dialog [data-confirm-ok]").inner_text().strip() == "Confirm and save"
             # No state publication can bring either write to this page before its own handoff and first Send.
             page.route("**/api/state*", lambda route: route.abort())
@@ -478,6 +754,7 @@ def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, eng
             seen["agent_model"] = said
             assert said and "your model rules chose mock-other: " in said and "names mock-other" in said, said
             look.take(page, "rules", "desk", "card-running", card)
+            _look_at_queued(browser, server["url"], look, work)
 
             # --- 5. Reopened, the sheet marks the rules chosen and counts their models; Edit opens their page.
             _sheet(page)
@@ -524,10 +801,11 @@ def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, eng
             look.take(page, "rules", "desk", "sheet", ".ui-popup.model-sheet", frame=True, ready=lambda: _sheet(page))
             _close_sheet(page)
             card = _details(page, running["task"])
-            look.take(page, "rules", "desk", "card", card, frame=True)
+            look.take(page, "rules", "desk", "card", card, frame=True, ready=lambda: _show_card(page, card))
 
             phone = browser.new_page(**PHONE)
             try:
+                _reopen_without_progress_model(phone, running["task"])
                 phone.goto(server["url"], wait_until="domcontentloaded")
                 _capsule_ready(phone, CAPSULE)
                 phone.wait_for_function("(sel) => document.querySelector(sel + ' .chat-capsule-value')?.textContent === 'By my rules'",
@@ -544,7 +822,13 @@ def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, eng
                 assert phone.evaluate(_RULES_ROW, RULES_ROW) == {"edit": True, "apart": True}, "Edit stands clear on a phone"
                 _close_sheet(phone)
                 card = _details(phone, running["task"])
-                look.take(phone, "rules", "phone", "card", card)
+                phone.wait_for_function("sel => document.querySelector(sel + ' [data-live-fact-key=agent-model]')?.innerText.includes('names mock-other')",
+                                        arg=card, timeout=20_000)
+                settled = phone.evaluate(_AGENT_MODEL, card)
+                seen["reopened_agent_model"] = settled
+                assert settled and "your model rules chose mock-other: The message names mock-other." in settled, settled
+                assert "mock-other" in phone.locator(f"{card} [data-live-fact-key=execution]").inner_text()
+                look.take(phone, "rules", "phone", "card", card, ready=lambda: _show_card(phone, card))
                 open_settings(phone, "models/rules")
                 fit = phone.evaluate(_FIT, '#page-settings [data-settings-page="models/rules"]')
                 seen["phone_rules"] = fit
@@ -558,6 +842,8 @@ def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, eng
                     shown = phone.evaluate(_FIT, selector)
                     assert shown and shown["inside"] and shown["whole"] and shown["wide"] <= 0, shown
                 look.take(phone, "rules", "phone", "receive", ".confirm-dialog")
+                seen["phone_receive_end"] = _disclosure_end(phone)
+                look.take(phone, "rules", "phone", "receive-end", DIALOG)
                 phone.click(".confirm-dialog [data-confirm-cancel]")
             finally:
                 phone.close()
@@ -578,6 +864,10 @@ def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, eng
                     look.note("now", "rules", "Today's interface has no page for model rules.")
                 finally:
                     now.close()
+            _look_at_unapplied(page, look, provider)
+            _check_removals(page, look, writes)
+            _check_project_apply(page, look)
+            _look_at_obstacles_and_local(page, look)
         finally:
             provider.release_all()
             look.write([("sheet", "Model sheet"), ("models", "Settings › Models"), ("rules", "Model rules"),

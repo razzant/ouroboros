@@ -14,7 +14,7 @@
  * (recipient_disclosure.js).
  */
 import { readStateJson } from './api_client.js';
-import { describeRoute, normalizeRoute, routeKey } from './chat_model_routes.js';
+import { catalogLocalRoute, describeRoute, normalizeRoute, routeKey } from './chat_model_routes.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { patchMarkupRows, writeText } from './kept_rows.js';
@@ -44,9 +44,11 @@ const SAVING = 'Saving…';
 const NOT_SAVED = { text: 'Not saved yet. Use Save to apply your changes.', tone: 'muted' };
 const MOVED = { text: 'Changed on another device. Discard changes to see it, or save yours.', tone: 'warn' };
 const CONFLICT = { text: 'Not saved. It changed on another device. Discard changes to see it, or save again.', tone: 'warn' };
+const REMOVE_CONFLICT = { text: 'Not removed. It changed on another device. Review it before removing it again.', tone: 'warn' };
 const UNSURE = { text: 'Save not confirmed. Nothing here was lost; press again to retry.', tone: 'warn' };
 const WAITING = { text: 'Saved, but a model here could not be checked, so this does not apply yet. Press Confirm once it answers.', tone: 'warn' };
 const READY_TO_USE = { text: 'The rules are saved. Press Save and use to apply them to the chat.', tone: 'ok' };
+const LEAD_WITHDRAWAL = 'If a model loses permission, work using it waits before its next model call until you choose a model for it.';
 // Where a result stands: beside Save, or under what waits for the owner's answer (Confirm).
 const SAVE_LINE = '[data-editor-result]';
 const CONFIRM_LINE = '[data-confirm-result]';
@@ -175,8 +177,10 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
      *  draft's text, '' to remove the part, and `stood` what was saved of it when it was pressed. */
     async function send(sent, again = true) {
         const { routing } = form.seen, change = changes(sent.wanted ? JSON.parse(sent.wanted) : null, routing);
+        // When the server asks about new recipients for a saved policy, say what losing the old approval does.
+        const ask = routing.policy && change.policy ? (question) => dialog({ ...question, body: `${question.body} ${LEAD_WITHDRAWAL}` }) : dialog;
         try {
-            return { landed: await saveRouting(change, { revision: routing.revision, dialog }) };
+            return { landed: await saveRouting(change, { revision: routing.revision, dialog: ask }) };
         } catch (error) {
             if (error?.declined) return { words: { text: 'Nothing was saved.' } };
             const receipt = error?.body?.saved, status = Number(error?.status) || 0, stale = isStale(error);
@@ -189,7 +193,7 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
             if (now && holds(now, sent)) return { landed: now, words: partly, readBack: true };
             const moved = now && standOn(data, now);
             if (!stale) return { unsure: true, words: partly || { ...UNSURE, details: said.details } };
-            return now && !moved && again ? send(sent, false) : { words: CONFLICT };
+            return now && !moved && again ? send(sent, false) : { words: sent.wanted ? CONFLICT : REMOVE_CONFLICT };
         }
     }
     /** A press of Save (the draft), of Confirm (what is saved, once more) or of a removal (`wanted` ''). */
@@ -271,7 +275,11 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
         if (words) hold(); else draw();
     };
     form.remove = async ({ title, body: why, confirmLabel }) => {
-        if (form.saving || !(await dialog({ title, body: why, confirmLabel, danger: true })) || closed) return;
+        if (form.saving || !form.seen) return;
+        const stood = keyOf(part(form.seen.routing));
+        if (!stood || !(await dialog({ title, body: why, confirmLabel, danger: true })) || closed || form.saving) return;
+        // A state poll can land behind the dialog. Rebase on unrelated edits, not a replacement of the part just shown.
+        if (keyOf(part(form.seen.routing)) !== stood) { settled(REMOVE_CONFLICT, SAVE_LINE); return; }
         await save('');
     };
     const onPress = (event) => {
@@ -362,7 +370,8 @@ function rulesDraft(policy, { routing, main }) {
             options: policy.options.map((row) => ({ id: row.id, name: row.name, ...routeOf(row) })),
             default: policy.default, reads: READS.filter((kind) => policy.reads.includes(kind)) };
     }
-    const options = main ? [optionOf(main, [], modelCatalog.index())] : [];
+    const index = modelCatalog.index(), first = main?.use_local ? catalogLocalRoute(index) : main;
+    const options = first ? [optionOf(first, [], index)] : [];
     const router = routing.routers.find((row) => row.available !== false) || routing.routers[0];
     return { router: router?.id || '', rules: '', evaluator: null, options, default: options[0]?.id || '',
         reads: ['conversation', 'decisions', 'attachments'] };
@@ -408,6 +417,7 @@ const rulesHtml = (id) => `<p class="settings-page-lead">When a chat is set to �
             <p class="settings-card-note">${PICK_ORIGINAL_MODEL}</p>
             <p class="settings-card-note" data-rules-fallback></p>
             <p class="settings-card-note" data-rules-here hidden>${ALL_HERE}</p>
+            <p class="settings-card-note" data-lead-withdrawal hidden>${LEAD_WITHDRAWAL}</p>
             ${SAVE_ROW}
         </section>
         <div class="ui-action-row settings-foot"><button type="button" class="btn btn-danger" data-form-remove>Remove rules</button></div>
@@ -469,6 +479,9 @@ function mountRules(container, { path, ctx }) {
         if (choice && choice.value !== draft.router) choice.value = draft.router;
         writeText($('[data-rules-fallback]'), `${NO_PICK} ${leadsHere(draft) ? FAILURE_HERE : FAILURE} ${UNCONFIRMED}`);
         $('[data-rules-here]').hidden = !staysHere(draft);
+        const policy = seen.routing.policy;
+        $('[data-lead-withdrawal]').hidden = !policy || (!waits(seen.routing) && policy.router === draft.router
+            && policy.options.every((old) => draft.options.some((option) => routeKey(option) === routeKey(old))));
         $('[data-form-remove]').hidden = !seen.routing.policy;
         // The Save's own words: a chat that waits for the rules is named on it.
         const save = $('[data-editor-save]'), { asked } = form;
@@ -506,7 +519,7 @@ function mountRules(container, { path, ctx }) {
         else if (pick) picker.pick(pick, 'Router model', () => normalizeRoute(form.draft?.evaluator), (route) => form.edit((now) => { now.evaluator = routeOf(route); }));
         else if (hit('[data-form-remove]')) {
             void form.remove({ title: 'Remove your model rules?', confirmLabel: 'Remove rules',
-                body: `Chats set to “By my rules” start new tasks on the model they had before. ${PICK_ORIGINAL_MODEL}` });
+                body: `Chats set to “By my rules” start new tasks on the model they had before. ${PICK_ORIGINAL_MODEL} Work whose model was chosen by these rules waits before its next model call until you choose a model for it.` });
         }
     };
     const onInput = (event) => { if (event.target === field) form.edit((now) => { now.rules = field.value; }, { words: true }); };

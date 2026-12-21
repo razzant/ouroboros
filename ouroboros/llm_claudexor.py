@@ -759,12 +759,9 @@ class _ModelInvocation:
         (``remote_recipients.admit_send``), refused typed before upload. A confirmed placement also binds the engine."""
         from ouroboros.delegate_start_claims import check_computer_model_gateway
         from ouroboros.remote_recipients import admit_send
-        from ouroboros.routing_policy import admit_subscription_gateway
 
         check_computer_model_gateway(self.gateway, self.role, current_model_wait())
-        model = str((self.target.get("capability_route") or {}).get("model") or self.target.get("usage_model") or "")
-        if not admit_subscription_gateway(self.gateway, model, self.role) and self.target.get("connection"):
-            admit_send(self.gateway, self.target, self.role, waiter=current_model_wait())
+        admit_send(self.gateway, self.target, self.role, waiter=current_model_wait())
 
     def bind_engine_identity(self) -> None:
         """Bind the task's turn slot to the engine identity it first dispatches on, and keep it there. The same

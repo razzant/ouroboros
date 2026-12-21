@@ -797,6 +797,32 @@ def test_the_recorded_instant_is_said_to_the_minute_with_its_zone_and_stored_who
         assert f"(recorded {raw})" in engine_pin_policy.engine_pin_lines(backward, served_at=raw)[0]
 
 
+@pytest.mark.parametrize("rules,policy,role,chat,expected", [
+    (False, None, "openai::role", "claudexor::codex=chat", True),
+    (True, None, "openai::role", "claudexor::codex=chat", True),
+    (True, None, "claudexor::codex=role", "claudexor@build::codex=chat", False),
+    (True, None, "claudexor::codex=role", "example (local)", False),
+    (True, None, "claudexor::codex=role", "", True),
+    (True, {"router": "fixture:route", "rules": "Select a model", "reads": [],
+            "evaluator": {"model": "openai::evaluator", "use_local": False}, "default": "other",
+            "options": [{"id": "other", "name": "Other", "model": "openai::lead", "use_local": False}]},
+     "claudexor::codex=role", "", None),
+])
+def test_engine_pin_disclosure_reads_the_main_chats_ordinary_choice(monkeypatch, rules, policy, role, chat, expected):
+    from ouroboros import config, engine_pin_policy
+
+    reads = []
+
+    def read(*, strict):
+        reads.append(strict)
+        return {"OUROBOROS_MAIN_CHAT_RULES": rules, "OUROBOROS_MAIN_CHAT_MODEL": chat,
+                "OUROBOROS_MODEL_ROUTING": {"policy": policy}, "OUROBOROS_MODEL": role}
+
+    monkeypatch.setattr(config, "load_settings", read)
+    assert engine_pin_policy.main_on_owned_engine() is expected
+    assert reads == [True]
+
+
 @pytest.mark.parametrize("case", ["copy", "no_copy"])
 def test_accounts_reads_a_stopped_engine_through_the_standing(world, monkeypatch, case):
     """Stopped under a pin below the record: with the kept copy here the projection is ``ready`` naming that build

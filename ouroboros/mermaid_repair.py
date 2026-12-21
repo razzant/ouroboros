@@ -9,8 +9,9 @@ to Main (``presence_owner_contact``). A text with no line that could open a ``me
 parse or cannot be checked (``mermaid_check``: unknown is never an error), goes unchanged with no model call. Otherwise
 ONE tools-free call, asked as the send of the step that wrote the text (its model, locality and effort; its acting
 role, account and tier as the wrap-up binds them; words an earlier call wrote, chosen later by their digest, only on
-that call's recorded send and only as it went, ``authoring_route``), receives the rejected diagrams with Mermaid's
-messages and answers JSON replacements; only those that parse again and splice cleanly are written into their
+that call's recorded send and only as it went, ``authoring_route``). A repair under routing rules needs that record
+even for the current step and meets the lead's live authorization again. The call receives the rejected diagrams with
+Mermaid's messages and answers JSON replacements; only those that parse again and splice cleanly are written into their
 diagrams' own lines, every other byte stays the author's. The checks, the call and its finalization reserve share one
 deadline and one unpacking (``mermaid_check.Session``).
 
@@ -283,15 +284,16 @@ def replacements_from(reply: str, wanted: set[int]) -> dict[int, str]:
 
 def _ask(ctx: Any, rejected: list[dict], claim, author: Optional[dict] = None) -> Optional[str]:
     """The model's one answer, or None when no call could be made, it failed or its own bound (its window, its one
-    physical attempt) ended it. For words an earlier call wrote (``author``, ``authoring_route``) the call is made on
-    that call's model, locality and effort, and leaves only as it went (``_sent_as``). The task's money and authority
+    physical attempt) ended it. A recorded author (``authoring_route``), required under routing rules and for earlier
+    words, binds the model, locality and effort and how the call leaves (``_sent_as``). Lost routing consent ends only
+    the repair (``route_rules.lead_send``); the original words still stand. The task's money and authority
     refusals propagate to their owners, and so does a task control (``model_wait``), as that control alone: its reason
     and role, the repair's attempt only as a ledger id its owner keeps
     (``loop_round_limits._handle_model_wait_control``). Its capture, chain and late answer stay this call's (its ledger
     row and the log), never read as its author's unknown answer (``outcome_unknown_on_chain``)."""
     from contextlib import nullcontext
 
-    from ouroboros import model_concurrency
+    from ouroboros import model_concurrency, route_rules
     from ouroboros._usage_wait import receiver_abandonable
     from ouroboros.budget_pause import BudgetPauseRequested
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
@@ -306,6 +308,11 @@ def _ask(ctx: Any, rejected: list[dict], claim, author: Optional[dict] = None) -
                                             current_physical_attempt_predicate, current_usage_scope,
                                             physical_attempt_limit, usage_scope)
 
+    metadata = getattr(ctx, "task_metadata", None) or {}
+    if author is None and (route_rules.intent(metadata) is not None or metadata.get(route_rules.APPROVAL_KEY)):
+        author = authoring_route(ctx)
+        if not author:
+            return None  # a ruled send alone says which recipient actually wrote these words
     route = _route(ctx) if author is None else author
     model, use_local = route["model"], route["use_local"]
     scope = current_usage_scope()
@@ -315,7 +322,6 @@ def _ask(ctx: Any, rejected: list[dict], claim, author: Optional[dict] = None) -
     # configured account or the wait card's, and its tier; never the observed Auto account of ``meta``.
     waiter = current_model_wait()
     overrides = waiter.overrides if waiter else None
-    metadata = getattr(ctx, "task_metadata", None) or {}
     role, account = task_model_binding({"model_role": acting_model_role(ctx), "task_metadata": metadata},
                                        context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=overrides)
     session = mermaid_check.current()  # the emission's one deadline, shared with its checks
@@ -329,10 +335,11 @@ def _ask(ctx: Any, rejected: list[dict], claim, author: Optional[dict] = None) -
         sent_as = (nullcontext() if own is None else bind_physical_attempt_context(
             current_physical_attempt_context(),
             own if prior is None else lambda request: prior(request) is not False and own(request)))
-        with sent_as, model_concurrency.model_call_scope(model, use_local, deadline_ts=deadline), \
+        with sent_as, (expect_connection(model, expected) if expected is not None else nullcontext()), \
+                route_rules.lead_send(ctx, model, use_local, nullcontext(), role=role), \
+                model_concurrency.model_call_scope(model, use_local, deadline_ts=deadline), \
                 usage_scope(replace(scope, source="mermaid_repair")), physical_attempt_limit(1), \
-                single_physical_send(claim), receiver_abandonable(), \
-                (expect_connection(model, expected) if expected is not None else nullcontext()):
+                single_physical_send(claim), receiver_abandonable():
             msg, _usage = chat_observed(
                 LLMClient(), drive_root=pathlib.Path(ctx.drive_root), task_id=str(getattr(ctx, "task_id", "") or "mermaid_repair"),
                 call_type="mermaid_repair", messages=[{"role": "user", "content": _PROMPT.format(diagrams=diagrams)}],

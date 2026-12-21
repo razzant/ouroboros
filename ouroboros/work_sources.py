@@ -11,6 +11,7 @@ import io
 import json
 import mimetypes
 import re
+from bisect import bisect_left
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -25,12 +26,12 @@ from ouroboros.answer_facts import (
 )
 from ouroboros.chat_chain import resolve_row, room_keys, row_address, source_row_id
 from ouroboros.chat_references import (
-    excerpt_source_text, published_question, question_key, reply_identity, resolve_history_row, saved_decisions,
-    visible_source_reply,
+    excerpt_source_text, project_answer_text, published_question, question_key, reply_identity, resolve_history_row,
+    saved_decisions, telegram_chat_row, visible_source_reply,
 )
 from ouroboros.chat_uploads import answer_evidence
-from ouroboros.dialogue_provenance import presence_metadata_binding, row_author
-from ouroboros.owner_relay import owner_row_source, owner_text, quotable_owner_row
+from ouroboros.dialogue_provenance import presence_metadata_binding, row_author, row_provenance
+from ouroboros.owner_relay import KIND_RELAY, owner_row_source, owner_text, quotable_owner_row
 from ouroboros.project_dialogue import owner_message_entry, owner_message_ref_is_valid
 from ouroboros.quiz_input_facts import (
     bound_late_answer, is_late_answer_row, late_answer_message_id, late_answer_owner_text, late_answer_ref,
@@ -79,8 +80,23 @@ def _shareable(row: dict) -> bool:
                 and not host_written_card(row.get("quiz")) and not row.get("secret_request"))
 
 
+def _main_project_reply(row: dict) -> str:
+    """An exact Reply can quote the authored answer inside this Main lifecycle row, not the host notice."""
+    from ouroboros.presence_owner_contact import private_main_row
+
+    if (_chat(row) == 1 and row.get("direction") in {"system", "out"} and _text(row.get("completion_answer"))
+            and row_provenance(row) != "place" and not private_main_row(row)):
+        return project_answer_text(row)
+    return ""
+
+
 def _is_decision(row: dict) -> bool:
     return row.get("type") in _CARD_TYPES or bool(row.get("card_press")) or is_late_answer_row(row)
+
+
+def _press_key(row: dict) -> tuple:
+    press = _mapping(row.get("card_press"))
+    return ("card", *(_text(press.get(key)) for key in ("task_id", "card_id", "request_id")))
 
 
 def _recorded_answer(row: dict) -> tuple[dict, str]:
@@ -193,6 +209,7 @@ class _WorkSources:
     room: dict
     request: dict = field(default_factory=dict)
     source_room: int = 0
+    opening_chat: int = 0
     opening_seq: int = 0
     upper: int = 0
     progress_upper: int = 0
@@ -201,6 +218,7 @@ class _WorkSources:
     _gaps: list = field(default_factory=list)
     _decisions: dict = field(default_factory=dict)
     _after_seq: dict[str, int] = field(default_factory=dict)
+    _ordered: tuple[int, ...] = ()
     _correction_rooms: dict[str, int] = field(default_factory=dict)
     _visibility: dict = field(default_factory=dict)
     _page_candidates: tuple | None = None
@@ -242,7 +260,7 @@ class _WorkSources:
                 "complete": end == len(text), "next": end if end < len(text) else None}
 
     def _visible(self, row: dict, chat: int) -> bool:
-        if not _shareable(row):
+        if not chat or not _shareable(row):
             return False
         if chat == _chat(row) == 1 and not any(row.get(key) for key in ("task_id", "root_task_id", "parent_task_id")):
             return True
@@ -260,10 +278,12 @@ class _WorkSources:
         in_chat = facts["source"] == "chat"
         return (row, seq, in_chat) if seq < (self.upper if in_chat else self.progress_upper) else None
 
-    def _reply_room(self, message: dict, target: dict) -> int | None:
+    def _reply_room(self, message: dict, target: dict, *, main_answer: bool = False) -> int | None:
         # Only an independently admitted correction may borrow its current Project's
         # visibility for this exact hop. A target's own Reply earns no such scope.
-        if self._visible(target, self.source_room):
+        if main_answer:
+            return 1 if self.source_room == 1 else None
+        if self.source_room and self._visible(target, self.source_room):
             return self.source_room
         room = self._correction_rooms.get(source_row_id(message)) if self._correction_rooms else None
         return room if room is not None and self._visible(target, room) else None
@@ -277,8 +297,13 @@ class _WorkSources:
             self._gap("reply", "not_permitted", owner)
             return None, None
         try:
-            if (resolved := self._resolve_link(ref)) and (room := self._reply_room(message, resolved[0])) is not None:
+            if (resolved := self._resolve_link(ref)) is not None:
                 row, seq, in_chat = resolved
+                main_answer = _main_project_reply(row) if in_chat else ""
+                room = self._reply_room(message, row, main_answer=bool(main_answer))
+            else:
+                room = None
+            if room is not None:
                 if _is_decision(row):
                     if "decisions" not in self.reads:
                         self._gap("decisions", "not_permitted", owner)
@@ -290,9 +315,10 @@ class _WorkSources:
                     if question_key(row) and row.get("direction") == "out":
                         return self._question_reply(row, _question_terms(row)[0]), None
                 elif "conversation" in self.reads:
-                    text = _dialogue_text(row, self.root)
+                    text = main_answer or _dialogue_text(row, self.root)
                     if text:
-                        return self._row(row, text, chars=_OPENING_CHARS), self._reply_excerpt(ref, row)
+                        return (self._row(row, text, chars=_OPENING_CHARS, author="Ouroboros" if main_answer else ""),
+                                self._reply_excerpt(ref, row))
                     # An explicit Reply may point to recorded public progress, not a private draft.
                     if row.get("direction") == "out" and row.get("role") != "system" and row.get("is_progress"):
                         return self._row(row, excerpt_source_text(row), chars=_OPENING_CHARS), None
@@ -321,7 +347,7 @@ class _WorkSources:
             if press := _mapping(message.get("card_press")):
                 # A card's publication outlives its revisions (and may name its old author).
                 # Keep the exact press's frozen decision, never the earlier transport fallback.
-                if press.get("card_id") == card_id and (decision := self._decisions.get(("card", source_row_id(message)))):
+                if press.get("card_id") == card_id and (decision := self._decisions.get(_press_key(message))):
                     return self._decision_reply(decision)
             elif text := _text(row.get("text")):
                 return self._question_reply(row, text)
@@ -340,8 +366,8 @@ class _WorkSources:
         return {"ref": ref, "text": text[:_OPENING_CHARS], "author": self.mask(author), "ts": ts,
                 "truncated": len(text) > _OPENING_CHARS}
 
-    def _row(self, row: dict, text: str, *, chars: int = _INLINE_CHARS) -> dict:
-        author = "Owner" if quotable_owner_row(row, self.root) else row_author(row)["label"]
+    def _row(self, row: dict, text: str, *, chars: int = _INLINE_CHARS, author: str = "") -> dict:
+        author = author or ("Owner" if quotable_owner_row(row, self.root) else row_author(row)["label"])
         ts = _text(row.get("ts"))
         identity = source_row_id(row)
         # This is a property of the admitted row; it exposes nothing about the target.
@@ -364,7 +390,7 @@ class _WorkSources:
             block, asker = _file_only_late_answer(row, self.root)
         return block, asker
 
-    def _decision_for(self, row: dict, seq: int, *, room: int | None = None,
+    def _decision_for(self, row: dict, seq: int, *, room: int | None = None, alternate: int | None = None,
                       living: dict | None = None, in_chat: bool = True) -> dict | None:
         if "decisions" not in self.reads:
             return None
@@ -381,7 +407,11 @@ class _WorkSources:
         if key in self._decisions:
             return self._decisions[key]
         question = published_question(self.root, *key)
-        if question is None or question.seq >= self.upper or not self._visible(question.row, room):
+        if question is None or question.seq >= self.upper:
+            self._gap("decisions", "not_found")
+            return None
+        room = next((r for r in (room, alternate) if r and self._visible(question.row, r) and self._visible(row, r)), None)
+        if room is None:
             self._gap("decisions", "not_found")
             return None
         card = _mapping(question.row.get("quiz"))
@@ -394,8 +424,7 @@ class _WorkSources:
                 exact, found = resolve_history_row(self.root, row_address(saved))
                 if exact and found.get("source") == "chat" and question.seq < found["seq"] < self.upper:
                     block, answered = _recorded_answer(exact)[0], found["seq"]
-        if (block.get("state") != "answered" or host_written_card(block) or block.get("secret_outcome")
-                or not self._visible(row, room)):
+        if block.get("state") != "answered" or host_written_card(block) or block.get("secret_outcome"):
             return None
         # Answer ingress binds the published room before accepting a press. A matching
         # key and visibility alone cannot supply another room's retained card copy.
@@ -421,20 +450,28 @@ class _WorkSources:
             answer = "No words or offered option were recorded."
         return self._decision(key, question, answer, ts, seq)
 
-    def _decision(self, key, question: str, answer: str, ts: str, seq: int | None) -> dict:
+    def _late_position(self, seq: int | None) -> dict:
+        if seq is None or not self.opening_seq < seq < self.upper:
+            return {}
+        slot = bisect_left(self._ordered, seq)
+        field = {"after_order": slot + 1} if self._ordered[slot:slot + 1] == (seq,) else {"after_slot": slot}
+        return {"after_opening": True, **field}
+
+    def _decision(self, key, question: str, answer: str, ts: str, seq: int | None, *, addressed=False) -> dict:
         """One decision source; ``seq`` is the verified answer's position in the chat stream, when known."""
         question, answer = self.mask(question), self.mask(answer)
         # Mask the values before encoding, so redaction cannot rewrite the JSON keys or delimiters.
         ref = self._add(("decision", key), lambda: {
             **self._source("decision", "", author=_DECISION_AUTHOR, ts=ts),
             "text": json.dumps({"question": question, "answer": answer}, ensure_ascii=False),
+            **(self._late_position(self._after_seq.get(ref)) or ({"after_opening": True} if addressed else {})),
         })
         after = seq is not None and self.opening_seq < seq < self.upper
         if after:
             self._after_seq[ref] = seq
         shown = {"ref": ref, "author": _DECISION_AUTHOR, "ts": ts,
                  "question": question[:_OPENING_CHARS], "answer": answer[:_OPENING_CHARS],
-                 "truncated": max(len(question), len(answer)) > _OPENING_CHARS, "after_opening": after}
+                 "truncated": max(len(question), len(answer)) > _OPENING_CHARS, "after_opening": after or addressed}
         self._decisions[key] = shown
         return shown
 
@@ -445,11 +482,16 @@ class _WorkSources:
         except _READ_ERRORS:
             return {}
 
-    def _card_decision(self, row: dict, seq: int | None, living: dict | None) -> dict | None:
+    def _card_decision(self, row: dict, seq: int | None, living: dict | None, *, addressed=False) -> dict | None:
         """A late press on a living card: the card's text and the press as the host recorded them, apart from any
         typed words, under the asking task, like a quiz answer. An unavailable submission supplies neither."""
-        if (key := ("card", source_row_id(row))) in self._decisions:
-            return self._decisions[key]
+        key = _press_key(row)
+        if not all(key):
+            return None
+        if decision := self._decisions.get(key):
+            if seq is not None and self.opening_seq < seq < self.upper:
+                self._after_seq.setdefault(decision["ref"], seq)
+            return decision
         if living is None:
             living = self._living(row)
         target, asker = _mapping(living.get("reply_to")), _text(living.get("source_task_id"))
@@ -464,7 +506,7 @@ class _WorkSources:
             answer = _text(living.get("content"))
         answer = "\n".join(part for part in (answer, submitted_fields_line(target)) if part)
         ts = _text(living.get(ANSWER_ACCEPTED_AT)) or _text(row.get("ts"))
-        return self._decision(key, question, answer, ts, seq)
+        return self._decision(key, question, answer, ts, seq, addressed=addressed)
 
     def _page_ref(self, before: int) -> str:
         def read():
@@ -475,37 +517,28 @@ class _WorkSources:
         return self._add(("conversation", before), read)
 
     def _conversation_probes(self) -> tuple:
-        if self._page_candidates is not None:
-            return self._page_candidates
-        keys = [("chat_id", self.source_room), ("appearance", f"room:{self.source_room}")]
-        origins, uncertain = {}, set()
-        if self.source_room == 1:
-            keys.append(("chat_id", None))
-        else:
+        if self._page_candidates is None:
             from ouroboros.projects_registry import RoomResolver, list_reserved_projects
 
+            if not self.source_room:
+                raise ValueError("not_found")
             reserved = {row["id"]: row for row in list_reserved_projects(self.root, strict=True)}
-            if self.source_room in {row["chat_id"] for row in reserved.values()}:
-                # Use the native room lens for moved work, descendants, Reply appearances
-                # and bound openings. Build candidate keys once, then page the indexed union.
-                resolver = RoomResolver(self.root, strict=True, reserved=reserved)
-                keys, origins, _, _ = room_keys(self.root, self.source_room, strict=True, resolver=resolver,
-                                                 upper=self.upper, gaps=uncertain)
-        self._page_candidates = keys, tuple(origins), bool(uncertain)
+            resolver, uncertain = RoomResolver(self.root, strict=True, reserved=reserved), set()
+            keys, origins, admits, _ = room_keys(self.root, self.source_room, strict=True, resolver=resolver,
+                                                 upper=self.opening_seq, gaps=uncertain)
+            self._page_candidates = keys, tuple(origins), admits, uncertain
         return self._page_candidates
 
     def _conversation_page(self, before: int) -> tuple[list, str | None, list]:
-        keys, seqs, uncertain = self._conversation_probes()
+        keys, seqs, admits, uncertain = self._conversation_probes()
         batch = dialogue_store.probe_rows(self.root, "chat", keys, before=before, limit=_PAGE_ROWS,
                                           max_bytes=_PAGE_BYTES, existing_only=True, seqs=seqs)
         lower = batch[-1].seq if batch else 0
         coverage = dialogue_store.range_coverage(self.root, "chat", lower=lower, upper=before)
-        gaps = ([{"kind": "conversation", "code": "history_incomplete"}]
-                if uncertain or not coverage["imported"] or coverage["gaps"] else [])
         rows = []
         for entry in reversed(batch):
             row = entry.row
-            if not self._visible(row, self.source_room):
+            if not _shareable(row) or not admits(row):
                 continue
             if _is_decision(row):
                 # A question alone is not an owner's decision. On an answer look up its terms even
@@ -519,11 +552,11 @@ class _WorkSources:
                 rows.append(self._row(row, text))
         previous = self._page_ref(lower) if batch and dialogue_store.has_probe_rows(
             self.root, "chat", keys, lower=0, before=lower, seqs=seqs) else None
-        if previous is None and lower:
+        incomplete = bool(uncertain or not coverage["imported"] or coverage["gaps"])
+        if previous is None and lower and not incomplete:
             oldest = dialogue_store.range_coverage(self.root, "chat", upper=lower)
-            if not oldest["imported"] or oldest["gaps"]:
-                gaps = [{"kind": "conversation", "code": "history_incomplete"}]
-        return rows, previous, gaps
+            incomplete = not oldest["imported"] or bool(oldest["gaps"])
+        return rows, previous, ([{"kind": "conversation", "code": "history_incomplete"}] if incomplete else [])
 
     def _attachments(self, authority, roots):
         from ouroboros.artifacts import resolve_attachment_manifest
@@ -540,8 +573,11 @@ class _WorkSources:
         else:
             self._gap("attachments", "not_found")
             return []
+        return self._attachment_refs(manifest, roots)
+
+    def _attachment_refs(self, rows, roots, *, after=None):
         files = []
-        for row in manifest:
+        for row in rows:
             mime, name = _text(row.get("mime")), _text(row.get("label")) or "attachment"
             if mime in {"", "application/octet-stream"}:
                 mime = mimetypes.guess_type(name, strict=False)[0] or mime
@@ -550,7 +586,7 @@ class _WorkSources:
                 if row.get("status") != "staged":
                     self._gap("attachments", "not_found")
                 elif _text_attachment(row, mime):
-                    key = ("attachment", tid, _text(row.get("relpath")), _text(row.get("sha256")))
+                    key = ("attachment", after, _text(row.get("relpath")), _text(row.get("sha256")), row.get("size"))
                     ref = self._add(key, lambda row=row, key=key: self._attachment_page(self._keys[key], roots, row))
                 else:
                     self._gap("attachments", "text_unavailable")
@@ -563,29 +599,32 @@ class _WorkSources:
             return self._source("attachment", "", gaps=[{"kind": "attachments", "code": "text_unavailable", "ref": ref}])
         return self._source("attachment", text)
 
-    def _keep_correction(self, row, seq, opening, seen, corrections) -> None:
-        if not opening < seq < self.upper or (digest := source_row_id(row)) in seen:
-            return
+    def _keep_correction(self, row, seq, seen, corrections) -> bool:
+        if not self.opening_seq < seq < self.upper:
+            return False
+        digest = source_row_id(row)
+        if digest in seen:
+            return True
         source = self._visible(row, self.source_room)
-        target = getattr(self.ctx, "current_chat_id", None)
-        project_reply = bool(self.project_id and "conversation" in self.reads and _mapping(row.get("reply_to")).get("address"))
-        in_target = ((not source or project_reply) and target is not None and target != self.source_room
-                     and self._visible(row, target))
+        target = getattr(self.ctx, "current_chat_id", None) if self.project_id else None
+        in_target = target and target != self.source_room and self._visible(row, target)
         if not (source or in_target):
             self._gap("corrections", "not_permitted")
-            return
+            return False
         seen.add(digest)
         if _is_decision(row):  # an answer after the opening is read only as a decision
-            if "decisions" not in self.reads:
+            if "decisions" not in self.reads and "conversation" in self.reads:
                 self._gap("decisions", "not_permitted")
-            elif not (source and self._decision_for(row, seq)):
+            elif "decisions" in self.reads and not self._decision_for(row, seq, room=self.source_room if source else target,
+                                                                     alternate=target if source and in_target else None):
                 self._gap("decisions", "not_found")
         elif "conversation" in self.reads and row.get("direction") == "in" and (text := _dialogue_text(row, self.root)):
-            if in_target and project_reply:
+            if in_target and _mapping(row.get("reply_to")).get("address"):
                 self._correction_rooms[digest] = target
             entry = self._linked(row, text)
             self._after_seq[entry["ref"]] = seq
             corrections.append((seq, entry))
+        return True
 
     def _linked(self, row: dict, text: str) -> dict:
         """A later owner message with the exact Reply and selection it carries, linked as the opening's are."""
@@ -598,7 +637,7 @@ class _WorkSources:
         question and asker. A named question and asker must be the recorded act's own; its words are never read."""
         key = (_text(item.get("source_task_id")), _text(item.get("quiz_id")))
         if exact:
-            chat = _chat(item) if item.get("chat_id") is not None else self.source_room
+            chat = _chat(item) if item.get("chat_id") is not None else self.opening_chat
             address = f"row:{chat}@{_text(item.get('ts'))}#{_text(item.get('row_sha256'))}"
             row, facts = resolve_row(self.root, address) if chat else (None, {})
         elif all(key) and (saved := saved_decisions(self.root, [key]).get(key)):
@@ -611,20 +650,14 @@ class _WorkSources:
             row = row if (asker, _text(block.get("quiz_id"))) == key else None
         return (row, facts["seq"]) if row else None
 
-    def _mail_source(self, entry):
-        """A routed letter's canonical row, including the older addressed carriage that held it by value."""
-        ref = _mapping(entry.get("origin_message_ref"))
-        if not ref and (copy := _mapping(entry.get("source_row"))) and quotable_owner_row(copy, self.root):
-            ref, _ = owner_row_source(copy)
-        return _opening(self.root, ref) if ref else None
-
-    def _corrections(self, metadata: dict, origin) -> list:
-        """Corrections are owner words, not displayed choices, rendered mail or control frames. Never ACK the drain."""
-        from ouroboros.owner_mailbox import KIND_OWNER_TEXT, _mailbox_path, drain_owner_entries
+    def _corrections(self, metadata: dict, roots) -> tuple[list, list]:
+        """One bounded drain of later owner acts and their files; no ack, rendered fallback or history replay."""
+        from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT, _mailbox_path, drain_owner_entries
         from ouroboros.safety_evidence import trusted_mail_kind
 
-        corrections, legacy, seen = [], [], set()
-        for item in metadata.get("owner_corpus") or ():
+        corrections, files, legacy, seen = [], [], [], set()
+        context = bool(self.reads.intersection({"conversation", "decisions"}))
+        for item in (metadata.get("owner_corpus") or ()) if context else ():
             item = _mapping(item)
             # A press or answer the starting run held (start_task carries them by value) binds to its recorded act.
             answer = is_card_input_row(item)
@@ -634,14 +667,15 @@ class _WorkSources:
                 continue
             try:
                 if found := self._carried(item, exact):
-                    self._keep_correction(*found, origin.seq, seen, corrections)
+                    self._keep_correction(*found, seen, corrections)
                     continue
             except _READ_ERRORS:
                 pass
-            # A living card's press delivered by mail alone has no chat row this reader can bind.
+            # Corpus text without the exact input is not proof. A direct card delivery is checked in its own mail.
             self._gap("decisions" if answer else "corrections",
                       "not_permitted" if answer and "decisions" not in self.reads else "not_found")
-        for drive in dict.fromkeys([Path(self.ctx.drive_root), self.root]):
+        mail_ids = set()
+        for drive in roots:
             path = _mailbox_path(drive, self.task_id)
             try:
                 if path.stat().st_size > _MAIL_BYTES:
@@ -650,36 +684,71 @@ class _WorkSources:
             except FileNotFoundError:
                 continue
             status = {}
-            for entry in drain_owner_entries(drive, self.task_id, include_acknowledged=True,
-                                             kinds={KIND_OWNER_TEXT}, _read_status=status):
-                if (trusted_mail_kind(entry.get("recorded_kind", entry.get("kind"))) != KIND_OWNER_TEXT
-                        or any(entry.get(key) for key in ("relay", "host_carried", "origin_suppressed", "card_press",
-                                                           "quiz_delivery", "card_delivery"))):
-                    continue
-                # Route text may include a button's label or an appended host file report.
-                # A named (even missing) source never falls back to that rendering.
-                if any(key in entry for key in ("origin_message_ref", "source_row", "late_answer")):
-                    try:
-                        found = self._mail_source(entry)
-                        if found and ("late_answer" not in entry or is_late_answer_row(found.row)):
-                            self._keep_correction(found.row, found.seq, origin.seq, seen, corrections)
-                        else:
-                            self._gap("corrections", "not_found")
-                    except _READ_ERRORS:
-                        self._gap("corrections", "not_found")
-                elif "conversation" in self.reads:
-                    if any(key in entry for key in ("attachment_manifest", "attachment_manifest_ref", "_attachment_route")):
-                        self._gap("corrections", "not_found")
-                    elif (ident := _text(entry.get("msg_id"))) and ident not in seen and (text := _text(entry.get("text"))):
-                        # The older typed plain owner letter has no source pointer, card or file report.
-                        seen.add(ident)
-                        legacy.append(self._linked({**entry, "direction": "in", "chat_id": self.source_room,
-                                                    "reply_to": entry.get("reply_reference")}, text))
+            for entry in drain_owner_entries(drive, self.task_id, include_acknowledged=True, seen_ids=mail_ids,
+                                             kinds={KIND_OWNER_TEXT, KIND_RELAY, KIND_CARD_INPUT}, _read_status=status):
+                try:
+                    self._keep_mail(entry, drive, seen, corrections, files, legacy, context)
+                except _READ_ERRORS:
+                    self._gap("corrections", "not_found")
             if not status.get("complete"):
                 self._gap("corrections", "not_found")
         # Both carriers can resolve to the same chat stream. Mail without a resolved
         # row keeps its own order; it has no comparable position in that stream.
-        return [entry for _, entry in sorted(corrections, key=lambda item: item[0])] + legacy
+        return [entry for _, entry in sorted(corrections, key=lambda item: item[0])] + legacy, files
+
+    def _keep_mail(self, entry, drive, seen, corrections, files, legacy, context):
+        from ouroboros.owner_mailbox import (
+            KIND_CARD_INPUT, addressed_attachment_rows, addressed_attachment_source,
+            addressed_card_press, addressed_work_reply_source,
+        )
+
+        kind = entry["kind"]
+        if (entry.get("recorded_kind", kind) != kind or entry.get("host_carried") is not None
+                or entry.get("origin_suppressed") or entry.get("quiz_delivery")):
+            return
+        if kind == KIND_CARD_INPUT:
+            if "decisions" in self.reads:
+                if not self._card_decision(entry, None, addressed_card_press(self.root, entry), addressed=True):
+                    self._gap("decisions", "not_found")
+            elif context:
+                self._gap("decisions", "not_permitted")
+            return
+        relay = kind == KIND_RELAY
+        if (relay and entry.get("work_reply") is not True) or (not relay and (entry.get("relay") or entry.get("card_delivery"))):
+            return
+        held = entry.get("owner_rows")
+        has_files = "attachments" in self.reads and ("attachment_manifest_ref" in entry or entry.get("attachment_manifest")
+                    or relay and isinstance(held, list) and any(_mapping(row).get("attachments") for row in held))
+        if not context and not has_files:
+            return
+        file_ref = addressed_attachment_source(self.root, self.task_id, entry) if has_files else None
+        ref = file_ref or (addressed_work_reply_source(self.root, self.task_id, entry) if relay else entry.get("origin_message_ref"))
+        if not ref and not relay and (copy := _mapping(entry.get("source_row"))) and _shareable(copy):
+            ref, _ = owner_row_source(copy)
+        if ref and (found := _opening(self.root, _mapping(ref))):
+            row = found.row
+            if (entry.get("late_answer") and not is_late_answer_row(row)
+                    or entry.get("card_press") and _press_key(entry) != _press_key(row)):
+                self._gap("decisions", "not_found")
+                return
+            if self._keep_correction(row, found.seq, seen, corrections) and has_files:
+                try:
+                    manifest = list(addressed_attachment_rows(drive, self.task_id, entry, row)) if file_ref else []
+                    if not manifest or relay and len(manifest) < len(row.get("attachments") or ()):
+                        self._gap("attachments", "not_found")
+                    roots = tuple(dict.fromkeys((drive, self.root)))
+                    files.extend((found.seq, item) for item in self._attachment_refs(manifest, roots, after=found.seq))
+                except _READ_ERRORS + (TypeError,):
+                    self._gap("attachments", "not_found")
+            return
+        named = (ref or relay or any(key in entry for key in ("late_answer", "card_press", "origin_message_ref", "source_row",
+                                                               "attachment_manifest", "attachment_manifest_ref", "_attachment_route")))
+        if named:
+            self._gap("attachments" if has_files else "decisions" if entry.get("card_press") else "corrections", "not_found")
+        elif (self.source_room and "conversation" in self.reads and _text(entry.get("msg_id")) and (text := _text(entry.get("text")))):
+            # An older, typed plain letter has no source pointer or host file/card render.
+            legacy.append(self._linked({**entry, "direction": "in", "chat_id": self.source_room,
+                                        "reply_to": entry.get("reply_reference")}, text))
 
     def _memory_page(self, after: str = "") -> tuple[list, str | None, list]:
         from ouroboros.knowledge import inventory_knowledge, resolve_knowledge_address
@@ -696,7 +765,8 @@ class _WorkSources:
             def read():
                 rows, more, gaps = self._memory_page(cursor)
                 return self._source("memory_index", json.dumps(rows, ensure_ascii=False),
-                                    refs=[row["ref"] for row in rows], more=more, gaps=gaps)
+                                    refs=[row[key] for row in rows for key in ("ref", "summary_ref") if key in row],
+                                    more=more, gaps=gaps)
 
             next_ref = self._add(("memory_index", cursor), read)
         found, gaps = [], []
@@ -711,9 +781,14 @@ class _WorkSources:
                 gaps[:] = [{"kind": "memory", "code": "not_found"}]
                 continue
             ref = self._add(("memory", topic), lambda a=address, s=stamp: self._source("memory", _note_text(a, s)))
-            summary, title = self.mask(_text(row.get("summary"))), self.mask(_text(row.get("title")) or topic)
-            found.append({"ref": ref, "title": title, "summary": summary[:_INLINE_CHARS],
-                          "truncated": len(summary) > _INLINE_CHARS})
+            raw = _text(row.get("summary"))
+            summary, title = self.mask(raw), self.mask(_text(row.get("title")) or topic)
+            preview = {"ref": ref, "title": title, "summary": summary[:_INLINE_CHARS],
+                       "truncated": len(summary) > _INLINE_CHARS}
+            if preview["truncated"]:
+                preview["summary_ref"] = self._add(("memory_summary", topic),
+                                                   lambda value=raw: self._source("memory_summary", value))
+            found.append(preview)
         return found, next_ref, gaps
 
     def populate(self, task, metadata, origin, authority):
@@ -723,7 +798,15 @@ class _WorkSources:
             self._gap("origin", "not_found")
         else:
             row = origin.row
-            self.source_room, self.opening_seq = _chat(row), origin.seq
+            self.opening_chat = self.source_room = _chat(row)
+            self.opening_seq = origin.seq
+            if telegram_chat_row(row.get("source"), self.source_room, row.get("client_message_id")):
+                # The physical Telegram address is not a Project's room number. Ingress decides the
+                # logical Project once and records it on a directed Reply; ordinary bridge ingress is Main.
+                decided = _mapping(row.get("reply_to")).get("telegram_room_chat_id", 0)
+                self.source_room = (decided or 1) if type(decided) is int and decided >= 0 else 0
+                if not self.project_id and self.source_room == 1:
+                    self.room = {"kind": "main", "name": "Main"}
             living = self._living(row)
             text, ts = _opening_words(row, living), _text(row.get("ts"))
             if _is_decision(row):
@@ -754,19 +837,22 @@ class _WorkSources:
                             break
                     else:
                         rows.insert(0, {**reply, "out_of_page": True})
-        corrections = []
-        if origin is not None and self.reads.intersection({"conversation", "decisions"}):
+        corrections, later_files = [], []
+        roots = tuple(dict.fromkeys([Path(self.ctx.drive_root), self.root]))
+        if origin is not None and self.reads.intersection({"conversation", "decisions", "attachments"}):
             try:
-                corrections = self._corrections(metadata, origin)
+                corrections, later_files = self._corrections(metadata, roots)
             except _READ_ERRORS:
                 self._gap("corrections", "not_found")
-        files = self._attachments(authority, tuple(dict.fromkeys([Path(self.ctx.drive_root), self.root])))
+        files = self._attachments(authority, roots)
         qualified = self.mask(text)
         work = {"text": qualified[:_OPENING_CHARS], "ts": ts, "truncated": len(qualified) > _OPENING_CHARS,
                 "reply_to": reply["ref"] if reply else None, "reply_excerpt": excerpt, "attachments": files}
         if task.get("source") == "promote_chat_to_task" and (objective := _text(task.get("objective"))):
-            work["objective"] = self.mask(objective)[:_OPENING_CHARS]
-            if len(self.mask(objective)) > _OPENING_CHARS:
+            shown = self.mask(objective)
+            work.update(objective=shown[:_OPENING_CHARS], objective_truncated=len(shown) > _OPENING_CHARS,
+                        objective_available=True)
+            if work["objective_truncated"]:
                 work["objective_ref"] = self._add("objective", lambda: self._source("objective", objective, author="Ouroboros"))
         memory, memory_next = [], None
         if "memory" in self.reads and self.project_id:
@@ -777,9 +863,12 @@ class _WorkSources:
                 self._gap("memory", "not_found")
         decisions = [{**item, "opening": item is decision} for item in self._decisions.values()]
         # Order only the later acts this request actually contains. A subsequent source read cannot renumber them.
-        later = [item for item in decisions + corrections if item["ref"] in self._after_seq]
-        for order, item in enumerate(sorted(later, key=lambda row: self._after_seq[row["ref"]]), 1):
-            item["after_order"] = order
+        later = [(self._after_seq[item["ref"]], item) for item in decisions + corrections if item["ref"] in self._after_seq]
+        self._ordered = tuple(sorted({seq for seq, _ in later + later_files}))
+        for seq, item in later + later_files:
+            item["after_order"] = bisect_left(self._ordered, seq) + 1
+        if later_files:
+            work["later_attachments"] = [item for _, item in sorted(later_files, key=lambda pair: pair[0])]
         self.request = {"room": {**self.room, "name": self.mask(self.room["name"])}, "work": work,
                         "conversation": {"rows": rows, "next": next_ref},
                         "decisions": decisions,
@@ -789,13 +878,17 @@ class _WorkSources:
     def _work_source(self, text, ts, origin):
         """A normal tool starts with 'work', without the router's discovery request."""
         work = self.request["work"]
-        conversation = self._page_ref(origin.seq) if origin is not None and "conversation" in self.reads else None
+        conversation = self._page_ref(origin.seq) if origin is not None and self.source_room and "conversation" in self.reads else None
         children = {"reply_to": work["reply_to"], "reply_excerpt": work["reply_excerpt"], "conversation": conversation,
                     "attachments": work["attachments"] if "attachments" in self.reads else [],
+                    **({"later_attachments": work["later_attachments"]} if "later_attachments" in work else {}),
+                    **{key: work[key] for key in ("objective", "objective_ref", "objective_truncated", "objective_available")
+                       if key in work},
                     **{key: self.request[key] for key in ("decisions", "corrections", "memory", "memory_next")}}
         refs = [r for r in (children["reply_to"], conversation, children["memory_next"], work.get("objective_ref")) if r]
-        refs += [entry["ref"] for key in ("attachments", "decisions", "corrections", "memory")
-                 for entry in children[key] if entry["ref"]]
+        refs += [entry["ref"] for key in ("attachments", "later_attachments", "decisions", "corrections", "memory")
+                 for entry in children.get(key, ()) if entry["ref"]]
+        refs += [entry["summary_ref"] for entry in children["memory"] if "summary_ref" in entry]
         children, gaps = deepcopy(children), deepcopy(self.request["gaps"])
         self._add("work", lambda: self._source("work", text, author="Owner" if origin else "", ts=ts,
                                                refs=dict.fromkeys(refs), sources=children, gaps=gaps))

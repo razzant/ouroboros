@@ -253,8 +253,9 @@ def test_the_exemption_sets_are_exactly_the_declared_ones():
          "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
          "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
          "OUROBOROS_ONBOARDING_RESET_STARTERS",
-         # The Main chat's own model and tier for new work: the composer's two writers alone, never a generic save.
-         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"})
+         # The Main chat's choice and tier belong to the composer writers; the routing profile has its own writer.
+         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
+         "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING"})
     # One writer, but an ordinary runtime setting otherwise: exported to the environment like the rest.
     assert cfg.ENDPOINT_WRITTEN_SETTINGS == frozenset({"OUROBOROS_UI_LANGUAGE"})
     assert "OUROBOROS_UI_LANGUAGE" not in cfg.SETTINGS_KEYS_NOT_EXPORTED_TO_ENV

@@ -11,9 +11,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ouroboros.composer_cognition import (
-    MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY, MAIN_CHAT_RULES_KEY, chat_consent_word, main_chat_choice, main_chat_saved,
-    main_chat_route_setting, main_cognition, model_choice_token, normalize_model_choice,
-    request_project_id, update_project_cognition, update_project_model_choice_with_processing,
+    MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY, MAIN_CHAT_RULES_KEY, RULES_ULTRAFAST_REFUSAL, ChatRouteUnconfirmed,
+    chat_consent_word, main_chat_choice, main_chat_route_setting, main_chat_saved, main_cognition, model_choice_token,
+    normalize_model_choice, request_project_id, update_project_cognition, update_project_model_choice_with_processing,
     update_project_processing_choice,
 )
 from ouroboros.gateway._helpers import request_drive_root, request_json_or
@@ -307,7 +307,6 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
         except ValueError as exc:
             return unsaved_error(str(exc), 400, code="chat_model_invalid")
     with settings_document_mutation():
-        extra_processing: dict = {}
         if project_id:
             if choice["kind"] == "rules":
                 from ouroboros.config import load_settings
@@ -319,9 +318,11 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
                     request_drive_root(request), project_id, choice)
             except ValueError as exc:
                 return unsaved_error(str(exc), 404, code="project_unavailable")
-            extra_processing = {"processing_choice": room_tier, "processing_choice_copied": room_tier_copied}
         else:
-            previous, choice = write_main_chat_model(request, choice, routing_revision=revision)
+            previous, choice, room_tier = _write_main_chat_model_with_processing(request, choice, routing_revision=revision)
+            room_tier_copied = False
+        extra_processing = ({} if room_tier is None else
+                            {"processing_choice": room_tier, "processing_choice_copied": room_tier_copied})
         result = {"ok": True, "project_id": project_id, "model_choice": choice, "previous_model_choice": previous,
                   "choice_token": model_choice_token(project_id, choice), **extra_processing}
         if choice["kind"] == "model":
@@ -370,6 +371,8 @@ def _api_owner_chat_processing_sync(request: Request, body: Any) -> JSONResponse
             if project_id:
                 try:
                     previous, tier = update_project_processing_choice(request_drive_root(request), project_id, tier)
+                except ChatRouteUnconfirmed:
+                    raise
                 except ValueError as exc:
                     return unsaved_error(str(exc), 404, code="project_unavailable")
             else:
@@ -405,7 +408,7 @@ def _write_main_chat(request: Request | None, key: str, value: str, origin: dict
                 return None
             return {**current, MAIN_CHAT_RULES_KEY: True}
         if (not model_choice and confirmed is not None and current.get(MAIN_CHAT_RULES_KEY) is True):
-            raise ChatRouteUnconfirmed("Ultrafast requires a concrete recipient. Choose a model before confirming it.")
+            raise ChatRouteUnconfirmed(RULES_ULTRAFAST_REFUSAL)
         if (not answered and confirmed is None and str(current.get(key) or "") == value
                 and (not model_choice or current.get(MAIN_CHAT_RULES_KEY) is not True)
                 and (not remote or main_chat_choice_is_confirmed(current))):
@@ -420,25 +423,28 @@ def _write_main_chat(request: Request | None, key: str, value: str, origin: dict
     return held
 
 
-def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None,
-                          routing_revision: str | None = None) -> tuple[dict, dict]:
-    """Save the model new work in the Main chat starts on, which a new room starts on unless its start set one (while
-    it follows Main, the room takes Main's route then: ``composer_cognition.new_room_choice``); Main's reference
-    follows Main.
-    The composer's capsule and a cited ``switch_model(scope="new")`` share this writer. ``(previous, saved)``."""
+def _write_main_chat_model_with_processing(request: Request | None, choice: dict, *, origin: dict | None = None,
+                                           routing_revision: str | None = None) -> tuple[dict, dict, str | None]:
+    """Save the choice. A Rules pick returns the tier left by that same write, without a new settings read."""
     current = normalize_model_choice(choice)
     held = _write_main_chat(request, MAIN_CHAT_MODEL_KEY, main_chat_route_setting(current), origin,
                             rules=current["kind"] == "rules", routing_revision=routing_revision)
-    previous = held["model_choice"]
+    previous, tier = held["model_choice"], held["processing_choice"]
     if current["kind"] == "rules":
         from ouroboros.composer_cognition import ordinary_model_choice
 
         current["fallback"] = ordinary_model_choice(previous)
+        # A Rules save can only clear Ultrafast; it leaves every ordinary tier as the lock read it.
+        return previous, current, "" if tier == "ultrafast" else tier
+    return previous, current, None
+
+
+def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None,
+                          routing_revision: str | None = None) -> tuple[dict, dict]:
+    """The Main chat's writer for ``switch_model(scope="new")``: ``(previous, saved)``."""
+    previous, current, _ = _write_main_chat_model_with_processing(request, choice, origin=origin,
+                                                                  routing_revision=routing_revision)
     return previous, current
-
-
-class ChatRouteUnconfirmed(ValueError):
-    """The Main chat's Ultrafast was not asked for the destination its new work runs on now: nothing is saved."""
 
 
 ROUTE_NOT_ASKED = ("The model or profile new work runs on here is not the one Ultrafast was asked for, so it was not "

@@ -690,12 +690,11 @@ def new_work_carriers(assigned: Any) -> dict:
         return {}
     from ouroboros.route_rules import admission_carriers  # the rules add their intent, its acceptance's revision
     carriers = admission_carriers(choice, assigned.get("model_choice_copied") is True, assigned.get("routing_room"),
-                                  None, assigned.get("routing_revision"), local_only=assigned.get("routing_local_only"))
-    if not carriers:
-        return {}
-    tier = processing_snapshot({"source": "room", "tier": assigned.get("processing_choice"),
-                                **_processing_destination(assigned)})
-    return {**carriers, PROCESSING_KEY: tier or dict(DEFAULT_PROCESSING)}
+                                  None, assigned.get("routing_revision"), local_only=assigned.get("routing_local_only"),
+                                  policy_absent=assigned.get("routing_policy_absent"))
+    return carriers and {**carriers, PROCESSING_KEY: processing_snapshot({
+        "source": "room", "tier": assigned.get("processing_choice"), **_processing_destination(assigned),
+    }) or dict(DEFAULT_PROCESSING)}
 
 
 def _metadata(ctx: Any) -> dict:

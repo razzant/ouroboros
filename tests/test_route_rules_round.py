@@ -123,11 +123,9 @@ def test_an_ordinary_failure_of_the_ruled_lead_walks_to_its_fallback(main_call, 
 # --- the decision at a reached limit, and the copy of it a Continue reads ---------------------------------------------
 
 
-def _abstained(monkeypatch, tmp_path, *, paid, approval):
-    """``route_rules.decide`` of a work admitted on ``ORDINARY`` whose router, free itself, abstains at a reached
-    global limit. ``paid``: the default option's model would be paid there; ``approval``: the one its route stands on
-    now (``""``: its agreement fell since the rules were read). Returns the halt, the context, its metadata, the stored
-    document and the router's request."""
+def _abstained(monkeypatch, tmp_path, *, paid, approval, reaches_limit=False):
+    """``route_rules.decide`` of a work admitted on ``ORDINARY`` whose router abstains. The default either already
+    pays, always fits, or pays only when the router has consumed the remaining budget."""
     from ouroboros import extension_routing, routing_policy, task_store, usage_admission, work_sources
 
     metadata = {LEAD: dict(ORDINARY), route_rules.INTENT_KEY: {"revision": "r1", "room": ""}}
@@ -139,7 +137,7 @@ def _abstained(monkeypatch, tmp_path, *, paid, approval):
             store["row"] = {**updated, "task_id": task_id}
         return dict(store["row"])
 
-    asked = []
+    asked, priced = [], []
     monkeypatch.setattr(task_store, "patch_document", patch)
     monkeypatch.setattr(routing_policy, "active_profile", lambda settings=None: ("active", POLICY))
     monkeypatch.setattr(routing_policy, "policy_revision", lambda settings=None: "r1")
@@ -151,25 +149,35 @@ def _abstained(monkeypatch, tmp_path, *, paid, approval):
     monkeypatch.setattr(route_rules, "saved_local_only", lambda settings: False)
     monkeypatch.setattr(usage_admission, "needs_paid_admission", lambda work, root=None: False)
     monkeypatch.setattr(usage_admission, "task_route", lambda work: (work["metadata"][LEAD]["model"], False, "", False))
-    monkeypatch.setattr(usage_admission, "global_limit_refusals", lambda works, **_k: {key: paid for key in works})
+
+    def refusals(works, **_k):
+        priced.append((bool(asked), tuple(works)))
+        return {key: paid or (reaches_limit and bool(asked)) for key in works}
+
+    monkeypatch.setattr(usage_admission, "global_limit_refusals", refusals)
     monkeypatch.setattr(route_rules, "_opening", lambda task, metadata: (ORDINARY["model"], False))
     monkeypatch.setattr(route_rules, "_window", lambda evaluator: None)
     monkeypatch.setattr(route_rules, "_time_left", lambda ctx, task: None)
     monkeypatch.setattr(work_sources, "open_work_sources", lambda task, *, ctx, reads: SimpleNamespace(request={}))
+    monkeypatch.setattr(extension_routing, "model_router_publication", lambda router: {"permissions": frozenset()})
     monkeypatch.setattr(extension_routing, "dispatch_model_router",
-                        lambda ctx, router, request, *, sources, deadline: asked.append(request))  # None: abstains
+                        lambda ctx, router, request, *, sources, deadline, publication: asked.append(request))
     ctx = SimpleNamespace(task_id="t1", task_attempt=1, task_metadata=metadata, task_depth=0, drive_root=str(tmp_path))
     halt = route_rules.decide(ctx, {"id": "t1", "metadata": dict(metadata)}, metadata)
-    return halt, ctx, metadata, store["row"], asked
+    return halt, ctx, metadata, store["row"], asked, priced
 
 
-@pytest.mark.parametrize("paid", [False, True], ids=["free default", "paid default"])
-def test_a_router_abstaining_at_a_reached_limit_never_makes_a_paid_default_the_lead(monkeypatch, tmp_path, paid):
-    halt, ctx, metadata, row, asked = _abstained(monkeypatch, tmp_path, paid=paid, approval="a1")
+@pytest.mark.parametrize("paid,reaches_limit", [(False, False), (True, False), (False, True)],
+                         ids=["free default", "paid default", "router spends remaining budget"])
+def test_a_router_abstaining_at_a_reached_limit_never_makes_a_paid_default_the_lead(
+        monkeypatch, tmp_path, paid, reaches_limit):
+    halt, ctx, metadata, row, asked, priced = _abstained(monkeypatch, tmp_path, paid=paid, approval="a1",
+                                                        reaches_limit=reaches_limit)
+    assert priced == [(False, ("exact",)), (True, ("exact",))]
     offered = asked[0]["options"][0]
     assert halt is None and (offered["available"], offered["reason"]) == (
         (False, route_rules._PAID) if paid else (True, ""))
-    if paid:  # the admitted ordinary carrier runs on its own authorization, and my human reads why
+    if paid or reaches_limit:  # the admitted ordinary carrier runs on its own authorization, and my human reads why
         assert ctx.model_routing_result == {"status": "unavailable", "model": ORDINARY["model"],
                                             "reason": route_rules._WORDS["paid_default"]}
         assert metadata[LEAD] == row["metadata"][LEAD] == ORDINARY
@@ -182,7 +190,8 @@ def test_a_router_abstaining_at_a_reached_limit_never_makes_a_paid_default_the_l
 
 
 def test_a_default_whose_agreement_fell_halts_even_where_it_would_be_paid(monkeypatch, tmp_path):
-    halt, ctx, metadata, row, _asked = _abstained(monkeypatch, tmp_path, paid=True, approval="")
+    halt, ctx, metadata, row, _asked, priced = _abstained(monkeypatch, tmp_path, paid=True, approval="")
+    assert priced == [(False, ("exact",))]  # consent is decided before rechecking the tariff
     assert (halt["kind"], halt["detail"]) == ("consent", "lead")  # lost consent: no ordinary carrier in its place
     assert metadata[LEAD] == ORDINARY and APPROVAL not in metadata and APPROVAL not in row["metadata"]
 

@@ -252,7 +252,8 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
 
 def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "") -> str:
     """Refusal of this work's own switch ("" when allowed). An ordinary switch and Return judge the same actual role:
-    the one this turn's calls run in, its primary's (``owner_model.primary_target``); with no recorded primary, ``lead``."""
+    the one this turn's calls run in, its primary's (``owner_model.primary_target``); with no recorded primary, ``lead``.
+    Only Return/Wait supply an explicit role and can use the rules' approval of that exact primary."""
     from ouroboros.remote_recipients import work_choice_refusal
     from ouroboros.route_rules import keeps_local
 
@@ -260,13 +261,13 @@ def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "")
         return ("This work's routing rules keep it on this computer: only your human's own model choice for it "
                 "sends it to a model elsewhere. Nothing was switched.")
     primary = getattr(ctx, "primary_route", None)
-    role = role or (str(primary.get("role") or "") if isinstance(primary, dict) else "")
+    check_role = role or (str(primary.get("role") or "") if isinstance(primary, dict) else "")
     meta = getattr(ctx, "task_metadata", None) or {}
     tid = str(getattr(ctx, "task_id", "") or "")
     root = canonical_data_root(ctx) if getattr(ctx, "drive_root", None) else None
     rtid = str(getattr(ctx, "root_task_id", "") or meta.get("root_task_id") or "")
     return work_choice_refusal(root, tid, model, use_local, str(meta.get("usage_category") or ""), own=True,
-                               role=role, waiter=getattr(ctx, "model_wait_context", None),
+                               role=check_role, waiter=getattr(ctx, "model_wait_context", None), use_rules=bool(role),
                                task={"id": tid, "root_task_id": rtid, "metadata": meta} if tid or meta else None)
 
 

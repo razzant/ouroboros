@@ -345,6 +345,37 @@ def test_stale_worker_results_keep_the_host_primary_and_follow_choice(host):
     assert saved["owner_model"]["request_id"] == "follow"
 
 
+@pytest.mark.parametrize("action", ["return", "wait"])
+def test_follow_then_retry_keeps_the_manual_primary_over_rules_on_restore_and_continue(host, monkeypatch, action):
+    from ouroboros import owner_model, route_rules
+    from ouroboros.task_store import patch_document
+
+    task = running(host)
+    history = {"status": "selected", "model": "test-local", "reason": "Originally routed here"}
+    old = {"lead": {"source": "rules", "model": "test-local", "use_local": True},
+           route_rules.APPROVAL_KEY: "old-approval", route_rules.INTENT_KEY: {"decided": "selected", "local_only": True}}
+    task["metadata"] = copy.deepcopy(old)
+    patch_document(host[0], "work", lambda row: {**row, "metadata": task["metadata"],
+        route_rules.RESULT_KEY: history, route_rules.LOCAL_KEY: True})
+    assert act(host, "follow", request_id="explicit-follow").status_code == 200
+    host[2].RUNNING["work"]["lead"] = {"model": B, "use_local": False, "basis": "fallback"}
+    assert act(host, action).status_code == 200
+    # The old worker can still finish from the input it held before Follow. It cannot restore the earlier rule.
+    write_task_result(host[0], "work", "running", metadata=old, **{route_rules.LOCAL_KEY: True})
+    saved = load_task_result(host[0], "work")
+    assert saved["metadata"]["lead"] == {"source": "main"}
+    assert saved[route_rules.RESULT_KEY] == history
+    assert route_rules.LOCAL_KEY not in saved and route_rules.APPROVAL_KEY not in saved["metadata"]
+    assert owner_model.primary_choice_id(saved["owner_model"]) == "explicit-follow"
+    assert route_rules.carried(saved) == {}  # later Continue doesn't relaunch the old rules or inherit local-only
+
+    # A cold or lagging loop can read the latest Return/Wait before seeing the earlier Follow.
+    _, frozen = turn(host, monkeypatch, metadata=old)
+    assert owner_model.restore_current(frozen)
+    assert frozen.primary_route == {"model": A, "use_local": False, "role": "main"}
+    assert route_rules.APPROVAL_KEY not in frozen.task_metadata and not route_rules.here_only(frozen)
+
+
 def test_keep_changes_the_primary_and_follow_rejoins_main(host, monkeypatch):
     from ouroboros.loop_model_call import _route_candidates
     from ouroboros.owner_model import primary_action

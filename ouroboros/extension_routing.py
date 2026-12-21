@@ -12,16 +12,15 @@ task (``owner_pause._TOOL_OPERATION``, the binding ``get_stop_state`` reads). On
 host answers it in the context the call was dispatched from, so both execution modes meet the same binding, checks
 and bounds (``HOST_CALL_MAX_BYTES``).
 
-Each host call checks, in order: the skill's declared permission, a bound call, the call's Stop (the first refusal
-latches on the call, as ``get_stop_state`` does), for a router the routing policy's revision admitted with the work,
-the owner's binding read now (``routing_policy.ask_binding``) and the time left. ``ask_model`` then takes the paid
+The host checks the declared permission, bound call, Stop, deadline and current publication, then the router's
+admitted revision (router only) and the owner's exact route and recipient (``routing_policy.ask_grant``). ``ask_model`` takes the paid
 model path of the host's own service calls: one route reading for the account, the model's concurrency slot, the
 calling task's usage scope (category ``extension_model``) and ``chat_observed`` inside the routing policy's dispatch
 seam (``routing_policy.plugin_dispatch``: the binding still the owner's, its exact recipient pinned). The host checks
-Stop and the agreement at preparation, after a physical queue wait and before the engine's upload and first create.
-It checks Stop before returning the answer. Its roles are ``model_router`` and ``plugin_tool``. ``read_source`` reads
+Stop, durable skill liveness and the agreement at preparation, after a physical queue wait and before upload/create.
+It checks Stop and liveness before returning the answer. Its roles are ``model_router`` and ``plugin_tool``. ``read_source`` reads
 only through the work's own source object (``work_sources.open_work_sources`` under the owner's ``reads``; a router's
-comes with its dispatch), never a path or a memory address, and returns a page only while its grant stands; inside a
+comes with its dispatch), never a path or a memory address. A page pins a tool call's grant for later sends; inside a
 router's call the legacy whole-memory ``read_memory`` is refused (``router_call_bound``). Every refusal is a
 ``HostCallError`` with a ``code``.
 """
@@ -137,11 +136,12 @@ def model_tools() -> List[Dict[str, Any]]:
 
 
 def model_routing_catalog() -> tuple[list[dict], list[dict]]:
-    """Read both model capability lists from the same live registry, without refresh or discovery."""
-    from ouroboros.extension_registry_state import _lock
+    """Read capability lists and their private publication facts from the same live registry."""
+    from ouroboros.extension_registry_state import _lock, live_publication
 
     with _lock:
-        return model_routers(), model_tools()
+        return ([{**row, "_publication": live_publication(row["id"].partition(":")[0])} for row in model_routers()],
+                [{**row, "_publication": live_publication(row["skill"])} for row in model_tools()])
 
 
 # --- the binding of a host call ---
@@ -179,7 +179,7 @@ def _bound(skill: str) -> Optional[Dict[str, Any]]:
     if not str(name or "").startswith(extension_name_prefix(skill)) or "phase_lock" not in record:
         return None
     return {"kind": "tool", "skill": skill, "subject": skill, "source": source, "record": record,
-            "deadline": _tool_deadline(record, str(name))}
+            "generation": record.get("extension_generation", ""), "deadline": _tool_deadline(record, str(name))}
 
 
 def _require_continue(binding: Dict[str, Any], *, settling_router: bool = False) -> None:
@@ -217,28 +217,43 @@ def _require_revision(ctx: Any) -> str:
     return admitted
 
 
-def _owner_binding(binding: Dict[str, Any]) -> Dict[str, Any]:
-    """The owner's binding of this call, read now (``routing_policy.ask_binding``). A router without one has lost the
-    owner's consent (``recipient_unconfirmed``); a tool without one was never granted a model or reads."""
+def _require_publication(binding: Dict[str, Any], *, router_start: bool = False) -> None:
+    """Refresh the captured publication's controls, even if another process applied Off."""
+    from pathlib import Path
+
+    from ouroboros.extension_liveness import widget_publication_ready
+    from ouroboros.extension_loader import is_extension_live
+    from ouroboros.owner_pause import _member_coordinates
+
+    skill, generation = binding["skill"], binding["generation"]
+    root, _, _ = _member_coordinates(binding["source"])
+    if not (generation and root and (
+            is_extension_live(skill, Path(root), repo_path=binding.get("skills_repo_path") or None) if router_start
+            else widget_publication_ready(skill, generation, Path(root)))):
+        raise HostCallError("not_permitted", f"extension {skill!r} is no longer allowed to serve this call")
+
+
+def _owner_grant(binding: Dict[str, Any]) -> Tuple[dict, dict]:
+    """Read the exact route, source grant and its recipient together, for this publication."""
     from ouroboros import routing_policy
 
     router = binding["kind"] == "router"
-    bound = routing_policy.ask_binding(binding["subject"], router=router)
-    if isinstance(bound, Mapping):
-        return dict(bound)
+    route, recipient = routing_policy.ask_grant(binding["subject"], router=router, generation=binding["generation"])
+    if route is not None and recipient is not None:
+        return route, recipient
     if router:
         raise HostCallError("recipient_unconfirmed", "the owner's confirmed routing no longer covers this router")
     raise HostCallError("not_permitted", f"the owner's routing policy binds nothing to {binding['subject']!r}")
 
 
-def _read_grant(binding: Dict[str, Any]) -> Tuple[Optional[str], Tuple[str, ...]]:
-    """The owner's grant for this call's source reads, read now: a router's admitted policy and its reads, or a
-    tool's reads (none granted refuses)."""
-    revision = _require_revision(binding["source"]) if binding["kind"] == "router" else None
-    reads = tuple(_owner_binding(binding).get("reads") or ())
-    if binding["kind"] != "router" and not reads:
-        raise HostCallError("not_permitted", f"the owner's routing policy lets {binding['subject']!r} read nothing")
-    return revision, reads
+def _bind_tool_reads(binding: Dict[str, Any], grant: Tuple[dict, dict], *, remember: bool = False) -> None:
+    """Once a tool gets a page it cannot unsee it; changing its source grant or recipient needs a fresh call."""
+    if binding["kind"] == "tool":
+        record = binding["record"]
+        with record["phase_lock"]:
+            held = record.setdefault("source_recipient", grant) if remember else record.get("source_recipient")
+        if held is not None and held != grant:
+            raise HostCallError("not_permitted", "this call read under a different grant; run it again")
 
 
 def _note_refusal(binding: Dict[str, Any], exc: HostCallError) -> None:
@@ -312,7 +327,11 @@ def serve_host_call(skill: str, permissions: Any, op: str, args: Any, *, deadlin
         end = min(binding["deadline"], math.inf if deadline is None else deadline)
         if end <= time.monotonic():
             raise HostCallError("deadline", "this call's time is over")
-        answer = _ask_model(binding, args, end) if op == "ask_model" else _read_source(binding, args)
+        _require_publication(binding)
+        if op == "read_source":
+            return _read_source(binding, args)
+        answer = _ask_model(binding, args, end)
+        _require_publication(binding)
     except HostCallError as exc:
         _note_refusal(binding, exc)
         raise
@@ -327,7 +346,9 @@ def _ask_model(binding: Dict[str, Any], args: Mapping[str, Any], end: float) -> 
     max_tokens = check_positive(args.get("max_tokens"), "max_tokens", integer=True)
     timeout = check_positive(args.get("timeout_sec"), "timeout_sec")
     revision = _require_revision(binding["source"]) if binding["kind"] == "router" else None
-    bound = _owner_binding(binding)
+    grant = _owner_grant(binding)
+    _bind_tool_reads(binding, grant)
+    bound = grant[0]
     model = str(bound.get("model") or "")
     if not model:
         raise HostCallError("not_permitted", f"the owner's routing policy binds no model to {binding['subject']!r}")
@@ -336,7 +357,7 @@ def _ask_model(binding: Dict[str, Any], args: Mapping[str, Any], end: float) -> 
         raise HostCallError("deadline", "this call's time is over")
     cut = False
     try:
-        msg, usage = _send(binding, messages, bound=bound, revision=revision, max_tokens=max_tokens,
+        msg, usage = _send(binding, messages, grant=grant, revision=revision, max_tokens=max_tokens,
                            wall_deadline=time.time() + remaining)
     except HostCallError:
         raise
@@ -350,7 +371,7 @@ def _ask_model(binding: Dict[str, Any], args: Mapping[str, Any], end: float) -> 
     return _answer(msg, usage, model, cut=cut)
 
 
-def _send(binding: Dict[str, Any], messages: List[Dict[str, str]], *, bound: Mapping[str, Any],
+def _send(binding: Dict[str, Any], messages: List[Dict[str, str]], *, grant: Tuple[dict, dict],
           revision: Optional[str], max_tokens: Optional[float], wall_deadline: float) -> Any:
     """Use the task's ledger and the exact confirmed recipient. Bind the same admission to preparation and to the
     sender, whose real slot or engine preparation can wait after the launch predicate has passed."""
@@ -370,6 +391,7 @@ def _send(binding: Dict[str, Any], messages: List[Dict[str, str]], *, bound: Map
 
     router = binding["kind"] == "router"
     role = "model_router" if router else "plugin_tool"
+    bound = grant[0]
     model, use_local = str(bound["model"]), bool(bound.get("use_local"))
     with live_route_scope():
         account = route_binding(model, use_local, role)[2]
@@ -389,10 +411,12 @@ def _send(binding: Dict[str, Any], messages: List[Dict[str, str]], *, bound: Map
             _require_continue(binding)
             with usage_scope(_usage_scope(binding)), \
                     routing_policy.plugin_dispatch(binding["subject"], router=router, revision=revision,
-                                                   binding=dict(bound)) as check_recipient:
+                                                   generation=binding["generation"], expected_grant=grant) as check_recipient:
                 def readmit() -> None:
                     try:
+                        _require_publication(binding)
                         check_recipient()
+                        _bind_tool_reads(binding, grant)
                         if router:
                             _require_revision(ctx)
                         _require_continue(binding)  # the Settings read may have outlasted this bound call
@@ -454,7 +478,9 @@ def _usage_scope(binding: Dict[str, Any]) -> Any:
 
 def _model_refusal(exc: Exception) -> HostCallError:
     """A model send's failure in the contract's codes; the provider's own words stay in the host's log."""
-    from ouroboros.llm_attempt import ConnectionUnavailable, PhysicalDispatchInterrupted, recipient_refused
+    from ouroboros.llm_attempt import (
+        ROUTING_REFUSED, ConnectionUnavailable, PhysicalDispatchInterrupted, RoutingRefusal, recipient_refused,
+    )
     from ouroboros.loop_llm_call import classify_llm_exception
     from ouroboros.model_concurrency import ModelSlotTimeout
     from ouroboros.model_wait import ModelWaitInterrupted
@@ -471,6 +497,8 @@ def _model_refusal(exc: Exception) -> HostCallError:
         return HostCallError("budget", "the work's budget does not admit this model call")
     if isinstance(exc, (ModelSlotTimeout, TimeoutError)):
         return HostCallError("deadline", "the model did not answer within this call's time")
+    if isinstance(exc, RoutingRefusal) and exc.code == ROUTING_REFUSED:
+        return HostCallError("model_unavailable", exc.presend_guidance)
     if isinstance(exc, ProviderNotDispatched):
         return HostCallError("model_unavailable", "the bound model could not be reached; nothing was sent")
     if isinstance(exc, ConnectionUnavailable):
@@ -514,8 +542,15 @@ def _read_source(binding: Dict[str, Any], args: Mapping[str, Any]) -> Dict[str, 
         raise HostCallError("invalid", "ref is a non-empty string")
     if isinstance(start, bool) or not isinstance(start, int) or start < 0:
         raise HostCallError("invalid", "start is a non-negative integer")
-    grant = _read_grant(binding)
-    sources = binding["sources"] if binding["kind"] == "router" else _tool_sources(binding, grant[1])
+    router = binding["kind"] == "router"
+    if router:
+        _require_revision(binding["source"])
+    grant = _owner_grant(binding)
+    reads = tuple(grant[0].get("reads") or ())
+    if not router and not reads:
+        raise HostCallError("not_permitted", f"the owner's routing policy lets {binding['subject']!r} read nothing")
+    _bind_tool_reads(binding, grant)
+    sources = binding["sources"] if router else _tool_sources(binding, reads)
     if sources is None:
         raise HostCallError("not_found", "this router call was given no sources to read")
     try:
@@ -525,9 +560,14 @@ def _read_source(binding: Dict[str, Any], args: Mapping[str, Any]) -> Dict[str, 
     except ValueError as exc:
         raise _refusal(exc) from None
     checked = dict(source_page(page))  # every further field of the reader's page passes as it is
-    if _read_grant(binding) != grant:
-        raise HostCallError("not_permitted", "the owner changed what this call may read while it read")
+    _encoded(checked, "the read_source answer")
+    if router:
+        _require_revision(binding["source"])
+    if _owner_grant(binding) != grant:
+        raise HostCallError("not_permitted", "the owner changed this call's source grant while it read")
+    _require_publication(binding)
     _require_continue(binding)  # a Stop during the read withholds its page
+    _bind_tool_reads(binding, grant, remember=True)
     return checked
 
 
@@ -558,7 +598,7 @@ def _tool_sources(binding: Dict[str, Any], reads: Tuple[str, ...]) -> Any:
 # --- router dispatch ---
 
 def dispatch_model_router(ctx: Any, router: str, request: Mapping[str, Any], *, sources: Any,
-                          deadline: float) -> Optional[Dict[str, str]]:
+                          deadline: float, publication: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, str]]:
     """Run the router ``router`` (``"<skill>:<name>"``) over one work's ``request`` and return its checked answer,
     ``{"option", "reason"}``, or ``None`` when it abstains.
 
@@ -582,10 +622,13 @@ def dispatch_model_router(ctx: Any, router: str, request: Mapping[str, Any], *, 
     from ouroboros.extension_registry_state import extension_work_scope
 
     request = check_route_request(request)
-    spec = _live_router(router, ctx)
+    spec = model_router_publication(router) if publication is None else publication
+    if spec is None or spec.get("id") != router:
+        raise HostCallError("not_found", f"no published model router {router!r}")
     record: Dict[str, Any] = {"phase_lock": threading.Lock(), "closed": False}
     end = min(float(deadline), time.monotonic() + int(spec["timeout_sec"]))
     binding = {"kind": "router", "skill": spec["skill"], "subject": router, "source": ctx, "record": record,
+               "generation": spec["extension_generation"], "skills_repo_path": spec["skills_repo_path"],
                "deadline": end, "sources": sources, "stop_read": 0.0}
 
     def unload() -> None:  # the publication's cancel: the call ends and its host calls are refused
@@ -593,7 +636,7 @@ def dispatch_model_router(ctx: Any, router: str, request: Mapping[str, Any], *, 
             record["closed"] = record["unloaded"] = True
 
     try:
-        _decided(binding)
+        _decided(binding, at_entry=True)
         if end <= time.monotonic():
             raise HostCallError("deadline", "no time is left for the router")
         failure: Optional[HostCallError] = None
@@ -627,7 +670,7 @@ def dispatch_model_router(ctx: Any, router: str, request: Mapping[str, Any], *, 
             record["closed"] = True
 
 
-def _decided(binding: Dict[str, Any]) -> None:
+def _decided(binding: Dict[str, Any], *, at_entry: bool = False) -> None:
     """Decide the router's dispatch: work Stop, latched consent loss, current binding, then publication closure."""
     _require_continue(binding, settling_router=True)
     record = binding["record"]
@@ -636,9 +679,8 @@ def _decided(binding: Dict[str, Any]) -> None:
     if refused:
         raise HostCallError(refused, "a host call of this router met a consent no longer in force")
     _require_revision(binding["source"])
-    _owner_binding(binding)
-    if record.get("unloaded"):
-        raise HostCallError("not_permitted", f"extension {binding['skill']!r} was unloaded during routing")
+    _require_publication(binding, router_start=at_entry)
+    _owner_grant(binding)
 
 
 def _scoped_request(request: Dict[str, Any], permissions: Any) -> Dict[str, Any]:
@@ -651,30 +693,27 @@ def _scoped_request(request: Dict[str, Any], permissions: Any) -> Dict[str, Any]
     if isinstance(work, Mapping):
         attachments = [{**item, "ref": None} if isinstance(item, Mapping) else item
                        for item in work.get("attachments") or ()]
-        scoped["work"] = {**{key: value for key, value in work.items() if key != "objective_ref"},
+        scoped["work"] = {**{key: value for key, value in work.items() if key not in {"objective_ref", "later_attachments"}},
                           "reply_to": None, "reply_excerpt": None, "attachments": attachments}
+        if work.get("objective_truncated") is True:
+            scoped["work"]["objective_available"] = False
     return scoped
 
 
-def _live_router(router: str, ctx: Any) -> Dict[str, Any]:
-    """The published router and its publication, admitted now as a tool dispatch is."""
-    from ouroboros.extension_loader import is_extension_live
+def model_router_publication(router: str) -> Optional[Dict[str, Any]]:
+    """Capture the router and its declared permissions without reading work sources or admitting dispatch."""
     from ouroboros.extension_registry_state import _extensions, _lock, _model_routers, _unloading
 
     with _lock:
         spec = _model_routers.get(str(router or ""))
         bundle = _extensions.get(spec["skill"]) if spec is not None else None
-        if spec is None or bundle is None or spec["skill"] in _unloading:
-            raise HostCallError("not_found", f"no published model router {router!r}")
+        if spec is None or bundle is None or spec["skill"] in _unloading or not bundle.generation_digest:
+            return None
         loaded = bundle.loaded_skill  # the folder it loaded from, as a published tool names it (skills_repo_path)
-        spec = {**spec, "installation": bundle.installation, "runtime_identity": bundle.runtime_identity,
+        return {**spec, "extension_generation": bundle.generation_digest,
+                "installation": bundle.installation, "runtime_identity": bundle.runtime_identity,
                 "permissions": frozenset(bundle.api_instances[0]._permissions) if bundle.api_instances else frozenset(),
                 "skills_repo_path": spec.get("skills_repo_path") or (str(loaded.skill_dir.parent) if loaded else "")}
-    meta = getattr(ctx, "task_metadata", None)
-    root = (meta.get("budget_drive_root") if isinstance(meta, Mapping) else None) or getattr(ctx, "drive_root", None)
-    if root is None or not is_extension_live(spec["skill"], root, repo_path=spec["skills_repo_path"] or None):
-        raise HostCallError("not_permitted", f"extension {spec['skill']!r} may not dispatch now")
-    return spec
 
 
 def _stopped(binding: Dict[str, Any]) -> bool:
@@ -732,11 +771,10 @@ def _run_router_child(spec: Dict[str, Any], request: Dict[str, Any], binding: Di
         _run_child,
         _skill_for_dispatch,
     )
+    from ouroboros.owner_pause import _member_coordinates
 
     ctx = binding["source"]
-    meta = getattr(ctx, "task_metadata", None)
-    root = pathlib.Path((meta.get("budget_drive_root") if isinstance(meta, Mapping) else None)
-                        or getattr(ctx, "drive_root", None) or ".").resolve(strict=False)
+    root = pathlib.Path(_member_coordinates(ctx)[0]).resolve(strict=False)
     repo_dir = pathlib.Path(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None) or ".")
     skills_repo = pathlib.Path(str(spec.get("skills_repo_path") or repo_dir))
     installation = str(spec.get("installation") or "")
@@ -813,7 +851,7 @@ def router_call_bound() -> bool:
     if _ROUTER_CALL.get() is not None:
         return True
     channel = _child_channel
-    return channel is not None and channel.mode == "router" and channel.active
+    return channel is not None and channel.mode == "router" and channel.active.is_set()
 
 
 def _router_stop_answer(skill: str) -> Dict[str, str]:
@@ -855,7 +893,7 @@ class _ChildHostCalls:
         os.dup2(null, sys.stdin.fileno())
         os.close(null)
         self.mode = mode
-        self.active = False
+        self.active = threading.Event()
         self.lock = threading.Lock()
 
     def call(self, op: str, args: Any) -> Any:
@@ -864,7 +902,7 @@ class _ChildHostCalls:
         _encoded(args, f"the {op} arguments")
         body = _encoded({"op": op, "args": args}, "the host call")
         with self.lock:
-            if not self.active:
+            if not self.active.is_set():
                 raise HostCallError("unbound", "no tool or router call of this skill runs now")
             try:
                 _write_frame(self.output, b"Q", body)
@@ -888,18 +926,15 @@ def install_child_host_calls(mode: str) -> None:
 
 @contextlib.contextmanager
 def child_host_calls_open() -> Iterator[None]:
-    """This child's host calls during its one tool or router call: never during ``register`` or unload. A host call
-    in flight when the call ends finishes before they close."""
+    """Admit new frames only while the handler runs; closing admission never waits on an in-flight reply."""
     channel = _child_channel
     if channel is not None:
-        with channel.lock:
-            channel.active = True
+        channel.active.set()
     try:
         yield
     finally:
         if channel is not None:
-            with channel.lock:
-                channel.active = False
+            channel.active.clear()
 
 
 def serve_child_host_calls(stdout: Any, stdin: Any, overflow: Dict[str, bool], deadline: float, *, skill: str,
@@ -940,6 +975,7 @@ def serve_child_host_calls(stdout: Any, stdin: Any, overflow: Dict[str, bool], d
 
 __all__ = [
     "HOST_CALL_PERMISSIONS", "child_host_calls_open", "dispatch_model_router", "host_call",
-    "install_child_host_calls", "model_routers", "model_routing_catalog", "model_tools", "registered_routers", "router_call_bound",
+    "install_child_host_calls", "model_router_publication", "model_routers", "model_routing_catalog", "model_tools",
+    "registered_routers", "router_call_bound",
     "router_descriptor", "router_stop_state", "run_child_router", "serve_child_host_calls", "serve_host_call",
 ]

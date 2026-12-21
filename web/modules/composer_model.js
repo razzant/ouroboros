@@ -49,7 +49,7 @@ import { computerMarkHtml, computersOf, connected, engineOf } from './computers.
 import { apiRouteParts } from './harness_presentation.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import {
-    MAIN_CHOICE, RULES_CHOICE, describeRoute, normalizeChoice, normalizeRoute, routeSource, sameRoute, sourceUnlisted,
+    MAIN_CHOICE, RULES_CHOICE, catalogLocalRoute, describeRoute, normalizeChoice, normalizeRoute, routeSource, sameRoute, sourceUnlisted,
 } from './chat_model_routes.js';
 
 /** Whether two saved choices are one: both follow Main, both are the rules over one ordinary choice, or both name the
@@ -163,7 +163,7 @@ export function createModelControl({
     // the lane: a subscription's id with its Local box is a pair no choice or Pin can save. Null until the catalog lists
     // that model. Pressing it pins it as the room's or Main chat's own model (`pick`).
     const pickable = (route) => (follows() && lane(state.choice)?.use_local
-        ? store.index()?.rows.find((entry) => entry.lane === 'local')?.route || null : route);
+        ? catalogLocalRoute(store.index()) : route);
     const sameModel = (one, other) => sameChoice(one, other) || sameRoute(lane(one), lane(other));
     // A confirmed pick of Rules is a distinct way to start, even if the last state read knew only its fallback.
     const sameStart = (choice, before) => (choice.kind === 'rules' ? sameChoice(choice, before) : sameModel(choice, before));
@@ -329,7 +329,6 @@ export function createModelControl({
     function rulesTiers() {
         const each = (state.routing?.policy?.options || []).map((option) => tiersOf(normalizeRoute(option), ''));
         const supportOf = (tier) => {
-            if (tier === 'ultrafast') return 'unlisted';
             const said = new Set(each.map((one) => one.supportOf(tier)));
             return said.size === 1 ? [...said][0] : said.has('listed') || said.has('some') ? 'some' : 'unknown';
         };
@@ -339,8 +338,14 @@ export function createModelControl({
             explain: (tier) => [tierExplanation(tier, { support: 'listed' }),
                 tier && tier !== 'standard' && supportOf(tier) !== 'listed' ? partly : ''].filter(Boolean).join(' ') };
     }
-    const tierView = () => ({ choice: state.tier, copied: state.tierCopied, resolved: resolved(),
-        busy: Boolean(state.tierSaving), scope: scopeWords(), ...(ruled() ? rulesTiers() : tiersOf(shown())) });
+    const tierView = () => {
+        const view = ruled() ? rulesTiers() : tiersOf(shown());
+        return { choice: state.tier, copied: state.tierCopied, resolved: resolved(), busy: Boolean(state.tierSaving),
+            scope: scopeWords(), ...view, ...(state.choice.kind === 'rules' && {
+                supportOf: (tier) => tier === 'ultrafast' ? 'unlisted' : view.supportOf(tier),
+                carries: (tier) => tier !== 'ultrafast' && view.carries(tier),
+            }) };
+    };
     // The Main chat's Ultrafast asks first: for the route the sheet shows, with what the tier follows there, what
     // that route says of it and what it is listed at where that is told. The answer is what was asked about, by
     // name: the model, its locality, the subscription profile its new work is pinned to ('' on Auto and where a
@@ -420,6 +425,10 @@ export function createModelControl({
                     state.tier = String(reply.processing_choice || '');
                     state.tierCopied = Boolean(reply.processing_choice_copied);
                 }
+                if (state.choice.kind === 'rules') {
+                    if (state.tier === 'ultrafast') state.tier = '';
+                    state.withheld = false;
+                }
                 state.lastOk = true;
                 // Back on the model it was, the room is as it was: the next message is an ordinary one again.
                 const { baseline } = pending;
@@ -489,6 +498,7 @@ export function createModelControl({
     /** The room's own tier ('' = Default) for its new work. It moves nothing else and arms no new work. */
     function chooseTier(tier) {
         if (state.tierSaving || state.destroyed) return state.tierSaving;
+        if (tier === 'ultrafast' && state.choice.kind === 'rules') return Promise.resolve(false);
         const say = modalNotice(sheet?.el, showToast);  // named at the press: the sheet it was pressed in, never a later one
         if (serverOlder(say)) return Promise.resolve(false);
         let settle = () => {};
@@ -625,8 +635,9 @@ export function createModelControl({
                 if (typeof room?.name === 'string') state.name = room.name;
                 if (room && !state.tierSaving) {
                     state.tier = String(room.processing_choice || '');
+                    if (state.choice.kind === 'rules' && state.tier === 'ultrafast') state.tier = '';
                     state.tierCopied = Boolean(room.processing_choice_copied);
-                    state.withheld = !projectId && room.processing_withheld === 'ultrafast';
+                    state.withheld = !projectId && state.choice.kind !== 'rules' && room.processing_withheld === 'ultrafast';
                 }
             }
             render();
