@@ -14,6 +14,7 @@ import pytest
 
 from ouroboros import provider_models
 from ouroboros.llm import LLMClient
+from tests._openrouter_wire import WireResponse, chunk, completion, isolated as isolated, payload, rows, run_driver, sse
 from ouroboros.provider_models import (
     DIRECT_PROVIDER_DEFAULTS,
     DIRECT_PROVIDER_REVIEW_ROLES,
@@ -202,6 +203,79 @@ class TestEffortCarriage:
         kwargs, note = _build(target, "medium")
         assert kwargs["reasoning_effort"] == "medium"
         assert note is None
+
+
+@pytest.mark.parametrize(('finish', 'mode'), [
+    ('network_error', 'stream'), ('sensitive', 'json'), ('model_context_window_exceeded', 'async'),
+    ('network_error', 'late'), ('network_error', 'json_async'), ('tool_calls', 'stream'),
+    ('tool_calls', 'json'), ('network_error', 'compatible'), ('network_error', 'json_tokens'),
+    ('network_error', 'stream_tokens'),
+])
+def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, mode):
+    """Synthetic Chat replies. Even the whole first call must not start on an interrupted batch."""
+    from types import SimpleNamespace
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from ouroboros.tools.registry import ToolEntry, ToolRegistry
+    from ouroboros.tool_capabilities import load_tool_call_arguments
+
+    route = _zai_target('glm-5.4')
+    if mode == 'compatible':
+        route.update(provider='openai-compatible', base_url='https://provider.invalid/v1')
+    schema = {'type': 'function', 'function': {'name': 'capture', 'parameters': {
+        'type': 'object', 'properties': {'value': {'type': 'string'}}}}}
+    observed, sent = [], []
+    registry = ToolRegistry(repo_dir=isolated, drive_root=isolated)
+
+    def capture(_ctx, value=None):
+        observed.append(value)
+        return 'recorded'
+
+    registry.register(ToolEntry(name='capture', schema=schema, handler=capture))
+    monkeypatch.setattr('ouroboros.safety.check_safety', lambda *_a, **_kw: (True, ''))
+    calls = [{'id': str(i), 'type': 'function', 'function': {'name': 'capture', 'arguments': arg}}
+             for i, arg in enumerate(['{"value":"first"}', ''])]
+    streamed = not mode.startswith('json')
+    usage = completion()['usage']
+    if mode.endswith('_tokens'):
+        usage.pop('cost')
+
+    def send(**kwargs):
+        sent.append(kwargs)
+        if not streamed:
+            data = completion(usage=usage, choices=[{'index': 0, 'finish_reason': finish,
+                                        'message': {'role': 'assistant', 'tool_calls': calls}}])
+            return SimpleNamespace(model_dump=lambda: data)
+        first = {**calls[0], 'index': 0, 'function': {'name': 'capture', 'arguments': '{"value":'}}
+        return WireResponse(sse(
+            chunk({'tool_calls': [first, dict(calls[1], index=1)]}),
+            chunk({'tool_calls': [{'index': 0, 'function': {'arguments': '"first"}'}}]}),
+            *([chunk(finish='tool_calls')] if mode == 'late' else []), chunk(finish=finish),
+            {'choices': [], 'usage': usage}))
+
+    def dispatch():
+        reply = run_driver(send, payload(model='glm-5.4', tools=[schema], stream=streamed), route,
+                           asynchronous=mode.endswith('async'))
+        for call in reply.model_dump()['choices'][0]['message']['tool_calls']:
+            fn = call['function']
+            result = registry.execute_result(fn['name'], load_tool_call_arguments(fn['arguments']))
+            assert result.status == 'ok', result.text
+        assert observed == ['first', None]
+
+    if finish == 'tool_calls' or mode == 'compatible':
+        dispatch()
+    else:
+        with pytest.raises(RuntimeError, match=finish) as caught:
+            dispatch()
+        assert not observed and not classify_llm_exception(caught.value).retry_same_request
+    assert len(sent) == 1
+    row, = rows(isolated)
+    assert (row['state'], row['cost_usd'], row['cost_final']) == ('settled', usage.get('cost'), 'cost' in usage)
+    assert (row['prompt_tokens'], row['completion_tokens']) == (10, 2)
+    if not observed:
+        failure = row['physical_failure']
+        assert failure['stream_rejected'] is streamed
+        assert failure['stage'] == ('raised_exception' if streamed else 'response_body_error')
+        assert failure['evidence_ref'] and caught.value.physical_attempt_capture.state == 'settled'
 
 
 class TestSingleProviderIndependence:

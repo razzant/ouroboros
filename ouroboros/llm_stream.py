@@ -1,20 +1,11 @@
 """Wire assembly for completed Chat Completions, Responses and native Messages SSE replies.
 
-Doctrine: strict about completeness, tolerant about form. Terminal framing, a
-finish reason on every choice and structurally complete tool calls are the only
-hard requirements; identity, index and shape irregularities are forgiven
-first-wins/skip, and every forgiven fact is disclosed in the stream receipt as
-``anomalies``; a choice's output-limit finish stated after its kept first one also
-stays there as a typed fact (``later_output_limits``), for call admission alone.
-A Chat call-name fragment equal to the name so far is not appended (``a,a`` reads
-``a``), a different one is, each disclosed; other deltas stay intact.
-``tools/search.py`` (the Responses SSE consumer behind
-``web_search``) is the house precedent: it ignores unknown events, settles only
-on ``response.completed`` and never retries on form. Form forgiveness is the Chat
-assembler's doctrine; the native Messages assembler forgives only post-terminal
-shapes and still reports a malformed mid-stream frame as an unknown outcome — a
-deliberate boundary (Anthropic's SSE is stable; no recorded case exists), not an
-oversight.
+Chat requires terminal framing, finished choices and structurally complete calls.
+It counts forgiven irregularities and records the first few as anomalies (first identity
+wins, repeated call names do not append). Separate typed ``later_output_limits``
+govern call admission alone. A direct Z.ai interruption invalidates the batch even
+after a tool finish. Native Messages only forgives post-terminal shapes: its SSE is
+stable, with no known need to skip malformed mid-stream frames. Those stay unknown.
 
 Consumption belongs inside the physical send closure. Only protocol-complete
 assemblies leave it as responses; partial bytes stay in private observability
@@ -131,6 +122,10 @@ class ProviderStreamError(IncompleteProviderStream):
         return (STREAM_403_WORDS.get(self.stream_403_display_kind, STREAM_403_TIMEOUT_WORDS)
                 if self.numeric_stream_403 else "")
 
+
+# Direct Z.ai Chat, https://docs.z.ai/api-reference/llm/chat-completion (docs, 2026-12-21).
+# Recheck on protocol changes: a missing failure can release partial calls; unrelated labels keep their meaning.
+ZAI_INTERRUPTED_FINISHES = frozenset({"network_error", "sensitive", "model_context_window_exceeded"})
 
 # The usage key under which the Chat adapter states its selected choice's label from the receipt's
 # ``later_output_limits``: a plain string, host-owned like ``response_finish_reason``, which it never replaces.
@@ -302,9 +297,7 @@ def _tool_call_problem(call: Any) -> str:
     if not isinstance(payload, dict) or not isinstance(payload.get("name"), str) or not payload["name"]:
         return f"{kind}.name missing"
     field = "arguments" if kind == "function" else "input"
-    if not isinstance(payload.get(field), str):
-        return f"{kind}.{field} is not text"
-    return ""
+    return "" if isinstance(payload.get(field), str) else f"{kind}.{field} is not text"
 
 
 class _Accumulator:
@@ -336,6 +329,7 @@ class ChatAccumulator(_Accumulator):
         self.report_keys = (*common, "meta", "is_byok") if provider == "aimlapi" else common
         self.choices: dict[int, dict] = {}
         self.expected_choices = expected_choices
+        self.interrupted_finishes: dict[int, str] = {}
         self.on_generation_id = on_generation_id
         self.later_output_limits: dict[int, str] = {}  # choice index -> an output limit stated after its kept finish
         self.token_receipt = ChatUsageReceipt(attempt_id, provider)
@@ -426,6 +420,9 @@ class ChatAccumulator(_Accumulator):
         elif logprobs is not None:
             self._note(f"choice {index}: logprobs is {type(logprobs).__name__}, not an object; skipped")
         finish = update.get("finish_reason")
+        if (self.token_receipt.tiers.provider == "zai" and isinstance(finish, str)
+                and finish.strip().lower() in ZAI_INTERRUPTED_FINISHES):
+            self.interrupted_finishes.setdefault(index, finish.strip().lower())  # Drain through usage first.
         if finish is not None:
             if not isinstance(finish, str) or not finish:
                 self._note(f"choice {index}: finish_reason {finish!r} is not a non-empty string; ignored")
@@ -465,6 +462,8 @@ class ChatAccumulator(_Accumulator):
                 self._reject(f"{path}: no finish_reason after the terminal frame")
             message = choice["message"]
             calls = message.get("tool_calls")
+            if (calls or message.get("function_call")) and (failure := self.interrupted_finishes.get(choice["index"])):
+                self._reject(f"{path}: interrupted tool batch ({failure})")
             if calls is not None and not isinstance(calls, list):
                 self._reject(f"{path}: tool_calls is {type(calls).__name__}, not a list")
             for position, call in enumerate(calls or []):

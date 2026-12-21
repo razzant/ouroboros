@@ -22,8 +22,8 @@ from functools import partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
-    _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error, refusal_body_conflicts,
-    refusal_failure_payload, stamp_physical_timing,
+    _first_chat_choice, _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error,
+    refusal_body_conflicts, refusal_failure_payload, stamp_physical_timing,
 )
 from ouroboros.llm_ollama import limit_compatible_send
 from ouroboros.local_role_order import (
@@ -52,7 +52,7 @@ from ouroboros.llm_attempt import (
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.pricing import openrouter_has_conditional_media
 from ouroboros.pricing_catalog import pin_tariff
-from ouroboros.llm_stream import ProviderStreamError, consume_stream, consume_stream_async
+from ouroboros.llm_stream import ZAI_INTERRUPTED_FINISHES, ProviderStreamError, consume_stream, consume_stream_async
 from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.qwencloud import mark_qwencloud_attempt
@@ -133,10 +133,16 @@ def _response_body_error(client: Any, response: Any, *, for_retry: bool = False)
         return None
 
 
-def _check_received_tier_error(client, response, request, target, candidate, *, account_received: bool = False):
+def _check_received_error(client, response, request, target, candidate, *, account_received: bool = False):
     """Adapt a returned body error to the same physical failure as an SDK exception. Only an uncontradicted refusal
     proves no work. A contradicted one stays a failure on a chat send; a search leg (``account_received``) keeps it
     as the reply it received, so its own attempt row and its one usage event carry what that reply reported."""
+    if request.provider == "zai" and not candidate.get("stream"):  # JSON twin of ChatAccumulator.result
+        choice = _first_chat_choice(body) if isinstance(body := _plain(response), dict) else {}
+        message, finish = choice.get("message"), str(choice.get("finish_reason") or "").strip().lower()
+        if finish in ZAI_INTERRUPTED_FINISHES and isinstance(message, dict) and (
+                message.get("tool_calls") or message.get("function_call")):
+            raise body_refusal(response, {"message": f"Interrupted tool batch ({finish})", "status_code": 200})
     if request.submitted_processing_mode not in {"priority", "flex", "fast", "ultrafast"}:
         return
     body = _plain(response)
@@ -594,8 +600,7 @@ class _RecoveryLadderMixin:
                     if refusal is error:
                         raise
                     raise refusal from error
-                _check_received_tier_error(self, response, request, target, candidate,
-                                           account_received=search_server_tool)
+                _check_received_error(self, response, request, target, candidate, account_received=search_server_tool)
                 return response
 
             try:
@@ -824,7 +829,7 @@ class _RecoveryLadderMixin:
                     if refusal is error:
                         raise
                     raise refusal from error
-                _check_received_tier_error(self, response, request, target, candidate)
+                _check_received_error(self, response, request, target, candidate)
                 return response
 
             try:
