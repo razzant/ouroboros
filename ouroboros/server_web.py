@@ -5,7 +5,8 @@
 bundle. Missing optional pages fall back whole-page: the builtin wizard's graph
 under ``/onboarding/static`` and the optional author kit always remain builtin.
 Empty selects builtin, ``none`` serves no main interface, and a trusted directory
-is published as-is. ``ServedUI.apply`` pins the choice once per server generation.
+is published as-is. ``ServedUI.apply`` pins the choice once per server generation,
+together with the public interface configuration that ``GET /api/ui/config`` answers.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import stat
 import threading
 import zlib
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, quote
 
@@ -37,6 +39,8 @@ from starlette.staticfiles import NotModifiedResponse, StaticFiles
 log = logging.getLogger(__name__)
 
 UI_DIR_SETTING = "OUROBOROS_UI_DIR"
+# Launch variables a hosted interface reads through ``GET /api/ui/config``; no stored setting carries this prefix.
+UI_PUBLIC_PREFIX = "OUROBOROS_UI_PUBLIC_"
 # Response-only ownership marker of the builtin index (never written into web/index.html):
 # a page carrying it was served by the core itself and follows that core's served-UI facts.
 UI_OWNER_MARKER = '<meta name="ouroboros-ui-owner" content="core">'
@@ -566,12 +570,32 @@ def select_ui(value: Any, builtin_dir: pathlib.Path, *, protected: tuple[pathlib
     return UiSelection("directory", root)
 
 
+def public_ui_config(environ: Mapping[str, str]) -> dict[str, str]:
+    """``{NAME: value}`` for each ``OUROBOROS_UI_PUBLIC_<NAME>`` variable of ``environ``.
+
+    The exact prefix is removed once; the rest of the name and the whole value stay as given,
+    empty values included, and the bare prefix names nothing. Every user of the interface reads
+    the result, so a secret never belongs there."""
+    cut = len(UI_PUBLIC_PREFIX)
+    return {name[cut:]: value for name, value in environ.items() if name.startswith(UI_PUBLIC_PREFIX) and name[cut:]}
+
+
+def _public_config_snapshot(environ: Mapping[str, str] | None) -> Mapping[str, str]:
+    """One generation's ``public_ui_config``, read once from ``environ`` (the process environment by default)."""
+    from ouroboros.settings_integrity import SETTINGS_ENV_LOCK
+
+    with SETTINGS_ENV_LOCK:  # one consistent copy, never one torn by a settings projection
+        source = dict(os.environ if environ is None else environ)
+    return MappingProxyType(public_ui_config(source))
+
+
 class _Generation(NamedTuple):
     selection: UiSelection
     static: Any  # the ASGI app serving /static, None without a main interface
     auth_static: Any = None  # the selected directory's intentionally public auth/ bundle
     drive_root: Any = None  # whose installation identity names the appearance scope
     profile_scope: str = ""  # this generation's frozen data-profile scope (_generation_profile_scope)
+    public_config: Mapping[str, str] = MappingProxyType({})  # read-only; never in ``selection.state()`` or a log
 
 
 class ServedUI:
@@ -602,6 +626,10 @@ class ServedUI:
     def serving_profile_scope(self) -> str:
         """This serving generation's frozen data-profile scope; ``""`` only before ``apply`` on a rootless app."""
         return self._current.profile_scope
+
+    def public_config(self) -> dict[str, str]:
+        """A copy of this generation's public interface configuration; empty before ``apply``."""
+        return dict(self._current.public_config)
 
     def appearance_meta(self, headers: Mapping[str, str]) -> str:
         """The appearance scope's meta for a builtin entry page (``/``, ``/onboarding``, the network login form), else ``""``.
@@ -641,14 +669,18 @@ class ServedUI:
             Mount(main, app=self.static, name="static"),
         ]
 
-    def apply(self, app: Any, settings: Mapping[str, Any]) -> UiSelection:
-        """Apply this generation's saved or environment choice and attach it to ``app.state``."""
+    def apply(self, app: Any, settings: Mapping[str, Any], *, environ: Mapping[str, str] | None = None) -> UiSelection:
+        """Apply this generation's saved or environment choice and attach it to ``app.state``.
+
+        The public interface configuration is read here as well, once and whatever the selection:
+        from ``environ``, by default the process environment after the settings projection."""
         from ouroboros.config import SETTINGS_PATH
         from ouroboros.server_process import record_applied_restart_settings
 
         requested = str(settings.get(UI_DIR_SETTING) or "")
         drive_root = getattr(getattr(app, "state", None), "drive_root", None)
         profile_scope = _generation_profile_scope(drive_root)  # once per generation, at admission
+        public_config = _public_config_snapshot(environ)
         try:
             owned = (drive_root, self.repo_dir, pathlib.Path(SETTINGS_PATH).parent)  # data, source, credentials
             protected = tuple(pathlib.Path(p).resolve() for p in owned if p)
@@ -665,7 +697,7 @@ class ServedUI:
                                     f"{UI_DIR_SETTING} {requested!r} was not applied: {type(exc).__name__}: {exc}")
             static = self._builtin_main
             auth_static = None
-        self._current = _Generation(selection, static, auth_static, drive_root, profile_scope)
+        self._current = _Generation(selection, static, auth_static, drive_root, profile_scope, public_config)
         app.state.served_ui = self
         record_applied_restart_settings({UI_DIR_SETTING: requested})
         if selection.error:
@@ -719,3 +751,15 @@ class ServedUI:
         if app is None:
             app = PlainTextResponse("Not Found", status_code=404)
         await app(scope, receive, send)
+
+
+async def api_ui_config(request) -> Response:
+    """``GET /api/ui/config``: the snapshot ``ServedUI.apply`` took (``UiPublicConfigResponse``), ``{}`` before one.
+
+    The request selects nothing, its query included, and nothing is written. The standard serializer
+    escapes every non-ASCII character, so a host's name or value that is not valid Unicode (a lone
+    surrogate) arrives exactly instead of failing the answer."""
+    served_ui = getattr(getattr(getattr(request, "app", None), "state", None), "served_ui", None)
+    values = served_ui.public_config() if served_ui is not None else {}
+    return Response(json.dumps(values, ensure_ascii=True, separators=(",", ":")).encode("ascii"),
+                    media_type="application/json", headers=_NO_STORE)

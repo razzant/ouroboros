@@ -57,7 +57,9 @@ _CUSTODY_SWEEP_LOCK = threading.Lock()
 _RECONCILE_SWEEP_LOCK = threading.Lock()
 _SCHEDULE_SWEEP_LOCK = threading.Lock()
 _CENSUS_SWEEP_LOCK = threading.Lock()  # the subscription census duty (``subscription_census.dispatch``)
-CUSTODY_SWEEP_SEC = 600  # the custody block's cadence (stamped at dispatch)
+_COPY_RETIREMENT_LOCKS = {"copy-retirement": threading.Lock(), "review-copy-retirement": threading.Lock()}  # by duty name
+_LAST_COPY_RETIREMENT = dict.fromkeys(_COPY_RETIREMENT_LOCKS, 0.0)  # each finished-copy pass's last dispatch
+CUSTODY_SWEEP_SEC = 600  # the custody block's and each finished-copy pass's cadence (each stamped at dispatch)
 RECONCILE_SWEEP_SEC = 300  # the reconcile block's cadence (stamped when its pass ends, issue #1230)
 
 
@@ -235,6 +237,13 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
         elif step == "wal_checkpoint_look":  # the lane's own look reads the WAL logs' backlog (store_checkpoint)
             from ouroboros.maintenance import child
             child.request(lane="checkpoint")
+        elif step == "copy-retirement":  # in order; last, the engine's own pass as a row for the mind's fact
+            for retire in (lambda: _prune_worktrees(stop_event), lambda: _prune_delegated_snapshots(stop_event),
+                           _prune_engine_runtimes, lambda: _release_finished_scratch(stop_event), _record_engine_pass):
+                if not _stop_requested(stop_event):
+                    retire()
+        elif step == "review-copy-retirement":  # ended tasks' review copies, a crashed process's orphans
+            _prune_review_checkouts(stop_event=stop_event)
         else:
             raise ValueError(f"unknown terminal duty: {step}")
         _step_recovered(step)
@@ -344,12 +353,12 @@ def _periodic_supervisor_maintenance(
     held-Continue re-check while a pending Continue waits under its writer hold and the archive
     recovery while a queued row's archive read is owed, and owes the
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
-    the custody block (reaping, delegated runs, the engine's route-health facts, then the working copies'
-    retirers); every 300 s the reconcile
-    block (zombie heal, the age-only retirers, drive settlement, then the maintenance dispatcher). The first
-    two stamp here before handing off; the reconcile pass stamps when it ENDS (issue #1230). A due cadence
+    the custody block (reaping, delegated runs, the engine's route-health facts) and, each on its own stamp and
+    latch, the working copies' retirers and the review copies' retirer; every 300 s the reconcile
+    block (zombie heal, the age-only retirers, drive settlement, then the maintenance dispatcher). The 20 s and
+    600 s cadences stamp here before handing off; the reconcile pass stamps when it ENDS (issue #1230). A due cadence
     whose latch is still held journals the duty's stall once, with its thread's stack (``_duty_busy``).
-    ``stop_event`` is the loop's per-generation token: both long passes stop mutating
+    ``stop_event`` is the loop's per-generation token: the long passes stop mutating
     once it closes. History-sized work is the maintenance child's (``ouroboros/maintenance.py``):
     a process's first tick, or a job scheduled since (``owed``), reserves its slot here. Last, the
     display projections the loop's event context ``ctx`` marked, and the stall rows this tick queued,
@@ -425,6 +434,16 @@ def _periodic_supervisor_maintenance(
                                       (stop_event, latch))
         else:
             _duty_busy(latch, CUSTODY_SWEEP_SEC)
+    # Finished copies leave on their own stamps and latches, never behind the custody pass's delegated reconcile, nor
+    # helper copies behind review copies: each retirer reads custody fresh for what it judges and keeps what it cannot
+    # prove, so a run the reconcile has not settled, or a start it has not bound, holds its copy until a later pass.
+    for name, latch in _COPY_RETIREMENT_LOCKS.items():
+        if now - _LAST_COPY_RETIREMENT[name] > CUSTODY_SWEEP_SEC:
+            if latch.acquire(blocking=False):
+                _LAST_COPY_RETIREMENT[name] = now
+                _start_maintenance_thread(latch, name, _run_terminal_duty, (pathlib.Path(DATA_DIR), name, latch, stop_event))
+            else:
+                _duty_busy(latch, CUSTODY_SWEEP_SEC)
     latch = _RECONCILE_SWEEP_LOCK
     if now - last_review_reconcile[0] > RECONCILE_SWEEP_SEC:
         if not latch.acquire(blocking=False):
@@ -521,16 +540,6 @@ def _run_periodic_custody_sweep(stop_event: Any = None, latch: Any = None) -> No
                     _step_recovered(step)
             except Exception:
                 _step_failed(step, "Periodic custody step %s failed")
-        # The working copies', old engine programs' and finished tasks' scratch retirers, after the delegated
-        # runs above settled: a server up for weeks retires them too (each keeps what a task, custody, review
-        # or daemon holds).
-        for prune in (_prune_worktrees, _prune_delegated_snapshots, _prune_engine_runtimes, _release_finished_scratch):
-            if not _stop_requested(stop_event):
-                prune()
-        if not _stop_requested(stop_event):
-            _prune_review_checkouts(stop_event=stop_event)  # ended tasks' copies, a crashed process's orphans
-        if not _stop_requested(stop_event):
-            _record_engine_pass()  # the engine's own last pass, kept as a row for the mind's fact (no call per turn)
     finally:
         (latch or _CUSTODY_SWEEP_LOCK).release()
 
@@ -858,27 +867,28 @@ def _retirer_threw(job: str, message: str, error: BaseException) -> None:
     maintenance_jobs.record_threw(DATA_DIR, job, error)
 
 
-def _prune_worktrees() -> None:
-    """Subagent working copies past the GC retention, on the custody pass: a plain copy goes only
+def _prune_worktrees(stop_event: Any = None) -> None:
+    """Subagent working copies past the GC retention, on the copy-retirement pass: a plain copy goes only
     when the supervisor's settlement probe proves its task not live (unknown keeps it); every copy kept
-    is a typed hold (the pass's own reason per copy)."""
+    is a typed hold (the pass's own reason per copy). A generation closed (``stop_event``) ends it between copies."""
     try:
         from ouroboros import maintenance_jobs, subagent_worktrees
         from supervisor.queue import task_settlement_liveness
 
         reasons: Dict[str, str] = {}
-        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons, stop=_stop_requested)
+        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons,
+                                                  stop=lambda: _stop_requested(stop_event))
         holds = maintenance_jobs.Holds()
         for path, reason in sorted(reasons.items()):
             holds.note(reason, path)
-        maintenance_jobs.record_pass(DATA_DIR, "copy_retirement", {**maintenance_jobs.pass_report(report["removed"], holds),
-                                                                   "kept": report["kept"]}, event="subagent_worktree_prune")
+        maintenance_jobs.record_pass(DATA_DIR, "copy_retirement", {**maintenance_jobs.pass_report(report.pop("removed"), holds),
+                                                                   **report}, event="subagent_worktree_prune")  # kept; partial or rested
     except Exception as exc:
         _retirer_threw("copy_retirement", "Subagent worktree prune failed", exc)
 
 
 def _prune_engine_runtimes() -> None:
-    """Engine program copies in ``state/cx`` neither pinned nor serving (owner Q6 = A), on the custody pass."""
+    """Engine program copies in ``state/cx`` neither pinned nor serving (owner Q6 = A), on the copy-retirement pass."""
     try:
         from ouroboros import maintenance_jobs
         from ouroboros.claudexor_runtime_retention import prune_unpinned_runtimes
@@ -888,16 +898,16 @@ def _prune_engine_runtimes() -> None:
         _retirer_threw("engine_runtime_prune", "Engine runtime prune failed", exc)
 
 
-def _release_finished_scratch() -> None:
-    """Session scratch of tasks proven over goes to the custody trash on this pass, not with the drive
+def _release_finished_scratch(stop_event: Any = None) -> None:
+    """Session scratch of tasks proven over goes to the custody trash on the copy-retirement pass, not with the drive
     a retention term later (#2586); the maintenance child deletes it. Unknown liveness keeps it."""
     try:
         from ouroboros import maintenance_jobs
         from ouroboros.workspace_preflight import release_finished_scratch
         from supervisor.queue import task_settlement_liveness
 
-        maintenance_jobs.record_pass(DATA_DIR, "session_scratch_release",
-                                     release_finished_scratch(DATA_DIR, task_settlement_liveness), event="session_scratch_release")
+        report = release_finished_scratch(DATA_DIR, task_settlement_liveness, stop=lambda: _stop_requested(stop_event))
+        maintenance_jobs.record_pass(DATA_DIR, "session_scratch_release", report, event="session_scratch_release")
     except Exception as exc:
         _retirer_threw("session_scratch_release", "Session scratch release failed", exc)
 
@@ -945,7 +955,7 @@ def _memory_journal_sizes(root: pathlib.Path) -> Dict[str, Any]:
 def _startup_prune_sweeps(*, preserve_task_sources=False, recovery_report=None, saved_queue_gap=""):
     """Boot's housekeeping: note whether recovery left a gap and what it left unresolved, reap the fallback
     scripts (only before intake, when none can be live) and observe the memory journals' sizes once per generation.
-    History-sized retirers run in the maintenance child; queue-owned copies stay on the custody pass."""
+    History-sized retirers run in the maintenance child; queue-owned copies stay on the server's own retirement passes."""
     if saved_queue_gap:
         report = recovery_report or {}
         recovery_report = {**report, "errors": [f"Saved queue set aside: {saved_queue_gap}", *report.get("errors", [])]}
@@ -1095,12 +1105,12 @@ def _startup_custody_sweep() -> None:
         log.debug("Boot replay of pending terminal deliveries failed", exc_info=True)
 
 
-def _prune_delegated_snapshots() -> None:
+def _prune_delegated_snapshots(stop_event: Any = None) -> None:
     """C1 delegated execution snapshots: GC cross-checked against custody. A snapshot
     stays while its run is open/undisposed OR a pending invocation names it. Closed
     snapshots go only once their owning task is proven terminal and not live (including
     lineage processes); a provisional snapshot can precede the start request. Custody
-    is re-read before each removal. Fail-soft like every step in the custody pass.
+    is re-read before each removal. Fail-soft like every step of the copy-retirement pass.
 
     FAIL-CLOSED on an unreadable custody log (CR1-1): the keep-set replays the
     custody rows and ``_iter_rows`` swallows its own OSError, so an unreadable log
@@ -1132,24 +1142,15 @@ def _prune_delegated_snapshots() -> None:
                     "protected by the skip itself.")
             return
         snapshot_report = _snap_worktrees.prune_execution_snapshots(
-            _delegate_custody.open_snapshot_ids(DATA_DIR))
+            _delegate_custody.open_snapshot_ids(DATA_DIR), stop=lambda: _stop_requested(stop_event))
         from ouroboros.copy_environments import prune_environments
         from supervisor.queue import task_settlement_liveness
 
-        environments = prune_environments(DATA_DIR, task_settlement_liveness)
-        if environments["removed"] or environments["errors"]:
-            append_jsonl(DATA_DIR / "logs" / "events.jsonl", {
-                "ts": utc_now_iso(), "type": "copy_environment_prune", "report": environments})
-        if snapshot_report.get("removed"):
-            append_jsonl(DATA_DIR / "logs" / "events.jsonl", {
-                "ts": utc_now_iso(),
-                "type": "delegated_snapshot_prune",
-                "report": snapshot_report,
-            })
+        _prune_event("copy_environment_prune", ("removed", "errors"), report=prune_environments(
+            DATA_DIR, task_settlement_liveness, stop=lambda: _stop_requested(stop_event)))
+        _prune_event("delegated_snapshot_prune", ("removed",), report=snapshot_report)
     except Exception:
         log.debug("Delegated execution snapshot prune failed", exc_info=True)
-
-
 
 
 def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: Any = None) -> None:
@@ -1244,6 +1245,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("subscription-census", _CENSUS_SWEEP_LOCK, _run_census_duty),
     HostDuty(display_projections.DUTY_NAME, display_projections.LATCH, display_projections.project),
     HostDuty("schedule-watch", schedule_watch.LATCH, schedule_watch.run_duty),
+    *(HostDuty(name, latch, _run_terminal_duty) for name, latch in _COPY_RETIREMENT_LOCKS.items()),  # finished copies
 )
 TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 

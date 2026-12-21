@@ -22,6 +22,7 @@ def test_real_maintenance_recovers_unsent_phase_while_usage_duty_is_blocked(work
     threads, bus = [], queues.Queue()
     monkeypatch.setattr(sm, "DATA_DIR", work.root)
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
+    monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))  # not this test's passes
     monkeypatch.setattr(sm, "_DUTIES", {})
     monkeypatch.setattr(sm, "_stop_requested", lambda token=None: bool(token and token.is_set()))
     monkeypatch.setattr(sm, "time", SimpleNamespace(time=lambda: 1000.0))

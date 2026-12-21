@@ -44,9 +44,8 @@ it, so no next start retries it. Debt only the canonical ledger names that no st
 at the exit, or a selection the exit could not read, is ``ledger_unconfirmed`` and keeps it unconfirmed
 too; the next start's sweep reads that ledger. The next start's ``finish_unconfirmed_stops`` retries every
 stamped record under the same bound before admission and before any extension or replacement
-process starts; what it cannot confirm stays recorded and counted. Records an older release left
-on disk are indexed once by ``start_inherited_import`` on a background thread, so no start waits
-on that walk.
+process starts; what it cannot confirm stays recorded and counted. ``start_inherited_import`` indexes
+once the records an older release left on disk; until it ends the set may not name them (``inherited_import_running``).
 """
 
 from __future__ import annotations
@@ -1076,3 +1075,7 @@ def start_inherited_import(drive_root: Any) -> Optional[threading.Thread]:
                 "seconds": round(time.monotonic() - began, 3)})
 
     return _start("owned-records-import", run)
+
+
+def inherited_import_running() -> bool:  # this process's one import of inherited records: started, not yet ended
+    return any(thread.name == "owned-records-import" for thread in threading.enumerate())

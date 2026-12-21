@@ -127,8 +127,6 @@ def quiet_custody(root, monkeypatch, engine):
     monkeypatch.setattr(terminal_projection, "reconcile_terminal_projections", lambda *a, **kw: None)
     monkeypatch.setattr(terminal_delivery, "replay_pending_deliveries", lambda *a, **kw: None)
     monkeypatch.setattr(active_activity, "_DIRECT_ACTIVITY_REGISTRY", active_activity.DirectActivityRegistry())
-    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes"):
-        monkeypatch.setattr(maintenance, name, lambda: None)
 
 
 @pytest.mark.parametrize("source_kind", ["git", "directory", "workspace"])
@@ -287,12 +285,23 @@ def test_supervisor_reaches_ready_and_real_assignment_while_both_captures_are_bl
     monkeypatch.setattr(workers, "assign_tasks", worker_assignment.assign_tasks)
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 100)
     monkeypatch.setattr(workers, "repo_writer_task_allowed", lambda task: True)
+    # The review copies' pass is the one whose capture this test blocks. It no longer follows the delegated reconcile
+    # in one thread: a pass that meets the recovered run before the reconcile settled it keeps the copy until its next
+    # cadence, so here the pass begins once this generation's reconcile has returned.
+    review_pass, terminal_duty, reconciled = "review-copy-retirement", maintenance._run_terminal_duty, threading.Event()
+    reconcile = maintenance._reconcile_delegated_runs
+    monkeypatch.setattr(maintenance, "_reconcile_delegated_runs", lambda *a, **kw: (reconcile(*a, **kw), reconciled.set())[0])
     for name in ("_run_terminal_duty", "_run_cold_custody", "_run_schedule_duty"):
         def finish(*args):
+            if review_pass in args and reconciled.wait(10):
+                return terminal_duty(*args)
             next(arg for arg in args if hasattr(arg, "release")).release()
         monkeypatch.setattr(maintenance, name, finish)
     monkeypatch.setattr(maintenance, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(maintenance, "_CUSTODY_SWEEP_LOCK", threading.Lock())
+    latches = {name: threading.Lock() for name in maintenance._COPY_RETIREMENT_LOCKS}
+    monkeypatch.setattr(maintenance, "_COPY_RETIREMENT_LOCKS", latches)
+    monkeypatch.setattr(maintenance, "_LAST_COPY_RETIREMENT", dict.fromkeys(latches, 0.0))
     entered = {kind: threading.Event() for kind in ("ordinary", "review")}
     release, body_stop, sent = threading.Event(), threading.Event(), []
     actual_patch, actual_review = worktrees.capture_result_commit, rc._git_delta
@@ -350,7 +359,7 @@ def test_supervisor_reaches_ready_and_real_assignment_while_both_captures_are_bl
         body_stop.set()
         runtime.close(wait=True)
         workspace_preparation.pause_admission()
-        _until(lambda: not maintenance._CUSTODY_SWEEP_LOCK.locked())
+        _until(lambda: not maintenance._CUSTODY_SWEEP_LOCK.locked() and not latches[review_pass].locked())
 
 
 def test_body_stop_mid_capture_keeps_named_files_pending_for_the_next_generation(tmp_path, monkeypatch, capture_child):  # noqa: F811

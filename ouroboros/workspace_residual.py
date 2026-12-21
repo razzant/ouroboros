@@ -746,7 +746,7 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
         return owner_keep.OWNER_KEEP
     try:
         if hold := worktree_removal.custody_hold(row, data, load_task_result(data, task_id, strict=True) or {},
-                                                 lambda root: held_runs(root).values()):
+                                                 lambda root, _open: held_runs(root).values()):
             return hold
     except Exception:
         return "record_unreadable"
@@ -1017,7 +1017,9 @@ def try_adopt_unadopted_drive(
     canonical: pathlib.Path, drive: pathlib.Path, task_id: str,
     *, stop: Any = None, budget: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Bounded adopt-first recovery returning ``'adopted' | 'deferred' | 'failed'``."""
+    """Bounded adopt-first recovery returning ``'adopted' | 'deferred' | 'failed'``. ``budget`` is the caller's
+    allowance for one pass: at most ``limit`` adoptions begun (``attempts`` counts them), none later than its
+    ``deadline``, which the first adoption begun sets, so what the pass did before it is not adoption time."""
     from ouroboros import headless
     from ouroboros.store import StoreBusy, StoreError
     from ouroboros.task_custody import CustodyBusy, PublicationClosed, _copied_back
@@ -1026,10 +1028,12 @@ def try_adopt_unadopted_drive(
 
     if stop is not None and stop():
         return "deferred"
-    state = budget if budget is not None else {"attempts": 0, "limit": 10, "deadline": time.monotonic() + 30.0}
-    deadline = float(state["deadline"])
+    state = budget if budget is not None else {"attempts": 0, "limit": 10}
+    if state["attempts"] >= state["limit"]:
+        return "deferred"
+    deadline = float(state.setdefault("deadline", time.monotonic() + 30.0))
     remaining = deadline - time.monotonic()
-    if state["attempts"] >= state["limit"] or remaining <= 0:
+    if remaining <= 0:
         return "deferred"
     state["attempts"] += 1
     bounded_stop = lambda: bool((stop is not None and stop()) or time.monotonic() >= deadline)  # noqa: E731
