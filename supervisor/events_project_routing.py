@@ -40,7 +40,7 @@ def _routing_project_address(ctx: Any, target: str, status: str) -> Dict[str, An
         from ouroboros.projects_registry import get_project, project_binding_for_task
 
         binding = project_binding_for_task(ctx.DRIVE_ROOT, target) or {}
-        project = get_project(ctx.DRIVE_ROOT, str(binding.get("project_id") or ""))
+        project = get_project(ctx.DRIVE_ROOT, str(binding.get("project_id") or ""), dialogue_facts=False)
         if project and project.get("chat_id") is not None and project.get("lifecycle") not in {"deleting", "deleted"}:
             return {"project_id": project["id"], "project_chat_id": int(project["chat_id"])}
     except Exception:
@@ -251,7 +251,7 @@ def _routing_room_open(ctx: Any, project_id: str, status: str) -> bool:
     try:
         from ouroboros.projects_registry import get_project
 
-        return get_project(ctx.DRIVE_ROOT, project_id) is not None
+        return get_project(ctx.DRIVE_ROOT, project_id, dialogue_facts=False) is not None
     except Exception:
         log.debug("Routing room lifecycle unavailable for %s", project_id, exc_info=True)
         return False

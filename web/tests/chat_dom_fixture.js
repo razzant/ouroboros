@@ -297,7 +297,23 @@ function includeTimelineText(document) {
         const node = create(source.tagName);
         node.className = source.className;
         node.hidden = source.hidden;
-        Object.assign(node.dataset, source.dataset);
+        // The keyed painter reconciles attributes on the existing node. Reflect data-* in
+        // dataset just as a browser does, including markup parsed into the next line.
+        const dataKey = (name) => name.startsWith('data-')
+            ? name.slice(5).replace(/-([a-z])/g, (_all, char) => char.toUpperCase()) : '';
+        node.setAttribute = (name, value) => {
+            ElementStub.prototype.setAttribute.call(node, name, value);
+            const key = dataKey(name);
+            if (key) node.dataset[key] = String(value);
+        };
+        node.removeAttribute = (name) => {
+            ElementStub.prototype.removeAttribute.call(node, name);
+            const key = dataKey(name);
+            if (key) delete node.dataset[key];
+        };
+        for (const [key, value] of Object.entries(source.dataset)) {
+            node.setAttribute(`data-${key.replace(/[A-Z]/g, char => `-${char.toLowerCase()}`)}`, value);
+        }
         for (const [key, value] of source.attrs) node.setAttribute(key, value);
         node.matches = selector => source.matches(selector);
         node.closest = selector => node.matches(selector) ? node : node.parentNode?.closest?.(selector);

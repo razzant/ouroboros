@@ -9,7 +9,10 @@ record. It grants no other tool, sends nothing and leaves every other task, chat
 from __future__ import annotations
 import hashlib
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ouroboros.loop_delivery import DeliveryCandidate
 
 SCHEDULE_DOOR = "presence_finish"
 _SELECTION_ARGUMENTS = frozenset({"message", "answer_sha256"})  # what the author selects; the rest of the call is the host's
@@ -405,6 +408,28 @@ def selected_completion_text(request: dict, candidate: Any, messages: list,
     return None, "selection_unavailable: select the current retained/whole held answer or supply complete bytes"
 
 
+def record_stopped_completion(trace: dict, request: dict, candidate: DeliveryCandidate) -> None:
+    """A stop is the author's own act, truthful for every task; it grants no approval and buys no review."""
+    trace["task_completion"] = {"action": "stop", "rationale": request["rationale"],
+        "answer_sha256": candidate.content_sha256, "source": request.get("source", "finish_task")}
+
+
+def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, control: str = "awaiting_control") -> None:
+    """A ready selection meets context a drain just showed (an agent's note, my human's files decided now): one model
+    round reads it before any final and selects again, as the closing drain's ``agent_note`` hold asks."""
+    from ouroboros.loop_delivery import _arm_delivery_control, _void_presence_completion, observe_completion_hold
+    from ouroboros.loop_messages import _append_or_merge_user_message
+
+    live = tools._ctx
+    live._completion_request = live._completion_selected = None
+    live._completion_conflict = live._presence_completion_accepted = False
+    _void_presence_completion(live, ctx.messages)
+    _append_or_merge_user_message(ctx.messages, "[SYSTEM NOTICE] Completion held: context arrived after this answer "
+                                  "was selected (shown above). Read it before selecting an answer again.", slot=live)
+    _arm_delivery_control(tools, ctx, ctx.llm_trace, control=control)
+    observe_completion_hold(tools, ctx, origin, "agent_note")
+
+
 def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, drain=None) -> dict:
     """Round-top mail comes before either a retained prose answer or its saved tool tail."""
     from ouroboros.delivery_seal import _release_for_owner_followup
@@ -420,6 +445,14 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
     candidate = getattr(live, "_delivery_candidate", None)
     if pending_candidate and controls.get("owner_carried_addressed") and candidate is not None:
         candidate.finalization_control = "owner_revision_required"
+    ready = selected or (staged if isinstance(staged, dict) and not staged.get("reply_later") else None)
+    # Read before the loop's tail closes the selection: the one-shot control is spent, no later drain repeats it. A
+    # stop waits for my human's files alone; an owner revision keeps its own branch below.
+    if (ready and controls.get("agent_note") and not controls.get("restored_owner_input_changed")
+            and (controls.get("files_decided") or ready.get("action") != "stop")):
+        hold_selection_for_context(tools, ctx, origin="resume" if pending_candidate else "selection",
+            control="owner_revision_required" if controls.get("owner_carried_addressed") else "awaiting_control")
+        return controls
     if not controls.get("restored_owner_input_changed") or not (
             pending_candidate or selected or isinstance(staged, dict) and not staged.get("reply_later")):
         if controls.get("restored_owner_input_changed") and candidate is None:

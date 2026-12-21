@@ -303,12 +303,13 @@ def routing_act_fields(root: Path, client_message_id: str, row: Dict[str, Any]) 
     }
 
 
-def message_routing_acts(root: Path, sources: list) -> list:
+def message_routing_acts(root: Path, sources: list, *, placement_gaps=None) -> list:
     """Confirmed message identities -> their latest receipt per act, in journal order.
     A legacy delivery with no room can name a row only when the chat history identifies it uniquely.
     """
     from ouroboros.chat_annotations import message_receipts
-    return [routing_act_fields(root, message, row) for message, row in message_receipts(root, sources)]
+    receipts = message_receipts(root, sources, placement_gaps=placement_gaps)
+    return [routing_act_fields(root, message, row) for message, row in receipts]
 
 
 def confirmed_reply_work(own_ref: dict, act: dict) -> str:

@@ -10,6 +10,8 @@ suffix. seq stays monotonic in-stream and the cross-reconnect cursor contract
 
 from __future__ import annotations
 
+import pytest
+
 from ouroboros import dialogue_import, dialogue_store as ds
 from ouroboros.utils import utc_now_iso
 from tests._shared import write_queue_document
@@ -343,12 +345,8 @@ def test_sse_rotation_stash_consumed_keeps_new_live_offset(tmp_path):
     assert contents == ["pre-rotation", "post-rotation-2"]
 
 
-def test_sse_older_ts_append_triggers_full_remerge_without_losing_newer_rows(tmp_path):
-    """Fix 7a: a mid-stream row with an OLDER ts than the emitted tail forces the
-    full re-merge; strictly-newer rows are still delivered exactly once,
-    duplicates of already-emitted rows are tolerated, seq stays monotonic, and
-    the backdated row itself is dropped for this stream (disclosed cursor
-    parity — a from-zero replay recovers it)."""
+def test_sse_physically_appended_dialogue_follows_the_prefix_even_when_backdated(tmp_path):
+    """A dialogue append follows the already delivered prefix regardless of its timestamp."""
     data = _seed_running_task(tmp_path)
     fired = {"appended": False, "finalized": False}
 
@@ -367,12 +365,58 @@ def test_sse_older_ts_append_triggers_full_remerge_without_losing_newer_rows(tmp
     events = asyncio.run(_consume(response, on_event))
 
     contents = [(e.get("data") or {}).get("content") for e in events if e["type"] == "progress"]
-    assert contents.count("fresh") == 1
-    assert "backdated" not in contents  # sorts before the cursor: dropped, not duplicated
-    assert contents.count("step-0") >= 1 and contents.count("step-1") >= 1
+    assert contents == ["step-0", "step-1", "backdated", "fresh"]
     seqs = [e["seq"] for e in events]
     assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
-    assert events[-1]["data"]["status"] == "completed"
+    assert [e for e in events if e["type"] == "task_result" and e["data"]["status"] == "completed"] == [events[-1]]
+
+
+@pytest.mark.parametrize("cut_after_backdated", [False, True])
+def test_legacy_remerge_cursor_does_not_skip_unread_ranks_on_reconnect(tmp_path, monkeypatch, cut_after_backdated):
+    from ouroboros.gateway import task_events
+
+    data = _seed_events_running_task(tmp_path, event_rows=1)
+    now = 1000.0
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(task_events, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(task_events, "asyncio", SimpleNamespace(sleep=advance, to_thread=asyncio.to_thread))
+
+    async def follow_until_cut():
+        response = await api_task_events(_request(data, "t1", wait=1))
+        events = []
+        try:
+            async for frame in response.body_iterator:
+                if (event := _parse_frame(frame)) is None:
+                    continue
+                events.append(event)
+                content = event["data"].get("content")
+                if content == "event-0" and len(events) == 2:
+                    _append_progress(data, "t1", "backdated", "2026-01-01T00:00:30Z")
+                    _append_events(data, "t1", "interleaved", "2026-01-01T00:00:45Z")
+                if content == "backdated" and cut_after_backdated:
+                    break
+        finally:
+            await response.body_iterator.aclose()
+        return events
+
+    first = asyncio.run(follow_until_cut())
+    assert [row["data"]["content"] for row in first if row["type"] == "progress"] == ["backdated"]
+    # In the re-merge, ranks are snapshot, backdated, interleaved, already seen event.
+    # A disconnect at the backdated frame must leave the interleaved rank unread;
+    # a complete re-merge must not spend the rank of a future append.
+    _append_progress(data, "t1", "after-cut", "2026-01-01T00:02:00Z")
+    write_task_result(data, "t1", "completed", result="done", ts=OLD_TS)
+    resumed = asyncio.run(_consume(asyncio.run(api_task_events(
+        _request(data, "t1", cursor=first[-1]["seq"], wait=1)))))
+
+    assert first[-1]["seq"] == (2 if cut_after_backdated else 4)
+    assert [row["data"]["content"] for row in resumed if row["type"] == "progress"] == ["after-cut"]
+    assert sum(row["data"].get("content") == "interleaved" for row in first + resumed) == 1
+    assert resumed[-1]["type"] == "task_result" and resumed[-1]["data"]["status"] == "completed"
 
 
 def test_sse_double_rotation_between_ticks_delivers_all_rows_once(tmp_path):

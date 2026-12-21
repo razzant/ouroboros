@@ -11,10 +11,12 @@ import {
     taskTerminalPhase,
 } from '../modules/log_events.js';
 import { isTerminalTaskPhase, rootProgressSummary, withTaskCostMeta } from '../modules/chat_activity.js';
-import { attemptOf } from '../modules/settled_card.js';
+import * as settledCard from '../modules/settled_card.js';
 import { cancelRunEligibility } from '../modules/task_control_menu.js';
 import { captureLiveCardPhaseState, markCancelPending, restoreLiveCardPhaseState } from '../modules/task_phase_chip.js';
 import { ElementStub, TextStub } from './chat_dom_fixture.js';
+
+const { attemptOf, grantStop, revokeStop } = settledCard;
 
 // --- cancelled severity reducer (added ONCE, consumed everywhere) ---
 
@@ -180,9 +182,9 @@ function cardHandlers(names, bindings) {
 
 test('a timeout-retry root gains Cancel run: the host marker is the truth for its current attempt', () => {
     const retry = { task_id: 'retry-1', root_task_id: 'original-1', task_attempt: 2, cancelable: true };
-    const cancelableTaskIds = new Set();
+    const cancelableTaskIds = new Map();
     const progress = cardHandlers(['markTaskCancelable', 'updateLiveCardFromProgressMessage'], {
-        taskKey, attemptOf, cancelableTaskIds, liveCardRecords: new Map([[retry.task_id, { cardAttempt: 2 }]]),
+        taskKey, attemptOf, grantStop, cancelableTaskIds, liveCardRecords: new Map([[retry.task_id, { cardAttempt: 2 }]]),
         modelWaits: { observe() {} }, _historyReplayActive: false, noteToolMetrics: () => true,
         syncCancelRunButton: () => false, subagentChildParents: new Map(), rootProgressSummary,
         lineReplyFields: () => ({}), withTaskCostMeta, queueTaskLiveUpdate: () => false,
@@ -195,10 +197,10 @@ test('a timeout-retry root gains Cancel run: the host marker is the truth for it
         ['stale', { ...retry, task_attempt: 1 }],
     ]) {
         progress(row, scope);
-        assert.deepEqual([...cancelableTaskIds], [], `${label} progress cannot grant Stop`);
+        assert.deepEqual([...cancelableTaskIds.keys()], [], `${label} progress cannot grant Stop`);
     }
     assert.equal(progress(retry), true, 'an unchanged Stop button must not erase the tool-evidence change');
-    assert.deepEqual([...cancelableTaskIds], ['retry-1'], 'the retry root may differ from the original root id');
+    assert.deepEqual([...cancelableTaskIds.keys()], ['retry-1'], 'the retry root may differ from the original root id');
     // The shared predicate owns Main/Project ingress; its routing cases live in chat_thread_routing.test.js.
     assert.match(chat, /const isMyThread = msg => chatThreadAccepts\(msg, isMain, chatId, state\.projectChatIds\);/);
     assert.match(chat, /updateLiveCardFromProgressMessage\(msg, \{ grantCancelAuthority: true \}\)/);
@@ -212,7 +214,63 @@ test('a timeout-retry root gains Cancel run: the host marker is the truth for it
     }), false);
 });
 
-// cancel_pending_stop.test.js drives the full 200/404/503 matrix through the UI.
+// A Stop grant and its revocation are one pair (settled_card.js, used by both live channels): a census
+// miss or a missing detail retires Stop at the newest attempt the card or its own grant knows, so a
+// delayed echo of that attempt registers nothing while a newer attempt is genuine work again. The
+// presence read in chat.js looks the card id up directly, so neither way may key it differently.
+test('a Stop revocation is attempt-keyed, and a grant registers the key the eligibility read looks up', () => {
+    const grants = new Map();
+    const revoked = { cardAttempt: 2, stopRevokedAt: 2 };
+    assert.equal(grantStop(grants, revoked, 'r', 2), false, 'the revoked attempt rejects its own echo');
+    assert.equal(grantStop(grants, revoked, 'r', 1), false, 'an older echo is stale too');
+    assert.equal(grantStop(grants, revoked, 'r', undefined), false, 'an unnumbered echo speaks for its revoked card');
+    assert.deepEqual([...grants.keys()], [], 'a rejected echo registers nothing the card could read');
+    assert.equal(grantStop(grants, revoked, 'r', 3), true, 'a newer attempt re-earns Stop');
+    assert.equal(grants.has('r'), true, 'the presence read is keyed by the card id alone');
+    assert.equal(grants.get('r'), 3, 'the withdrawal remembers the newest attempt granted');
+    assert.equal(grantStop(new Map(), { cardAttempt: 2 }, 'r', 2), true, 'without a revocation the host marker grants');
+    assert.equal(grantStop(grants, undefined, 'cardless', 2), true, 'a cardless grant has no attempt to compare with');
+    // A marker ahead of the number the card knows still revokes at that number: its later echo is stale.
+    const blind = { cardAttempt: null };
+    const early = new Map();
+    assert.equal(grantStop(early, blind, 'b', 5), true, 'a card that opened mid-run may know its attempt only from the grant');
+    revokeStop(early, blind, 'b');
+    assert.equal(early.has('b'), false, 'the withdrawal removes exactly the key the grant wrote');
+    assert.equal(blind.stopRevokedAt, 5, 'the revoked number survives the card never having seen it');
+    assert.equal(grantStop(early, blind, 'b', 5), false, 'that attempt cannot come back');
+    // A census miss for a record nobody holds still withdraws the grant its card would have read.
+    const gone = new Map([['g', 2]]);
+    revokeStop(gone, undefined, 'g');
+    assert.equal(gone.has('g'), false, 'a cardless revocation clears the grant');
+});
+
+// Both registration ways run verbatim from chat.js, sharing one Map: an accepted marker reports its
+// repaint, a rejected echo reports none. cancel_pending_stop.test.js drives the full 200/404/503 matrix through the UI.
+test('the live marker grants Stop, the census revokes it, its own echo returns nothing and a newer attempt does', () => {
+    const grants = new Map();
+    const record = { groupId: 'live-1', cardAttempt: 3, finished: false, isSubagent: false };
+    const liveCardRecords = new Map([['live-1', record]]);
+    // chat.js asks the map for the card id alone, then hands that to the shared reducer.
+    const offered = () => cancelRunEligibility({ groupId: record.groupId, isSubagent: record.isSubagent,
+        finished: record.finished, cancelable: grants.has(record.groupId) });
+    const repaint = () => true;  // so a grant that was refused cannot report a repaint
+    const mark = cardHandlers(['markTaskCancelable'], {
+        taskKey, grantStop, cancelableTaskIds: grants, liveCardRecords, syncCancelRunButton: repaint,
+    });
+    const withdraw = cardHandlers(['revokeManagedTaskCancelAuthority'], {
+        revokeStop, cancelableTaskIds: grants, liveCardRecords, syncCancelRunButton: repaint,
+    });
+    assert.equal(mark('live-1', 3), true, 'the host-attested marker registers its attempt');
+    assert.equal(offered(), true, 'and the running card offers Stop');
+    withdraw('live-1');
+    assert.equal(offered(), false, 'the census miss takes Stop away');
+    assert.equal(record.stopRevokedAt, 3, 'at the attempt it retired');
+    assert.equal(mark('live-1', 3), false, 'the retired attempt\'s delayed echo grants nothing');
+    assert.equal(offered(), false, 'so no Stop comes back for it');
+    assert.equal(mark('live-1', 4), true, 'a newer attempt is genuine work again');
+    assert.equal(offered(), true, 'and its Stop is offered');
+});
+
 test('every Stop answer reconciles through the one helper; a refused one keeps its delta', async () => {
     const stop = chat.slice(chat.indexOf('async function cancelRunFromCard'), chat.indexOf('function restoreCardActivity'));
     assert.equal(stop.match(/\breadCardDetail\(/g)?.length, 1, 'one shared reader for every answer');
@@ -221,7 +279,7 @@ test('every Stop answer reconciles through the one helper; a refused one keeps i
         const stored = { status: 'running' };
         const calls = [], writes = [];
         const cancel = cardHandlers(['cancelRunFromCard'], {
-            taskKey, taskCancelPending, ACTION_FINALIZE: 'soft', liveCardRecords: new Map([['r', record]]),
+            ...settledCard, cancelableTaskIds: new Map(), currentActivity: () => undefined, taskKey, taskCancelPending, ACTION_FINALIZE: 'soft', liveCardRecords: new Map([['r', record]]),
             captureLiveCardPhaseState, restoreLiveCardPhaseState,
             withStableViewport: (write) => writes.push(write()),
             markLiveCardCancelPending: () => { record.cancelPendingPolicy = 'immediate'; },
@@ -235,4 +293,77 @@ test('every Stop answer reconciles through the one helper; a refused one keeps i
         assert.deepEqual(calls, [['read', record, { fresh: true }], ['reconcile', record, 'r', stored]], `HTTP ${status}`);
         assert.equal(writes.at(-1), detailChanged, `HTTP ${status}: preserve the reconcile delta even if rollback changes no chip`);
     }
+});
+
+// A Stop the server answered 404 (no active task) reads the task's stored detail: when that read names the attempt
+// that ended, a later grant of that attempt cannot revive Stop, while a newer attempt's grant stays. A read that names
+// no attempt cannot tell the ended one from a newer one granted during it, so that grant stays too. Other answers
+// leave the grant as it was.
+test('a Stop that found no active task retires the attempt its read names; other answers keep the grant', async () => {
+    const ended = { task_id: 'r', task_attempt: 7, status: 'completed', task_phase: 'finalizing' };
+    const press = async ({ status, stored = ended, during = () => {} }) => {
+        const grants = new Map();
+        const record = { groupId: 'r', cardAttempt: null, controlEpisode: {}, cancelRunBtn: { disabled: false } };
+        assert.equal(grantStop(grants, record, 'r', undefined), true, 'a marker that named no attempt');
+        const cancel = cardHandlers(['revokeManagedTaskCancelAuthority', 'cancelRunFromCard'], {
+            ...settledCard, taskKey, taskCancelPending, ACTION_FINALIZE: 'soft', liveCardRecords: new Map([['r', record]]),
+            revokeStop, cancelableTaskIds: grants, currentActivity: () => undefined, syncCancelRunButton: () => false,
+            captureLiveCardPhaseState, restoreLiveCardPhaseState, withStableViewport: (write) => write(),
+            markLiveCardCancelPending: () => { record.cancelPendingPolicy = 'immediate'; },
+            requestStop: async () => { if (status !== 200) throw Object.assign(new Error('Stop refused'), { status }); },
+            showToast() {}, readCardDetail: async () => { during(grants, record); return stored; },
+            reconcileCancelCardFromDetail: () => false, isPortal: () => false, setLiveCardPhase: () => false,
+        });
+        await cancel(record);
+        return { grants, record };
+    };
+    const gone = await press({ status: 404 });
+    assert.equal(gone.record.stopRevokedAt, 7, 'the finalizing read names the attempt the Stop found ended');
+    assert.equal(gone.grants.has('r'), false);
+    assert.equal(grantStop(gone.grants, gone.record, 'r', 7), false, 'a late grant of that attempt cannot revive Stop');
+    assert.equal(grantStop(gone.grants, gone.record, 'r', undefined), false, 'nor can an unnumbered one');
+    assert.equal(grantStop(gone.grants, gone.record, 'r', 8), true, 'a newer attempt earns Stop');
+    const running = await press({ status: 404, stored: { task_id: 'r', task_attempt: 7, status: 'running' } });
+    assert.equal(running.record.stopRevokedAt, 0, 'a read that ends nothing adds nothing to the 404');
+    assert.equal(grantStop(running.grants, running.record, 'r', 7), true, 'its running attempt earns Stop again');
+    const successor = await press({ status: 404, during: (grants, record) => grantStop(grants, record, 'r', 8) });
+    assert.equal(successor.grants.get('r'), 8, 'a newer attempt granted during the read keeps its Stop');
+    assert.equal(successor.record.stopRevokedAt, 0);
+    const unnumbered = { task_id: 'r', status: 'completed', task_phase: 'finalizing' };
+    const blindRead = await press({ status: 404, stored: unnumbered, during: (grants, record) => grantStop(grants, record, 'r', 8) });
+    assert.equal(blindRead.grants.get('r'), 8, 'an unnumbered read keeps the Stop granted during it');
+    assert.equal(blindRead.record.stopRevokedAt, 0);
+    const blindGone = await press({ status: 404, stored: unnumbered });
+    assert.equal(blindGone.grants.has('r'), false, 'with no grant during it, the 404 still retires Stop');
+    assert.equal(grantStop(blindGone.grants, blindGone.record, 'r', undefined), false, 'and an unnumbered echo cannot revive it');
+    for (const status of [200, 503]) {
+        const kept = await press({ status });
+        assert.equal(kept.grants.get('r'), 0, `HTTP ${status} keeps the grant`);
+        assert.equal(kept.record.stopRevokedAt, undefined, `HTTP ${status} retires nothing`);
+    }
+});
+
+// A first direct launch (physical 0) goes on as attempt 1 under queue number 1 (first_launch_continued): a revocation
+// counts the state body's queue number only above 1 once the card knows its attempt or holds a grant.
+test('a revocation leaves the continued first launch its Stop and retires only what its read ended', () => {
+    const first = { cardAttempt: 0, controlQueueAttempt: 1 };
+    const grants = new Map([['d', 0]]);
+    revokeStop(grants, first, 'd');
+    assert.equal(first.stopRevokedAt, 0, 'the first launch retires at its physical attempt');
+    assert.equal(grantStop(grants, first, 'd', 0), false, 'its echo grants nothing');
+    assert.equal(grantStop(grants, first, 'd', undefined), false, 'nor does an unnumbered one');
+    assert.equal(grantStop(grants, first, 'd', 1), true, 'the attempt that goes on with it keeps its Stop');
+    const retried = { cardAttempt: null, controlQueueAttempt: 2 };
+    revokeStop(new Map(), retried, 'm');
+    assert.equal(retried.stopRevokedAt, 2, 'above 1 the queue number is the physical attempt');
+    const open = { cardAttempt: 7 };
+    const held = new Map([['o', 7]]);
+    assert.equal(revokeStop(held, open, 'o', { task_id: 'o', task_attempt: 7, status: 'running' }), open);
+    assert.deepEqual([held.get('o'), open.stopRevokedAt], [7, undefined], 'a read that ends nothing keeps the grant');
+    revokeStop(held, open, 'o', null);
+    assert.deepEqual([held.has('o'), open.stopRevokedAt], [false, 7], 'a missing detail retires it');
+    const next = { cardAttempt: 8 };
+    const successor = new Map([['s', 8]]);
+    revokeStop(successor, next, 's', { task_id: 's', task_attempt: 7, status: 'completed', task_phase: 'finalizing' });
+    assert.deepEqual([successor.get('s'), next.stopRevokedAt], [8, undefined], 'a newer grant is its successor\'s own');
 });

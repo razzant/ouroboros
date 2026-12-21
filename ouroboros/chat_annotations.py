@@ -399,14 +399,15 @@ def _place_annotation_index(root, index, *, weak_readers=(), placement_gaps=None
     return placed, legacy
 
 
-def message_receipts(root, sources):
+def message_receipts(root, sources, *, placement_gaps=None):
     """Read each held message's acts. A room/id alone can read an exact act only for one identifiable row; an act
     that wears no address is not read by message/id alone (its issuing token still reads it)."""
     messages = [(room, str(message), extra[0] if extra else "") for room, message, *extra in sources if message]
     if not messages:
         return []
     placed, legacy = _placed_annotations(root, by_token=True, message_ids={msg for _, msg, _ in messages},
-                                         weak_readers=[msg for _, msg, address in messages if not address])
+                                         weak_readers=[msg for _, msg, address in messages if not address],
+                                         placement_gaps=placement_gaps)
     requested = set()
     for room, msg, address in messages:
         identity = (room, address) if address else legacy.get((room, msg), (room, ""))
@@ -839,8 +840,13 @@ def append_chat_annotation(
             os.fsync(fd)
         finally:
             os.close(fd)
+        from ouroboros.store import StoreBusy, StoreMigrating, acquisition_budget
+
         try:
-            _compact_annotations_locked(drive_root, path)
+            with acquisition_budget(0):  # only maintenance; the receipt and its comparison already ran
+                _compact_annotations_locked(drive_root, path)
+        except (StoreBusy, StoreMigrating):
+            pass  # no new checkpoint: a later append retries when the dialogue is readable
         except (OSError, StoreError):
             # The append is durable. Maintenance can retry on a later append; its failure must not suppress the ACK.
             log.warning("Routing receipt saved; journal compaction deferred", exc_info=True)

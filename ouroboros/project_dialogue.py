@@ -28,6 +28,7 @@ from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
 from ouroboros.review_records import recorded_author_stop
 from ouroboros.room_membership import room_membership  # noqa: F401 — public compatibility surface
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE, provider_incident_line, schedule_report_run
+from ouroboros.terminal_outbox import FIRST_SEND_UNCONFIRMED
 from ouroboros import dialogue_store
 from ouroboros.utils import strip_markdown
 
@@ -868,17 +869,16 @@ def terminal_delivery_clause(delivery: dict) -> str:
     if state == "unknown" and delivery.get("registry") == "unreadable":
         return TERMINAL_DELIVERY_REGISTRY_UNREADABLE
     if state == "exhausted" and delivery.get("scope") == "task":
-        return "Delivery attempts ran out for a terminal message from this task. The affected answer is unknown."
-    sentence = TASK_CAUSE_PHRASES.get(f"terminal_delivery_{state}", "")
-    if not sentence:
-        return ""
-    if state == "exhausted":
-        preserved_path = delivery.get("preserved_path", "")
-        if preserved_path is None:
-            return sentence + "; the saved copy for this answer could not be verified."
-        sentence += (f"; a copy of the answer is saved at {preserved_path}." if preserved_path
-                     else "; no copy of the answer could be saved.")
-    return sentence
+        return "Delivery of a terminal message from this task could not be confirmed. The affected answer is unknown."
+    sentence = ("The first attempt to send the final answer could not be confirmed"
+                if state == "exhausted" and delivery.get("reason") == FIRST_SEND_UNCONFIRMED
+                else TASK_CAUSE_PHRASES.get(f"terminal_delivery_{state}", ""))
+    if state != "exhausted":
+        return sentence
+    path = delivery.get("preserved_path", "")
+    return sentence + (f"; a copy of the answer is saved at {path}." if path else
+                       "; the saved copy for this answer could not be verified." if path is None else
+                       "; no copy of the answer could be saved.")
 
 
 def outcome_phase(result: Dict[str, Any], event: Dict[str, Any]) -> str:
@@ -1437,7 +1437,7 @@ def project_completion_delivery_outcome(
     registration and never on the live queue (a registered row the queue refused
     is replayed from the outbox; a send the registry could not record is not
     available), plus the live-queue boolean. Canonical readiness retains the
-    exact event, destination and retry timing until strict chat delivery returns;
+    exact event, destination and retry timing until a send returns or the first send is recorded unconfirmed;
     a bounded outbox eviction cannot retire it. External delivery is at-least-once.
     """
     tid = str(task_id or "").strip()
