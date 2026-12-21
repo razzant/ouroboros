@@ -890,7 +890,8 @@ def infer_api_key_type(model: str, provider: Optional[str] = None) -> str:
     Callers classifying a requested model may omit the provider to parse the route."""
     provider_name = str(provider or "").strip().lower()
     if provider_name in {"local", "openrouter", "openai", "anthropic", "openai-compatible", "cloudru", "gigachat",
-                         "minimax", "deepseek", "zai", "aimlapi", "claudexor", "unknown"}:
+                         "minimax", "deepseek", "zai", "aimlapi", "hopscotch", "claudexor",
+                         "unknown"}:
         return provider_name
     if provider_name:
         return "unknown"

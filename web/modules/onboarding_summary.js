@@ -30,7 +30,8 @@ export function subscriptionQuotaNote({ codex, fallback }) {
 }
 // The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
 const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
-    ['aimlapiKey', 'AI/ML API'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
+    ['aimlapiKey', 'AI/ML API'], ['hopscotchKey', 'Hopscotch'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'],
+    ['openrouterKey', 'OpenRouter']];
 // A kind whose key's own note (the setup contract's field) says who routes its requests. Its field may stand folded in
 // More options or stay empty beside a key added under Accounts: Summary says it once before Start while a key can send.
 const ROUTING_NOTES = { aimlapi: 'AIMLAPI_API_KEY' };

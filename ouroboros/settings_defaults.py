@@ -98,6 +98,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "DEEPSEEK_API_KEY": "",
     "ZAI_API_KEY": "",
     "AIMLAPI_API_KEY": "",
+    "HOPSCOTCH_API_KEY": "",
     "ZAI_PLAN": "",
     "OUROBOROS_CONNECTIONS": [],  # extra keys/endpoints per kind, one row each (provider_connections)
     "OUROBOROS_ENGINE_CONNECTIONS": [],  # named remote Claudexor engines over SSH, one row each (remote_engines)

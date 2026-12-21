@@ -120,6 +120,11 @@ export const PROVIDER_CARDS = [
         note: 'Pick AI/ML API as the source in Models or Agents, then choose a model id from its catalog, for example anthropic/claude-sonnet-5.5 or google/gemini-3.8-flash. Requests use AI/ML API\'s automatic routing, not its zero-retention route; when a reply names the upstream that served it, Ouroboros records it with that call\'s usage. Keys: <a href="https://aimlapi.com/app/keys" target="_blank" rel="noopener">aimlapi.com/app/keys</a>.',
     },
     {
+        id: 'hopscotch', kind: 'hopscotch', title: 'Hopscotch', icon: '', hint: 'OpenAI-compatible LLM router, pinned provider/model ids on one key', advanced: true,
+        fields: [{ id: 's-hopscotch-key', rowField: 'api_key', settingKey: 'HOPSCOTCH_API_KEY', secret: true, label: 'API key', placeholder: '...' }],
+        note: 'Pick Hopscotch as the source in Models or Agents, then choose a model id from its catalog, for example z-ai/glm-5.3 or z-ai/glm-5.3-flash. Each id names the provider that serves it. Keys: <a href="https://platform.hopscotchlabs.ai/keys" target="_blank" rel="noopener">platform.hopscotchlabs.ai/keys</a>.',
+    },
+    {
         id: 'gigachat', kind: 'gigachat', title: 'GigaChat', icon: '../providers/gigachat.svg', hint: 'Sber GigaChat via the gigachat library', advanced: true,
         fields: [
             { id: 's-gigachat-credentials', rowField: 'credentials', settingKey: 'GIGACHAT_CREDENTIALS', secret: true, label: 'Authorization key', placeholder: 'Base64 client_id:secret (OAuth)' },

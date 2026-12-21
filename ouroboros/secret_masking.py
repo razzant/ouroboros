@@ -36,6 +36,7 @@ MASKED_SECRET_SETTING_KEYS = frozenset(
         "DEEPSEEK_API_KEY",
         "ZAI_API_KEY",
         "AIMLAPI_API_KEY",
+        "HOPSCOTCH_API_KEY",
         "GITHUB_TOKEN",
         "OUROBOROS_NETWORK_PASSWORD",
     }

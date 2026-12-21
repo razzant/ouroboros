@@ -273,6 +273,17 @@
       },
       {
         "group": "more",
+        "id": "hopscotch-key",
+        "inputType": "password",
+        "label": "Hopscotch API Key",
+        "note": "OpenAI-compatible LLM router. Each model id names the provider that serves it, for example z-ai/glm-5.3.",
+        "placeholder": "...",
+        "settingKey": "HOPSCOTCH_API_KEY",
+        "settingsInputId": "s-hopscotch-key",
+        "stateKey": "hopscotchKey"
+      },
+      {
+        "group": "more",
         "id": "zai-key",
         "inputType": "password",
         "label": "Z.ai API Key (GLM)",
@@ -368,6 +379,11 @@
         "label": "GigaChat",
         "modelCopy": "GigaChat-only setup detected. These defaults use GigaChat's own model ids.",
         "providerCopy": "GigaChat is present, so the next step prefills GigaChat's own model ids."
+      },
+      "hopscotch": {
+        "label": "Hopscotch",
+        "modelCopy": "Hopscotch-only setup detected. These defaults use z-ai/glm-5.3 for main work and z-ai/glm-5.3-flash for the light lane.",
+        "providerCopy": "Hopscotch is present, so the next step prefills model ids from its catalog."
       },
       "local": {
         "label": "Local-first",
@@ -570,6 +586,7 @@
     "gigachatCredentials": "",
     "gigachatPassword": "",
     "gigachatUser": "",
+    "hopscotchKey": "",
     "launchBackedConnections": [],
     "legacyCompatibleBaseUrl": "",
     "lightModel": "openai/gpt-6-luna",
@@ -674,6 +691,14 @@
       "main": "gigachat::GigaChat-2-Max",
       "safety": "",
       "vision": ""
+    },
+    "hopscotch": {
+      "consciousness": "",
+      "fallback": "hopscotch::z-ai/glm-5.3-flash",
+      "light": "hopscotch::z-ai/glm-5.3-flash",
+      "main": "hopscotch::z-ai/glm-5.3",
+      "safety": "",
+      "vision": "hopscotch::z-ai/glm-5.3-flash"
     },
     "local": {
       "consciousness": "",

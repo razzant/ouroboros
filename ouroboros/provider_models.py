@@ -42,6 +42,10 @@ DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 # a proxy or mirror belongs to the generic openai-compatible slot.
 AIMLAPI_BASE_URL = "https://api.aimlapi.com/v1"
 
+# Hopscotch serves one OpenAI-compatible endpoint (chat/completions, models) with a Bearer key and pinned
+# ``vendor/model`` ids. Fixed like DeepSeek: the key only ever goes to this host; a proxy belongs to openai-compatible.
+HOPSCOTCH_BASE_URL = "https://api.hopscotchlabs.ai/v1"
+
 
 def aimlapi_reply_meta(body: Any, provider: str, *path: str) -> Any:
     """A field of AI/ML API's own ``meta`` on one reply, error body or stream frame, read on that route only: no
@@ -130,6 +134,16 @@ def normalize_zai_reasoning_effort(value: str) -> str:
     return ZAI_REASONING_EFFORT_ALIASES.get(normalized, "low")
 
 
+# Hopscotch serves these exact GLM ids from Z.ai with Z.ai's tier enum. Live sends through
+# https://api.hopscotchlabs.ai/v1/chat/completions (2026-12-21, both ids, max_tokens 64): reasoning_effort low, high
+# and max answered 200; medium answered HTTP 400 "z-ai refused this request and gave no reason", so request-wire
+# recovery has no named field to adapt. Scope: provider ``hopscotch`` and exactly these ids; other GLM versions,
+# other vendors and the same ids on another route keep the standard field. Recheck with one ``medium`` send per id.
+# Without this map the default ``medium`` task effort fails on the Hopscotch-only defaults; a stale map rewrites
+# ``medium`` to ``high`` (disclosed as ``reasoning_effort_clamped``) after Hopscotch starts accepting it.
+HOPSCOTCH_ZAI_TIER_MODELS = frozenset({"z-ai/glm-5.3", "z-ai/glm-5.3-flash"})
+
+
 # MiniMax's global/China OpenAI docs (https://platform.minimax.io/docs/api-reference/text-openai-api.md,
 # read 2026-11-01; no live send) list five tiers for this exact model (low/medium/high/xhigh/max), default
 # to max and reject none with a 400. Other models keep their requested tier. Recheck the docs before
@@ -202,6 +216,7 @@ PROVIDER_KINDS: dict[str, KindSpec] = {
     "zai": KindSpec("Z.ai (GLM)", (("api_key", "ZAI_API_KEY", True), ("plan", "ZAI_PLAN", False))),
     "minimax": KindSpec("MiniMax", (("api_key", "MINIMAX_API_KEY", True), ("region", "MINIMAX_REGION", False))),
     "aimlapi": KindSpec("AI/ML API", (("api_key", "AIMLAPI_API_KEY", True),)),
+    "hopscotch": KindSpec("Hopscotch", (("api_key", "HOPSCOTCH_API_KEY", True),)),
     "cloudru": KindSpec("Cloud.ru Foundation Models", (
         ("api_key", "CLOUDRU_FOUNDATION_MODELS_API_KEY", True),
         ("base_url", "CLOUDRU_FOUNDATION_MODELS_BASE_URL", False))),
@@ -750,6 +765,19 @@ AIMLAPI_DIRECT_DEFAULTS = {
     # MiniMax/Z.ai clear-instead-of-fill path; owners can opt in manually.
 }
 
+HOPSCOTCH_DIRECT_DEFAULTS = {
+    # Pinned ids from the live catalog (GET https://api.hopscotchlabs.ai/v1/models, read 2026-12-21; Hopscotch's API
+    # refuses a bare id). Live sends through this client the same day: plain, streamed and tool-calling replies on both ids,
+    # and an image answered by glm-5.3-flash.
+    "main": "hopscotch::z-ai/glm-5.3",
+    "heavy": "",
+    "light": "hopscotch::z-ai/glm-5.3-flash",
+    # glm-5.3 is text-only; the catalog lists image input for glm-5.3-flash, as Z.ai's own route does.
+    "vision": "hopscotch::z-ai/glm-5.3-flash",
+    "fallback": "hopscotch::z-ai/glm-5.3-flash",
+    # No deep_self_review default: no window measurement of this route exists yet (MiniMax/Z.ai path).
+}
+
 ANTHROPIC_DIRECT_DEFAULTS = {
     "main": "anthropic::claude-opus-5-5",
     "heavy": "",
@@ -770,6 +798,7 @@ DIRECT_PROVIDER_DEFAULTS = {
     "deepseek": DEEPSEEK_DIRECT_DEFAULTS,
     "zai": ZAI_DIRECT_DEFAULTS,
     "aimlapi": AIMLAPI_DIRECT_DEFAULTS,
+    "hopscotch": HOPSCOTCH_DIRECT_DEFAULTS,
 }
 
 # Review panels are declared as provider ROLE sequences, one seat per role, then
@@ -787,6 +816,7 @@ DIRECT_PROVIDER_REVIEW_ROLES = {
     "deepseek": ("main",),
     "zai": ("main",),
     "aimlapi": ("main",),
+    "hopscotch": ("main",),
 }
 
 # Direct-provider id spellings (with ``migrate_model_value``), shipped: a catalog confirms a current id, never a

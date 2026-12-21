@@ -45,6 +45,7 @@ from ouroboros.provider_models import (
     AIMLAPI_BASE_URL,
     CONNECTIONS_KEY,
     DEEPSEEK_BASE_URL,
+    HOPSCOTCH_BASE_URL,
     RouteParts,
     compatible_endpoint,
     compatible_endpoint_configured,
@@ -387,6 +388,9 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
                 "default_headers": {}, **_DIRECT_LANE}
     if provider == "aimlapi":  # fixed: its key goes only to AIMLAPI_BASE_URL, which answers no redirect
         return {"api_key": get("api_key", ""), "base_url": AIMLAPI_BASE_URL, "default_headers": {},
+                "follow_redirects": False, **_DIRECT_LANE}
+    if provider == "hopscotch":  # fixed: its key goes only to HOPSCOTCH_BASE_URL; model ids are pinned vendor/model
+        return {"api_key": get("api_key", ""), "base_url": HOPSCOTCH_BASE_URL, "default_headers": {},
                 "follow_redirects": False, **_DIRECT_LANE}
     if provider == "cloudru":
         return {"api_key": get("api_key", ""),
@@ -762,7 +766,8 @@ class _ProviderRoutingMixin:
             return resolved_model
         if provider == "claudexor":
             return f"claudexor::{resolved_model}"
-        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai", "aimlapi"}
+        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai", "aimlapi",
+                             "hopscotch"}
         return f"{provider if known else 'openai-compatible'}/{resolved_model}"
 
     def _resolve_remote_target(

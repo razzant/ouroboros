@@ -80,6 +80,7 @@ ROUTES = {
     "minimax": "minimax::",
     "cloudru": "cloudru::",
     "aimlapi": "aimlapi::",
+    "hopscotch": "hopscotch::",
 }
 SESSION_ID_SHAPE = re.compile(r"^ouroboros-session-[0-9a-f]{32}$")
 PROMPT_CACHE_KEY_SHAPE = re.compile(r"^ouroboros-[0-9a-f]{32}$")
@@ -174,6 +175,9 @@ PROMPT_SHAPES = ("main-declared-prefix", "undeclared-multiblock")
 # Evidence: the comment above provider_models.MINIMAX_FLASH_EFFORT_ALIASES.
 MINIMAX_FLASH_NAME = "MiniMax-M3.1-Flash"
 MINIMAX_FLASH_TIERS = ("none", "minimal", "ultra")
+# Evidence: the comment above provider_models.HOPSCOTCH_ZAI_TIER_MODELS.
+HOPSCOTCH_GLM_NAMES = ("z-ai/glm-5.3", "z-ai/glm-5.3-flash")
+HOPSCOTCH_GLM_TIERS = ("none", "minimal", "medium", "xhigh", "ultra")
 
 
 class _CaptionModel:
@@ -195,6 +199,7 @@ def empty_evidence(monkeypatch, tmp_path):
         "OPENROUTER_API_KEY": "k", "OPENAI_API_KEY": "k", "OPENAI_COMPATIBLE_API_KEY": "k",
         "OPENAI_COMPATIBLE_BASE_URL": "http://gateway.invalid/v1", "MINIMAX_API_KEY": "k",
         "DEEPSEEK_API_KEY": "k", "ZAI_API_KEY": "k", "CLOUDRU_FOUNDATION_MODELS_API_KEY": "k", "AIMLAPI_API_KEY": "k",
+        "HOPSCOTCH_API_KEY": "k",
         "OUROBOROS_DATA_DIR": str(tmp_path / "data"),
         "OUROBOROS_IMAGE_INPUT_MODE": "auto",
         "OUROBOROS_MODEL": CONTROL,
@@ -380,6 +385,29 @@ def test_host_only_tiers_change_only_the_exact_direct_minimax_flash(empty_eviden
                 for name in names:
                     payload = _normalized_payload(client, ROUTES[route] + name, declared=False, effort=tier)
                     exact = route == "minimax" and name == MINIMAX_FLASH_NAME
+                    paths = _paths(control, payload)
+                    if paths != ({"/send/reasoning_effort"} if exact else set()):
+                        wrong.append(f"{tier} route={route} name={name}: {sorted(paths)}")
+    finally:
+        client._pop_effort_clamp_disclosure()
+    assert not wrong, "The tier projection must stay on its exact model and path:\n" + "\n".join(wrong)
+    assert empty_evidence == [], f"request assembly reached the network: {empty_evidence[:3]}"
+
+
+def test_zai_tiers_change_only_the_exact_hopscotch_glm_ids(empty_evidence):
+    from ouroboros.llm import LLMClient
+
+    client = LLMClient(api_key="sk-probe")
+    names = sorted({*_probe_names(), "z-ai/glm-5.2", "z-ai/glm-5.3-turbo", "arcee/glm-5.3", "Z-AI/GLM-5.3"})
+    assert set(HOPSCOTCH_GLM_NAMES) <= set(names)
+    wrong: list[str] = []
+    try:
+        for tier in HOPSCOTCH_GLM_TIERS:
+            for route in ("hopscotch", "openai-compatible", "aimlapi"):
+                control = _normalized_payload(client, ROUTES[route] + CONTROL, declared=False, effort=tier)
+                for name in names:
+                    payload = _normalized_payload(client, ROUTES[route] + name, declared=False, effort=tier)
+                    exact = route == "hopscotch" and name in HOPSCOTCH_GLM_NAMES
                     paths = _paths(control, payload)
                     if paths != ({"/send/reasoning_effort"} if exact else set()):
                         wrong.append(f"{tier} route={route} name={name}: {sorted(paths)}")

@@ -772,9 +772,9 @@ def _keyless(target: Dict[str, Any]) -> bool:
 
 def profiled_client(target: Dict[str, Any]) -> bool:
     """Whether ``target``'s client is the profiled one, which drops the SDK's environment (``_profiled_client_class``):
-    a compatible row's ``profile`` or AI/ML API, the one predicate client construction and
+    a compatible row's ``profile``, AI/ML API or Hopscotch, the one predicate client construction and
     ``sdk_environment_identity`` share; a keyless target is never it."""
-    profiled = target.get("provider") == "aimlapi" or (
+    profiled = target.get("provider") in ("aimlapi", "hopscotch") or (
         target.get("provider") == "openai-compatible" and bool(target.get("profile")))
     return profiled and not _keyless(target)
 

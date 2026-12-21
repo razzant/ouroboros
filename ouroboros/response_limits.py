@@ -207,7 +207,8 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, dri
 
 # These providers derive the endpoint from dispatch, not a preview's URL: a fixed one (DeepSeek's, AI/ML API's) is the
 # same with or without its key. Only OpenRouter can dispatch its built-in and named routes to different endpoints.
-SINGLE_ENDPOINT_PROVIDERS = frozenset({"openai", "anthropic", "deepseek", "aimlapi", "openrouter", "claudexor"})
+SINGLE_ENDPOINT_PROVIDERS = frozenset({"openai", "anthropic", "deepseek", "aimlapi", "hopscotch", "openrouter",
+                                      "claudexor"})
 # The source suffix of a record a failed metadata read wrote: no statement (``capability_evidence._later_statement``).
 FAILED_READ = "metadata read failed"
 

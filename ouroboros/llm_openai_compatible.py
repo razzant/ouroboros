@@ -51,6 +51,7 @@ from ouroboros.openrouter_attribution import (
     seal_openrouter_session_id,
 )
 from ouroboros.provider_models import (
+    HOPSCOTCH_ZAI_TIER_MODELS,
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
     normalize_openrouter_reasoning_effort,
@@ -390,8 +391,8 @@ class _OpenAICompatibleLaneMixin:
                 applied, reason = "fixed", "provider_fixed_effort"
             elif provider == "minimax":
                 applied = normalize_minimax_reasoning_effort(resolved_model, requested_effort)
-            elif provider == "zai":
-                applied = normalize_zai_reasoning_effort(requested_effort)
+            elif provider == "zai" or (provider == "hopscotch" and resolved_model in HOPSCOTCH_ZAI_TIER_MODELS):
+                applied = normalize_zai_reasoning_effort(requested_effort)  # Z.ai tiers; Hopscotch only for those exact ids
             elif provider == "deepseek":
                 # Same carriage, projected onto DeepSeek's wire dialect
                 # (low/high/max; thinking is switched off by a toggle, not an

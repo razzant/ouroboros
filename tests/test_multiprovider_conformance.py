@@ -186,6 +186,8 @@ PROVIDER_DRIVERS: Dict[str, ProviderDriver] = {
         "zai", "zai::model-x", {"ZAI_API_KEY": "zai-conformance-key"}),
     "aimlapi": _openai_family(
         "aimlapi", "aimlapi::vendor/model-x", {"AIMLAPI_API_KEY": "aimlapi-conformance-key"}),
+    "hopscotch": _openai_family(
+        "hopscotch", "hopscotch::vendor/model-x", {"HOPSCOTCH_API_KEY": "hopscotch-conformance-key"}),
     "anthropic": ProviderDriver(
         "anthropic", model="anthropic::claude-x",
         env={"ANTHROPIC_API_KEY": "anthropic-conformance-key"},

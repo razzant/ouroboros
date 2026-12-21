@@ -54,7 +54,7 @@ _READABLE_DETAIL_TYPES = frozenset({"reasoning.text", "reasoning.summary"})
 
 
 _NON_ECHO_REASONING_CONTENT_PROVIDERS = frozenset({
-    "openrouter", "openai", "anthropic", "gemini", "zai", "cloudru", "aimlapi", "local",
+    "openrouter", "openai", "anthropic", "gemini", "zai", "cloudru", "aimlapi", "hopscotch", "local",
 })
 _REASONING_CONTENT_BLOCK_TYPES = frozenset({"thinking", "reasoning", "redacted_thinking"})
 
@@ -82,7 +82,8 @@ def project_wire_reasoning(message: Any, *, provider: str = "", api_surface: str
     - generic ``openai-compatible`` keeps ``reasoning_content``, strips ``reasoning`` and (unless
       ``keep_reasoning_details`` is true) ``reasoning_details``;
     - ``minimax`` keeps ``reasoning_content`` and ``reasoning_details``, strips redundant flat ``reasoning``;
-    - non-echo providers (``openai``, ``anthropic``, ``gemini``, ``zai``, ``cloudru``, ``aimlapi``, ``local``) strip
+    - non-echo providers (``openai``, ``anthropic``, ``gemini``, ``zai``, ``cloudru``, ``aimlapi``, ``hopscotch``,
+      ``local``) strip
       ``reasoning_content`` and redundant flat ``reasoning``.
     """
     if not isinstance(message, dict):

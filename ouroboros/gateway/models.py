@@ -201,6 +201,12 @@ async def _fetch_openai_compatible_model_catalog(
         # exact id typed by hand still goes wherever that surface accepts it.
         if provider_id == "aimlapi" and item.get("type") != "openai/chat-completions":
             continue
+        # Hopscotch's /models (read with the key, 2026-12-21) lists every surface; a row's
+        # ``uniblock.endpoint_families`` names the ones it serves. Only rows naming ``chat_completions`` reach the
+        # picker; a row without the field stays.
+        families = (item.get("uniblock") or {}).get("endpoint_families") if provider_id == "hopscotch" else None
+        if isinstance(families, list) and "chat_completions" not in families:
+            continue
         models.append(
             _build_model_catalog_entry(
                 provider_id,
@@ -302,7 +308,8 @@ async def _fetch_gigachat_model_catalog(
 
 # The catalog label of each kind's built-in items (OpenRouter items carry their vendor).
 _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSeek", "zai": "Z.ai (GLM)",
-                   "aimlapi": "AI/ML API", "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
+                   "aimlapi": "AI/ML API", "hopscotch": "Hopscotch",
+                   "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
 
 
 async def _no_listed_models(_client) -> list[dict]:

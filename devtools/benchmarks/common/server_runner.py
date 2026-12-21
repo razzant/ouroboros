@@ -162,6 +162,7 @@ _AUTHORITATIVE_ENV_PREFIXES = (
     "DEEPSEEK_",
     "ZAI_",
     "AIMLAPI_",
+    "HOPSCOTCH_",
     "CLOUDRU_",
     "GIGACHAT_",
     "CLAUDE_",

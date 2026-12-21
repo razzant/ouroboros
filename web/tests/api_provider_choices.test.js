@@ -28,6 +28,7 @@ test('a provider is offered only while its credential is stored, in one owner-fa
         GIGACHAT_USER: 'owner', GIGACHAT_PASSWORD: '***set***',
         CLOUDRU_FOUNDATION_MODELS_API_KEY: '***set***', MINIMAX_API_KEY: 'mm',
         DEEPSEEK_API_KEY: 'ds', ZAI_API_KEY: 'zai', AIMLAPI_API_KEY: '***set***',
+        HOPSCOTCH_API_KEY: '***set***',
         ANTHROPIC_API_KEY: 'sk-ant', OPENAI_API_KEY: 'sk',
         OPENROUTER_API_KEY: 'sk-or',
     });
