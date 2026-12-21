@@ -300,7 +300,9 @@ def _record_gone(entry: Dict[str, Any]) -> bool:
 
 def _update(root: Any, change: Callable[[Dict[str, Any]], bool], *, timeout_sec: float = 2.0) -> bool:
     """Apply ``change(document)`` under the canonical ledger's append lock; write when it changed. False when the
-    document cannot be read: it may hold the only copy of what a stop owes, so it is not rebuilt from nothing."""
+    document cannot be read: it may hold the only copy of what a stop owes, so it is not rebuilt from nothing. A
+    removal stays waiting while a registration of an id it names could not be read in this fold: folded alone, it
+    would leave that registration to be put again once it reads."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.process_custody import ledger_path
 
@@ -311,13 +313,15 @@ def _update(root: Any, change: Callable[[Dict[str, Any]], bool], *, timeout_sec:
         log.warning("Owned-process set of %s unchanged: the process-custody lock is unavailable", root)
         return False
     try:
-        pending = _pending_files(root)
+        unread: set = set()
+        pending = _pending_files(root, damaged=unread)
         document = _read_document(root, pending=pending, strict=True)
         if change(document) or pending:
             document["schema_version"] = _SCHEMA_VERSION
             atomic_write_json(owned_processes_path(root), document, trailing_newline=True)
-        for path in pending:  # folded into the document just written; registrations go first (``_pending_files``)
-            path.unlink(missing_ok=True)
+        for path, entry in pending.items():  # folded into the document just written; registrations go first
+            if path.suffix != ".forget" or unread.isdisjoint(entry["forget"]):
+                path.unlink(missing_ok=True)
         return True
     except Exception:
         log.warning("Owned-process set of %s could not be updated", root, exc_info=True)
@@ -592,6 +596,8 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
     path = pathlib.Path(entry["record_path"])
     record = executor._load_process_record(path)
     if record is None:
+        if not _record_gone(entry):
+            return False  # it exists and cannot be read: its command is unknown, never a confirmed stop
         _forget(root, [entry["record_id"]])  # the custody record is gone: nothing left to stop
         return True
     if not executor._valid_process_record(path, record, check_identity=False):

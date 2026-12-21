@@ -590,6 +590,15 @@ def _ledger_row(pid, birth):
             "scope": "session", "owner_task": "", "session_id": "s"}
 
 
+def _waiting_by_kind(root, new):
+    """The waiting files of one reused id: its ``removal``, the ``new`` row's registration, the ``old`` row's."""
+    files = {}
+    for path in _waiting(root):
+        content = json.loads(path.read_text(encoding="utf-8"))
+        files["removal" if path.suffix == ".forget" else "new" if content["ledger_entry"] == new else "old"] = path
+    return files
+
+
 @pytest.mark.parametrize(("newer", "waits"), [
     ("stored", ["removal"]),
     ("waiting", ["new", "removal"]),
@@ -624,10 +633,7 @@ def test_a_pending_removal_of_a_reused_pid_never_takes_the_newer_registration(tm
         if not newer.startswith("stored"):
             assert record_id not in _by_id(data), "the old row is gone for every reader at once"
             assert owned_shutdown.record_ledgered_process(data, new)  # contended too
-        files = {}
-        for path in _waiting(data):
-            content = json.loads(path.read_text(encoding="utf-8"))
-            files["removal" if path.suffix == ".forget" else "new" if content["ledger_entry"] == new else "old"] = path
+        files = _waiting_by_kind(data, new)
         assert sorted(files) == sorted(waits)
         for position, kind in enumerate(waits):
             files[kind].rename(files[kind].with_name(f"{record_id}.{format(position, 'x') * 32}{files[kind].suffix}"))
@@ -663,6 +669,72 @@ def test_a_pending_removal_of_one_drive_spares_another_drives_record_under_the_s
         release()
     assert owned_shutdown._update(data, lambda document: False)
     assert _stored(data) == {} and _waiting(data) == []
+
+
+def test_a_fold_keeps_the_removal_of_a_registration_it_could_not_read(tmp_path, monkeypatch):
+    """One open of a waiting registration is refused during a fold (another process holds the file). The fold cannot
+    fold that registration, so the removal that names its id waits on with it: folded alone, the registration would
+    be put again, here over the newer row of the reused id. Once the file reads again the pair is folded together,
+    the old row is gone and the newer one stays; with nothing unread a fold unlinks the removal, as before."""
+    from ouroboros import owned_shutdown
+
+    _impatient(monkeypatch)
+    data = tmp_path / "data"
+    pid = 4_000_079
+    old, new, record_id = _ledger_row(pid, "old birth"), _ledger_row(pid, "new birth"), f"pid-{pid}"
+    release = _held_custody_lock(data)
+    try:
+        assert owned_shutdown.record_ledgered_process(data, old)
+        assert owned_shutdown.forget_ledgered_rows(data, [old])
+        assert owned_shutdown.record_ledgered_process(data, new)
+        files = _waiting_by_kind(data, new)
+    finally:
+        release()
+    real_read, refused = pathlib.Path.read_text, [files["old"]]
+
+    def read_text(path, *args, **kwargs):
+        if refused and path == refused[0]:
+            refused.pop()
+            raise PermissionError("another process holds this file")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    assert owned_shutdown._update(data, lambda document: False) and not refused
+    assert set(_waiting(data)) == {files["old"], files["removal"]}, "the pair waits; the newer row was folded"
+    assert _by_id(data)[record_id]["ledger_entry"] == new, "the old registration reads again and is still taken"
+    assert owned_shutdown._update(data, lambda document: False)
+    assert _stored(data)[record_id]["ledger_entry"] == new and _waiting(data) == []
+
+
+@pytest.mark.parametrize("record_file", ["exists and cannot be read", "is gone"])
+def test_a_stop_that_cannot_load_a_record_confirms_it_only_when_its_file_is_gone(tmp_path, monkeypatch, record_file):
+    """A stop that cannot load a record knows nothing about its command. Only a file that is positively gone leaves
+    nothing to stop by, and that entry leaves. A file that exists and cannot be read keeps its entry named and its
+    stop unconfirmed, also after a fold, while the command it names still runs: the next start retries it."""
+    from ouroboros import owned_shutdown
+    from ouroboros import workspace_executor as executor
+
+    _budget(monkeypatch, 60.0)
+    data = tmp_path / "data"
+    proc = _sleeper()
+    try:
+        path = executor._register_process(data, {"record_type": "foreground", "executor_type": "local",
+                                                  "executor_id": "host", "host_pid": proc.pid})
+        entry = _by_id(data)[path.stem]
+        if record_file == "is gone":
+            path.unlink()
+        else:
+            path.write_text("{torn", encoding="utf-8")
+        confirmed = owned_shutdown._stop_entry(data, entry, time.monotonic() + 60, set())
+        assert confirmed is (record_file == "is gone") and proc.poll() is None, "nothing is signalled either way"
+        assert owned_shutdown._update(data, lambda document: False)
+        assert set(_stored(data)) == (set() if record_file == "is gone" else {path.stem}) and _waiting(data) == []
+        if record_file != "is gone":
+            outcome = owned_shutdown.stop_owned_work(data)
+            assert outcome["state"] == "unconfirmed" and outcome["unconfirmed"] == [path.stem], outcome
+            assert _by_id(data)[path.stem]["unconfirmed_since"] and proc.poll() is None
+    finally:
+        _reap(proc)
 
 
 @pytest.mark.parametrize("cut", ["a reader between its two reads", "a fold between its two unlinks"])
