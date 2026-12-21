@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ouroboros import dialogue_store
 from tests import _dialogue as dialogue_test
@@ -91,6 +91,26 @@ def _open(page, pid):
     page.wait_for_function("() => !document.querySelector('.chat-instance-panel[data-leaving]')")
     page.locator(f'[id="panel-pchat-{pid}"] [data-history-id]').first.wait_for(state="attached")
     page.evaluate(_SETTLE_RESTORE_FRAMES)
+
+
+def open_empty_project(page, project):
+    """Let the first history replay land before injecting socket-only rows.
+
+    An empty room has no saved row to wait for and need not advance a read receipt.
+    """
+    def history(response):
+        url = urlsplit(response.url)
+        return (response.request.method == "GET" and url.path == "/api/chat/history"
+                and parse_qs(url.query).get("chat_id") == [str(project["chat_id"])])
+
+    pid = project["id"]
+    with page.expect_response(history, timeout=30_000) as loaded:
+        page.locator(f'.nav-project-row[data-project-id="{pid}"]').click()
+    assert loaded.value.ok, loaded.value.status
+    loaded.value.finished()
+    room = page.locator(f'#project-panel.open:not([hidden]) [id="panel-pchat-{pid}"]')
+    room.locator('.chat-messages[data-history-hydrated="true"]').wait_for(state="visible", timeout=30_000)
+    return room
 
 
 def _read_older(page, pid):

@@ -1100,9 +1100,28 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                 before = page.evaluate(tops)
                 focus = """() => { const el = document.activeElement;
                     return { name: el?.id || el?.className || el?.tagName || '', main: Boolean(el?.closest?.('#page-chat')) }; }"""
-                page.locator('#primary-sidebar [data-nav-page="settings"]').click()
+                page.locator(FRONT_A).evaluate("""front => {
+                    const feed = front.parentElement;
+                    window.__hiddenFold = null;
+                    const watch = new MutationObserver(() => {
+                        if (front.dataset.deck !== 'closed') return;
+                        watch.disconnect();
+                        window.__hiddenFold = {
+                            away: !document.querySelector('#page-chat.active'),
+                            moving: feed.getAnimations({subtree: true}).some(a => a.constructor.name === 'Animation'
+                                && ['running', 'paused'].includes(a.playState)),
+                            pictures: Boolean(feed.parentElement.querySelector(':scope > .chat-deck-pictures')),
+                        };
+                    });
+                    watch.observe(front, { attributeFilter: ['data-deck'] });
+                }""")
+                settings = page.locator('#primary-sidebar [data-nav-page="settings"]')
+                settings.click()
                 page.locator("#page-settings.active").wait_for(state="attached")
                 landed = page.evaluate(focus)
+                page.wait_for_function("() => window.__hiddenFold !== null")
+                at_fold = page.evaluate("() => window.__hiddenFold")
+                assert at_fold == {"away": True, "moving": False, "pictures": False}, at_fold
                 page.wait_for_timeout(300)
                 away = {"focus": page.evaluate(focus), "deck": _deck(page, FRONT_A)}
                 page.locator('#primary-sidebar [data-nav-page="chat"]').click()
@@ -1114,7 +1133,8 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                 rested = page.evaluate(_STILL)
                 back = page.evaluate(tops)
                 (evidence / f"{tag}-leave-and-return.json").write_text(json.dumps(dict(
-                    band_top=band_top, before=before, landed=landed, away=away, moving=moving, back=back)), encoding="utf-8")
+                    band_top=band_top, before=before, landed=landed, at_fold=at_fold, away=away, moving=moving, back=back)),
+                    encoding="utf-8")
                 assert away["deck"] == "closed", "the group folded while Main was away"
                 assert away["focus"] == landed and not landed["main"], (landed, away)
                 assert not moving and rested, "Main came back still"
@@ -1122,6 +1142,26 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                 assert abs(back["front-a"] - before["front-a"]) <= 1.5, (before, back)
                 page.locator(ACT_A).click()
                 page.evaluate(_SETTLED)
+
+                # 7d. Keyboard navigation leaves the group open. A free Escape in Settings belongs to that page,
+                #     and the pointer press to return begins outside Main too.
+                assert _deck(page, FRONT_A) == "open"
+                settings.press("Enter")
+                page.locator("#page-settings.active").wait_for(state="attached")
+                page.evaluate("""() => {
+                    document.activeElement?.blur();
+                    document.addEventListener('keydown', (e) => { window.__settingsEscape = e; }, { capture: true, once: true });
+                }""")
+                page.keyboard.press("Escape")
+                key = page.evaluate("""() => { const e = window.__settingsEscape;
+                    return e && { trusted: e.isTrusted, body: e.target === document.body, prevented: e.defaultPrevented };
+                }""")
+                assert key == {"trusted": True, "body": True, "prevented": False}, key
+                assert page.locator("#page-settings.active").count() == 1 and _deck(page, FRONT_A) == "open"
+                page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+                page.locator("#page-chat.active").wait_for(state="attached")
+                page.evaluate(_SETTLED)
+                assert _deck(page, FRONT_A) == "open"
 
             # 8. A docked Project takes the first Escape; changing rooms leaves no head and no pictures behind.
             if not touch:

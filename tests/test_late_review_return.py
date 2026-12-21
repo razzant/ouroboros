@@ -1530,23 +1530,38 @@ def test_a_late_read_of_a_stop_reads_only_a_run_its_own_start_proves(tmp_path, m
 # in time keeps that read owed through a refused handoff, an exact repair and a Continue, and the after-end pass
 # publishes the stop's own words at no new cost. Fixtures are taken by name; the shared gateway pin is applied in the
 # test, so no autouse fixture of another module reaches this one's tests.
-from tests.test_review_explicit_continuation import author as _k8_author, fake_route as _k8_route, stopped_wave  # noqa: E402,F401
+from tests.test_review_explicit_continuation import author as _k8_author, fake_route as _k8_route, stopped_wave as _k8_stopped_wave  # noqa: E402
 
-author, fake_route = _k8_author, _k8_route
+author, fake_route, stopped_wave = _k8_author, _k8_route, _k8_stopped_wave
 
 
 def _k8_offline(monkeypatch):
+    """No catalog and no real connection for the whole test. The event loop's own loopback self-pipe still pairs (on
+    Windows ``socketpair`` connects); every other connect, connect_ex or HTTP(S) open is refused and recorded."""
+    import http.client
+
     import requests
 
     from ouroboros import claudexor_daemon
     from ouroboros.gateways import claudexor as gateway_module
+    from tests._socket_seal import block_network_except_socketpair
 
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: gateway_module.ClaudexorGateway())
 
     def offline(*_args, **_kwargs):
         raise requests.ConnectionError("no catalog for simulated reviews")
 
+    attempts = []
+
+    def denied(*args, **_kwargs):
+        attempts.append(repr(args[1:]))
+        raise AssertionError("a simulated review attempted real HTTP/socket I/O")
+
     monkeypatch.setattr(requests, "get", offline)
+    for connection in (http.client.HTTPConnection, http.client.HTTPSConnection):
+        monkeypatch.setattr(connection, "connect", denied)
+    block_network_except_socketpair(monkeypatch, denied)
+    return attempts
 
 
 @pytest.mark.parametrize("stopped_wave,mode", [
@@ -1562,7 +1577,6 @@ def test_k8_a_stop_owed_its_words_keeps_them_through_refusal_and_continue(stoppe
     from tests import test_review_explicit_continuation as continuation
     from tests._shared import offline_provider_catalog
     from tests._terminal_answer_pair import B_PATH, meta, permanent, transient
-    from tests.launcher_network_guard import deny_real_network
     from tests.test_receptive_commit_review import _join, _notices, until
     from tests.test_review_owner_loss_collection import _owed
 
@@ -1585,9 +1599,9 @@ def test_k8_a_stop_owed_its_words_keeps_them_through_refusal_and_continue(stoppe
 
     monkeypatch.setattr(a.engine, "detail", detail)
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kwargs: fake_route())
-    _k8_offline(monkeypatch)
+    net = _k8_offline(monkeypatch)
     fake_route.artifact_error = transient()
-    with offline_provider_catalog(monkeypatch), deny_real_network() as net:
+    with offline_provider_catalog(monkeypatch):
         with monkeypatch.context() as scoped:
             if mode in {"refusal", "choice_refusal"}:  # the exact stop-read handoff is refused within the wave
                 scoped.setattr(late_review_marks, "owe_after_end", lambda *_args, **_kwargs: False)
