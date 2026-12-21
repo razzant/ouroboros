@@ -1109,12 +1109,12 @@ def owner_provider_answer(failure: Any, classification: Any = None) -> Dict[str,
     An HTTP 200 body error brings the record its transport seam read from the whole object (``answer``). Exception
     repr belongs to ``llm_api_error`` and ``_last_llm_error`` diagnostics, not owner text. Claudexor's composed
     display (stage/cause/engine/capability facts) and private body are excluded; only its
-    ``owner_provider_fields`` speak. ``_provider_quote`` bounds the owner's quote. A numeric 403 stream frame (#4284)
-    stamps no words: its text and fields may carry the refused request, and only its display kind speaks.
+    ``owner_provider_fields`` speak. ``_provider_quote`` bounds the owner's quote. Private stream frames
+    (numeric 403 or a typed timeout during an interrupted tool batch) stamp no owner quotation.
     """
     from ouroboros._usage_response import provider_answer
 
-    if isinstance(failure, ProviderStreamError) and failure.numeric_stream_403:
+    if isinstance(failure, ProviderStreamError) and failure.display_message:
         return {}
     if isinstance(failure, dict) and isinstance(failure.get("answer"), dict):
         return failure["answer"]

@@ -1353,7 +1353,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
                            estimate_cache_ttl=_usage_settlement.frame_estimate_ttl(reservation, request, exc))
             return "settled"
     mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
-                    cost_invalid=(provider == "aimlapi" or interrupted) and bool(usage.get("cost_invalid")),
+                    cost_invalid=bool(usage.get("cost_invalid")) and (provider == "aimlapi" or interrupted or provider == "zai" and isinstance(receipt, dict)),
                     _response_end={"local_response_ended": True} if unpriced else end)
     return "unresolved"
 

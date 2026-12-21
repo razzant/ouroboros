@@ -6,12 +6,15 @@ batch then has no executable reply; only its own complete wire can prove it ende
 from __future__ import annotations
 
 from ouroboros._usage_response import (
-    _PRICE_REPORT, ChatUsageReceipt, _first_chat_choice, chat_usage_receipt, nontext_counts,
+    _PRICE_REPORT, TOOL_CALL_FINISH_REASONS, ChatUsageReceipt, _first_chat_choice, chat_usage_receipt, nontext_counts,
     provider_tool_work, update_snapshot, usage_from_response,
 )
 from ouroboros.manual_pricing import stream_tier
 
-# Direct Z.ai Chat API, https://docs.z.ai/api-reference/llm/chat-completion (2026-12-21).
+# Wire evidence for direct Z.ai Chat (PAYG and Coding Plan): provider docs, 2026-12-21,
+# https://docs.z.ai/api-reference/llm/chat-completion; ordering is covered by synthetic tests.
+# Recheck the listed finishes and [DONE] against the docs and a redacted tool stream per plan.
+# Stale strictness can discard a usable reply; dropping the guard can admit an interrupted batch.
 ZAI_INTERRUPTED_FINISHES = frozenset({"network_error", "sensitive", "model_context_window_exceeded"})
 
 
@@ -19,14 +22,14 @@ def has_calls(message):
     return isinstance(message, dict) and bool(message.get("tool_calls") or message.get("function_call"))
 
 
-def interrupted_finish(choice):
-    label = str(choice.get("finish_reason") or "").strip().lower()
-    return label if label in ZAI_INTERRUPTED_FINISHES else ""
+def _finish_label(choice):
+    value = choice.get("finish_reason")
+    return value.strip().lower() if isinstance(value, str) else ""
 
 
 def reject_interrupted_json(body, response, attempt_id):
     choice = _first_chat_choice(body)
-    if (finish := interrupted_finish(choice)) and has_calls(choice.get("message")):
+    if (finish := _finish_label(choice)) in ZAI_INTERRUPTED_FINISHES and has_calls(choice.get("message")):
         error = RuntimeError(f"Interrupted tool batch ({finish})")
         error.provider_response_received = error.response_body_error = error.adapter_typed_body = True
         error.status_code, error.response, error.body = 200, response, {"finish_reason": finish}
@@ -44,21 +47,46 @@ def choice_index(position, update, expected_choices):
     return 0 if expected_choices == 1 else position
 
 
-def interrupted_stream_frame(choices, assembled, expected_choices):
-    if not isinstance(choices, list):
-        return False
-    for position, choice in enumerate(choices):
-        if isinstance(choice, dict) and interrupted_finish(choice):
-            carried = assembled.get(choice_index(position, choice, expected_choices), {}).get("message")
-            if any(has_calls(message) for message in (carried, choice.get("delta"), choice.get("message"))):
-                return True
-    return False
+class ZaiStreamBatches:
+    """Per-choice wire facts survive later snapshots that replace the assembled message."""
+
+    def __init__(self, expected_choices):
+        self.expected_choices = expected_choices
+        self._calls_seen: set[int] = set()
+        self._interruptions: dict[int, str] = {}
+        self._declared_tools = False
+
+    def observe(self, choices):
+        """Whether this frame itself interrupts a choice with call data, new or previously seen."""
+        if not isinstance(choices, list):
+            return False
+        interrupted = set()
+        for position, choice in enumerate(choices):
+            if not isinstance(choice, dict):
+                continue
+            index = choice_index(position, choice, self.expected_choices)
+            if has_calls(choice.get("delta")) or has_calls(choice.get("message")):
+                self._calls_seen.add(index)
+            label = _finish_label(choice)
+            self._declared_tools |= label in TOOL_CALL_FINISH_REASONS
+            if label in ZAI_INTERRUPTED_FINISHES:
+                self._interruptions.setdefault(index, label)
+                interrupted.add(index)
+        return not self._calls_seen.isdisjoint(interrupted)
+
+    @property
+    def requires_done(self):
+        return self._declared_tools or bool(self._calls_seen)
+
+    def interrupted_batch(self, index):
+        return self._interruptions.get(index) if index in self._calls_seen else None
 
 
-def message_has_work(update, prior):
+def message_has_work(update, prior, calls_view):
     """A snapshot may restate fields already assembled from deltas; a delta itself adds work."""
-    return isinstance(update, dict) and any(key != "role" and value not in (None, "", [], {})
-                                            and value != prior.get(key) for key, value in update.items())
+    return isinstance(update, dict) and any(
+        (calls_view(value) != calls_view(prior.get(key)) if key == "tool_calls" else value != prior.get(key))
+        for key, value in update.items() if key != "role" and value not in (None, "", [], {}))
 
 
 def interrupted_usage(reports, tiers):

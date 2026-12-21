@@ -525,8 +525,8 @@ def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
     a rejected field), so the durable event keeps the words; never the owner row or an input to classification."""
     if codex_content_policy_denial(exc):
         return CODEX_CONTENT_POLICY_DISPLAY
-    if isinstance(exc, ProviderStreamError) and exc.numeric_stream_403:
-        return exc.display_message
+    if isinstance(exc, ProviderStreamError) and (closed := exc.display_message):
+        return closed
     engine = getattr(exc, "problem", None)  # an engine-typed problem's own message is its Logs diagnostic
     return sanitize_tool_result_for_log(provider_answer(exc).innermost()[1] or str(
         (engine.get("message") if isinstance(engine, dict) else "") or safe_error or "").strip())[:600]

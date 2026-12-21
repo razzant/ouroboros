@@ -98,10 +98,12 @@ types match its encoding. No network work runs in the transaction.
 - An accepted pending `ProviderJob` ([video generation](VIDEO_GENERATION.md))
   stays `unresolved` without a physical failure. `local_response_ended` tells
   the writer census that the local reply arrived, including when the
-  first write of a terminal bill fails. A finished unbound send can also keep
-  this fact when exception evidence could not be written; the tool owns its work
-  until it returns. Settlement records the observed terminal
-  `provider_job_status` and any failure. A later bill refines the same attempt.
+  first write of a terminal job bill fails or a complete rejected Z.ai tool
+  reply has a disputed bill. The response ended while accounting stays open.
+  A finished unbound send can also keep this fact when exception evidence
+  could not be written; the tool owns its work until it returns. Job settlement
+  records the observed terminal `provider_job_status` and any failure. A later
+  bill refines the same attempt.
   A documented OpenRouter create rejection with matching error code and
   no conflicting job or usage evidence settles at $0 (`video_create_rejected`).
 - `mark_dispatched` re-checks known spend against the global, root and group

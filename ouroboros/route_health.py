@@ -274,11 +274,12 @@ def extract_provider_words(
     """Bounded provider words or a closed host diagnostic when the rejected body must stay private."""
     if getattr(exc, "interrupted_tool_batch", False):
         return str(exc)[:limit]  # Closed host diagnostic, never prose from the rejected envelope.
-    if getattr(exc, "numeric_stream_403", False):
-        return str(exc.display_message)[:limit]  # the closed stream-403 wording, never its private frame
     from ouroboros._usage_response import provider_answer
+    from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.observability import redact_projection
 
+    if isinstance(exc, ProviderStreamError) and (closed := exc.display_message):
+        return closed[:limit]
     text = ""
     source = exc if exc is not None else (payload if isinstance(payload, Mapping) else None)
     if source is not None:

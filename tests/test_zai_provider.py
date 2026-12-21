@@ -476,21 +476,64 @@ def test_snapshot_tool_calls_need_done_even_with_a_stop_finish():
     assert acc.result()['choices'][0]['message']['tool_calls'] == [call]
 
 
-@pytest.mark.parametrize('change', ['repeat', 'text', 'tool'])
+@pytest.mark.parametrize('change', ['repeat', 'text', 'tool', 'indexed-repeat', 'indexed-change'])
 def test_zai_success_zero_survives_only_an_unchanged_snapshot(isolated, change):
+    call = {'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
     first = chunk(finish='stop', usage={'prompt_tokens': 10, 'completion_tokens': 1, 'cost': 0})
     first['choices'][0]['message'] = {'role': 'assistant', 'content': 'ok'}
     repeat = chunk(finish='stop')
     repeat['choices'][0]['message'] = {'role': 'assistant', 'content': 'ok'}
     if change == 'text':
         repeat['choices'][0]['message']['content'] = 'ok, revised'
-    if change == 'tool':
-        repeat['choices'][0]['message']['tool_calls'] = [
-            {'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}]
+    if change in {'tool', 'indexed-repeat', 'indexed-change'}:
+        repeat['choices'][0]['message']['tool_calls'] = [call]
+    if change.startswith('indexed-'):
+        first['choices'][0]['delta'] = {'tool_calls': [dict(call, index=0)]}
+    if change == 'indexed-change':
+        repeat['choices'][0]['message']['tool_calls'] = [dict(call, function={**call['function'], 'arguments': '{"n":1}'})]
     run_driver(lambda **_: WireResponse(sse(first, repeat)), payload(stream=True), _zai_target())
     row, = rows(isolated)
     assert (row['cost_usd'], row['cost_final'], bool(row.get('cost_invalid'))) == (
-        (0.0, True, False) if change == 'repeat' else (None, False, True))
+        (0.0, True, False) if change in {'repeat', 'indexed-repeat'} else (None, False, True))
+
+
+@pytest.mark.parametrize(('shape', 'ending'), [
+    ('delta', 'done'), ('message', 'mixed'), ('legacy', 'done'),
+    ('same-frame', 'mixed'), ('same-frame', 'eof'), ('declared', 'done'),
+])
+def test_zai_snapshot_cannot_erase_the_wire_tool_batch(shape, ending):
+    from ouroboros.llm_stream import ChatAccumulator, IncompleteProviderStream, RejectedProviderStream
+
+    call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
+    first = chunk({'content': 'preface'}, finish='tool_calls' if shape == 'declared' else None)
+    empty = chunk()
+    empty['choices'][0]['message'] = {'tool_calls': []}
+    interrupted = chunk(finish='sensitive')
+    if shape == 'delta':
+        first['choices'][0]['delta']['tool_calls'] = [call]
+    if shape == 'message':
+        first['choices'][0]['message'] = {'tool_calls': [call]}
+    if shape == 'legacy':
+        first['choices'][0]['delta']['function_call'] = call['function']
+        empty['choices'][0]['message']['function_call'] = []
+    if shape == 'same-frame':
+        interrupted['choices'][0].update(message=empty['choices'][0]['message'], delta={'tool_calls': [call]})
+    if ending == 'mixed':
+        interrupted['error'] = {'code': 403, 'message': 'private fixture diagnostic'}
+    acc = ChatAccumulator(provider='zai')
+    middle, last = (empty, interrupted) if ending == 'mixed' else (interrupted, empty)
+    for frame in (first, middle, last):
+        acc.accept('', json.dumps(frame))
+    if ending == 'eof':
+        with pytest.raises(IncompleteProviderStream):
+            acc.result()
+        return
+    acc.accept('', '[DONE]')
+    if shape == 'declared':
+        assert acc.result()['choices'][0]['message']['content'] == 'preface'
+    else:
+        with pytest.raises(RejectedProviderStream, match='interrupted tool batch'):
+            acc.result()
 
 
 @pytest.mark.parametrize(('total', 'nested', 'new_zero', 'expected'), [
@@ -513,6 +556,37 @@ def test_zai_rejection_zero_uses_the_wire_work_boundary(isolated, total, nested,
     row, = rows(isolated)
     assert (row['cost_usd'], row['cost_final'], bool(row.get('cost_invalid'))) == (
         expected, expected is not None, expected is None)
+
+
+@pytest.mark.parametrize(('carrier', 'total', 'cost', 'expected'), [
+    ('nested', 12, None, 0.0), ('nested', 15, None, None), ('top', 15, None, None),
+    ('prior', 15, None, None), ('nested', 15, 0.25, 0.25), ('same-frame', 15, 0, 0.0),
+])
+def test_zai_standalone_stream_error_checks_the_freshness_of_zero(isolated, monkeypatch, carrier, total, cost, expected):
+    from ouroboros import usage_accounting
+    from ouroboros.llm_stream import ProviderStreamError
+
+    estimates = []
+    monkeypatch.setattr(usage_accounting, 'estimate_cost_optional', lambda *args, **kwargs: estimates.append(args) or 0.42)
+    first = chunk({'content': 'draft'}, finish='stop',
+                  usage={'prompt_tokens': 10, 'completion_tokens': 2, 'total_tokens': 12, 'cost': 0})
+    usage = {'total_tokens': total}
+    if cost is not None and carrier != 'same-frame':
+        usage['cost'] = cost
+    failed = {'error': {'code': 503, 'message': 'fixture failure'}}
+    prior = [{'usage': usage}] if carrier == 'prior' else []
+    if carrier == 'top':
+        failed['usage'] = usage
+    elif carrier != 'prior':
+        failed['error']['usage'] = usage
+    if carrier == 'same-frame':
+        failed['usage'] = {'total_cost': cost}
+    with pytest.raises(ProviderStreamError):
+        run_driver(lambda **_: WireResponse(sse(first, *prior, failed)), payload(stream=True), _zai_target())
+    row, = rows(isolated)
+    assert (row['state'], row.get('cost_usd'), row.get('cost_final'), bool(row.get('cost_invalid'))) == (
+        'unresolved' if expected is None else 'settled', expected, expected is not None, expected is None)
+    assert not estimates
 
 
 @pytest.mark.parametrize(('addon', 'tier', 'expected_reason'), [
@@ -548,14 +622,18 @@ def test_interrupted_json_preserves_nested_tariff_facts(isolated, monkeypatch, a
     assert read_blob_ref(isolated, failure['evidence_ref'])['body']['error']['code'] == 1113
 
 
-@pytest.mark.parametrize('ending', ['prior', 'same-frame', 'eof', 'timeout', 'standalone'])
-def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isolated, ending):
+@pytest.mark.parametrize('ending', ['prior', 'same-frame', 'eof', 'timeout', 'timeout-504', 'timeout-typed', 'standalone'])
+def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isolated, monkeypatch, ending):
     from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError, RejectedProviderStream
     from ouroboros.transport_custody import attempt_end_known
 
     call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
-    reported = {'message': 'private test note', 'code': 408 if ending == 'timeout' else 403,
+    timeout = ending.startswith('timeout')
+    status = {'timeout': 408, 'timeout-504': 504, 'timeout-typed': 503}.get(ending, 403)
+    reported = {'message': 'private test note', 'code': status,
                 'usage': {'prompt_tokens': 10, 'completion_tokens': 1}}
+    if ending == 'timeout-typed':
+        reported['type'] = 'timeout_error'
     calls = {'tool_calls': [call]}
     mixed = chunk(calls if ending == 'same-frame' else None, finish='sensitive', error=reported)
     if ending == 'standalone':
@@ -563,15 +641,38 @@ def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isol
     tail = {'choices': [], 'usage': {'completion_tokens': 2, 'cost': 0.25}}
     frames = ([] if ending == 'same-frame' else [chunk(calls)]) + [mixed, tail]
     expected = (IncompleteProviderStream if ending == 'eof' else
-                ProviderStreamError if ending in {'timeout', 'standalone'} else RejectedProviderStream)
+                ProviderStreamError if timeout or ending == 'standalone' else RejectedProviderStream)
     with pytest.raises(expected) as result:
         run_driver(lambda **_: WireResponse(sse(*frames, done=ending != 'eof')), payload(stream=True), _zai_target(),
                    asynchronous=ending == 'same-frame')
     error = result.value
     assert type(error) is expected
-    if ending == 'standalone' or ending == 'timeout':
-        assert error.explicit_timeout is (ending == 'timeout')
+    if expected is ProviderStreamError:
+        assert error.explicit_timeout is timeout
         assert error.body['error'] == reported  # standalone error keeps the existing receipt path
+        if timeout:
+            from ouroboros import loop_llm_call
+            from ouroboros.observability import read_blob_ref
+
+            assert error.status_code == status and not error.stream_receipt['complete']
+            assert not attempt_end_known(error.physical_attempt_capture, error)
+            row, = rows(isolated)
+            failure = row['physical_failure']
+            assert failure['provider_status_code'] == status and not failure['stream_rejected']
+            assert failure['words'] and reported['message'] not in failure['words']
+            assert read_blob_ref(isolated, failure['evidence_ref'])['body']['error'] == reported
+            events, usage = [], {}
+            monkeypatch.setattr(loop_llm_call, 'append_jsonl', lambda _path, event, **kw: events.append(event) or True)
+            monkeypatch.setattr(loop_llm_call, 'has_log_sink', lambda: True)
+            monkeypatch.setattr(loop_llm_call, 'canonical_owner_root', lambda _root: isolated)
+            loop_llm_call._record_llm_call_error(error, loop_llm_call._LlmErrorContext(
+                task_id='attr-task', task_type='task', execution_id='exec', round_id='round', llm_call_id='call',
+                round_idx=2, attempt=0, model='zai::glm-5.3', use_local=False,
+                request_ref=None, drive_logs=isolated / 'logs', event_queue=None, accumulated_usage=usage))
+            api = next(event for event in events if event['type'] == 'llm_api_error')
+            assert api['status_code'] == status and api['retry_same_request'] and api['explicit_timeout']
+            assert api['provider_message'] == api['error'] == failure['words']
+            assert '_last_llm_provider_answer' not in usage
         return
     assert error.stream_receipt['complete'] is (ending != 'eof')
     assert attempt_end_known(error.physical_attempt_capture, error) is (ending != 'eof')

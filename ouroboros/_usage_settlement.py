@@ -651,10 +651,11 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
             terminal_count += getattr(error, "stream_prior_terminal_count", 0)
             if provider == "aimlapi":
                 last_work_report = _last_counter_work_report(chain(prior, terminal_frames or ()), last_work_report)
-        if provider == "zai" and not isinstance(error, ProviderStreamError):
+        if provider == "zai":
             frames = (*prior, *(terminal_frames or ()))
-            last_work_report = _last_counter_work_report(frames, last_work_report, nested_error=True)
-            # One wire frame can hold two billing reports. Flatten only after taking its suffix.
+            counter_frames = (*frames, error.body) if isinstance(error, ProviderStreamError) else frames
+            last_work_report = _last_counter_work_report(counter_frames, last_work_report, nested_error=True)
+            # The separate error frame is already in the envelopes; flatten earlier frames only after taking the suffix.
             after_work_count = end_of_envelopes + len(_phase_reports(frames[max(0, last_work_report):]))
             terminal_count = min(terminal_count, after_work_count)
         elif receipt is not None or last_work_report >= 0:
@@ -689,7 +690,7 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str, *, f
             if facts is not None:
                 if provider == "aimlapi" or interrupted and bill.partial_wallet:
                     facts["_failure_price_disputed"] = True  # Unaccounted wallet shares keep the late-bill right.
-                if aimlapi_finish or interrupted:
+                if aimlapi_finish or interrupted or (provider == "zai" and stale):
                     facts["cost_invalid"] = True
             return None  # A zero that predates work or cannot account for it is not a bill.
         if bill.invalid and not bill.confirmed_zero:
