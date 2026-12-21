@@ -24,18 +24,21 @@ from ouroboros.contracts.skill_payload_policy import operator_home
 
 PROGRAMS = ("claude_code", "codex", "cursor", "antigravity")
 DISPLAY = {"claude_code": "Claude Code", "codex": "Codex", "cursor": "Cursor", "antigravity": "Antigravity"}
+SEND_NOW, NEXT_TURN = "now", "next_turn"
 
 # The typed outcomes of a send or a read (never a fake success, never a silent fallback).
 DELIVERED_REPLIED = "delivered_replied"
 DELIVERED_WAITING = "delivered_waiting"
+DELIVERED_STEERED = "delivered_steered"  # accepted into an existing turn; no separate answer, not proof of reading
+OFFERED_CURRENT_TURN = "offered_current_turn"  # a cooperative read is still possible, but none is confirmed
 QUEUED_NEXT_TURN = "queued_next_turn"
 QUEUED_HELD = "queued_held"
+MISSED_NOW = "missed_now"  # deferred, or timely take not confirmed; do not resend the original letter
 HELD_BY_RECIPIENT = "held_by_recipient"  # the chat keeps what it was given until its person goes on; nothing sent
-SESSION_BUSY = "session_busy"  # the chat works on a turn now; nothing sent: the sender waits and sends again itself
+SESSION_BUSY = "session_busy"  # the chat works on a turn now; nothing sent
 CURRENT_TURN_UNAVAILABLE = "current_turn_unavailable"  # a letter only for the turn running now: no road ensures it
-CURRENT_TURN = ("no road here can ensure that a letter reaches the turn running now, and a letter that waits for a "
-                "later turn was not asked for; nothing was queued or sent. A correction for the current turn needs "
-                "the person in that chat now: tell them")
+CURRENT_TURN = ("this chat has no proven way to accept the letter into its running turn without starting or "
+                "interrupting a turn; nothing was queued or sent. Report the undelivered correction now")
 SESSION_CLOSED = "session_closed"
 SESSION_NOT_RUNNING = "session_not_running"
 SESSION_NOT_STARTED = "session_not_started"
@@ -53,6 +56,7 @@ FAILED = "failed"
 WAITING_STATES = frozenset({DELIVERED_WAITING, QUEUED_NEXT_TURN})
 STOPPED = "the task was stopped before sending; nothing was sent"  # the detail of a ``failed`` that proves no effect
 QUEUE_DELIVERY = "AGENT_HOST_SEND_DELIVERY_QUEUE"  # the Cursor receipt that can identify an ordinary turn
+INTERRUPTED_DELIVERY = "AGENT_HOST_SEND_DELIVERY_INTERRUPTED"  # the previous turn, not this letter's answer
 
 # What a look at a chat says of a letter still owed an answer, as the record's status (``cursor_observed_status``): the
 # look is the current state, and the transport's receipt stays history, so yesterday's queue placement is never read
@@ -60,7 +64,9 @@ QUEUE_DELIVERY = "AGENT_HOST_SEND_DELIVERY_QUEUE"  # the Cursor receipt that can
 OBSERVED_STATUS = {"queued": QUEUED_NEXT_TURN, "queued_held": QUEUED_HELD, "running": DELIVERED_WAITING,
                    "held": QUEUED_HELD, "taken": DELIVERED_WAITING, "unconfirmed": SENT_UNCONFIRMED,
                    "replied": DELIVERED_WAITING, "ambiguous": REPLY_AMBIGUOUS, "interrupted": FAILED}
-CURSOR_REPLY_PROOF = "cursor_sole_input_v1"
+CURSOR_REPLY_PROOF = "cursor_sole_input_v2"
+REPLY_PROOFS = {"codex": "codex_sole_input_v2", "cursor": CURSOR_REPLY_PROOF,
+                "claude_code": "claude_sole_input_v1", "antigravity": "antigravity_sole_input_v1"}
 
 MAX_MESSAGE_CHARS = 16000
 MAX_TURN_CHARS = 4000
@@ -279,6 +285,8 @@ def held_detail(record: dict, mine: bool, held: str) -> str:
 
 def cursor_observed_status(observed: str, taken: bool) -> str:
     """A fresh socket look owns placement. Gaps preserve evidence of a take, never an old queue position."""
+    if observed == "steered":
+        return DELIVERED_STEERED if taken else SENT_UNCONFIRMED
     if taken and observed in ("unconfirmed", "unread", "unmasked"):
         return DELIVERED_WAITING
     return OBSERVED_STATUS.get(observed, SENT_UNCONFIRMED)
@@ -292,6 +300,88 @@ def transport_history(record: dict) -> dict:
 
 def cursor_socket(record: dict) -> bool:
     return record.get("program") == "cursor" and not record.get("via_hook")
+
+
+def peer_now(record: dict) -> bool:
+    """These two live carriers acknowledge submission before the recipient proves a take."""
+    return record.get("delivery") == SEND_NOW and record.get("program") in ("claude_code", "antigravity")
+
+
+_TAKERS = frozenset(PROGRAMS)  # adapters with an independently attested take, not all placements guarantee one
+
+
+def letter_taken(record: dict, mark: Optional[dict] = None) -> bool:
+    """Positive evidence the chat took the letter, independent of model reading and reply attribution."""
+    return record.get("program") in _TAKERS and any(
+        (position or {}).get("took") is True
+        for position in (mark, record.get("pre_send_watermark"), record.get("queue_observation")))
+
+
+def turn_facts(record: dict, mark: Optional[dict] = None, *, observed: str = "") -> dict:
+    """One projection of turn effect and separate reply, from the send record and an optional passive look.
+
+    A provider's queue delivery mode is not its current placement. An interruption of the prior turn says
+    nothing about whether this letter's turn ran. An observed steer needs a take and never implies a reply.
+    """
+    mark = mark if mark is not None else record.get("pre_send_watermark") or {}
+    took = letter_taken(record, mark)
+    status = record.get("status")
+    native_effect = record.get("turn_effect") or mark.get("turn_effect")
+    steered = took and (status == DELIVERED_STEERED or "steered" in (observed, native_effect))
+    offer = record.get("codex_offer") is True
+    queued = ((record.get("missed_now") and not (offer or peer_now(record))) or record.get("transport_status") == QUEUED_NEXT_TURN
+              or status in (QUEUED_NEXT_TURN, QUEUED_HELD) and not took)
+    effect = ("steered" if steered else "interrupted" if native_effect == "interrupted" or record.get("interrupted")
+              else "separate" if took and native_effect == "separate"
+              else "queued" if native_effect == "queued" or queued else "unknown")
+    if steered:
+        reply = "not_separate"
+    elif offer:
+        reply = "unavailable"  # the shared turn cannot answer the letter separately, even if the take is not yet known
+    elif status == DELIVERED_REPLIED or observed == "replied" or record.get("state") == "reply_to_post":
+        reply = "replied"
+    elif status == REPLY_AMBIGUOUS or observed == "ambiguous":
+        reply = "ambiguous"
+    elif observed == "unmasked" or record.get("at_expiry") == "answer_unmasked":
+        reply = "withheld"
+    elif observed in ("interrupted", "lost") or record.get("state") in ("failed", "expired"):
+        reply = "unavailable"
+    elif record.get("state") in ("pending_send", "waiting_reply"):
+        reply = "pending"
+    else:
+        reply = "unknown"
+    turn = (mark.get("steer_turn_id") or mark.get("sent_turn_id")) if steered else None
+    offer_status = ("taken" if steered else "pending" if status == OFFERED_CURRENT_TURN else
+                    "not_taken" if status in (CURRENT_TURN_UNAVAILABLE, FAILED) else "unknown")
+    return {"turn_effect": effect, "reply_status": reply, **({"letter_taken": True} if took else {}),
+            **({"offer_status": offer_status} if offer else {}),
+            **({"turn_id": turn} if turn else {})}
+
+
+def claude_separate_state(record: dict, mark: Optional[dict] = None) -> str:
+    """Before Claude's exact standalone input: a timing observation, not a turn binding."""
+    if record.get("program") != "claude_code" or record.get("delivery") != SEND_NOW:
+        return ""
+    mark = mark if mark is not None else record.get("pre_send_watermark") or {}
+    if mark.get("turn_effect") == "separate" and mark.get("took") is True:
+        return mark.get("pre_send_state") or "unknown"
+    return ""
+
+
+def missed_now(record: dict, observed: str = "", mark: Optional[dict] = None, *, wait_ended: bool = False) -> bool:
+    """A recorded miss survives later takes. A separate start misses a turn already seen busy."""
+    if record.get("missed_now") or claude_separate_state(record, mark) in ("busy", "running"):
+        return True
+    return (record.get("delivery") == SEND_NOW and not letter_taken(record, mark)
+            and ((wait_ended and peer_now(record)) or observed in ("queued", "queued_held", QUEUED_NEXT_TURN,
+                                                                  QUEUED_HELD)))
+
+
+def show_placement(out: dict, missed: bool) -> dict:
+    """Expose the requested timing and the current or last-known placement as separate facts."""
+    if missed:
+        out.update(status=MISSED_NOW, missed_now=True, placement_status=out.get("status"))
+    return out
 
 
 def listing_position(after: Any) -> Optional[list]:
@@ -487,15 +577,16 @@ def jsonl_tail(path: pathlib.Path, max_bytes: int = TAIL_BYTES) -> list[dict]:
 
 
 def transcript(path: pathlib.Path, turns_of: Callable[[list[dict]], list[dict]], last_n: int,
-               before: Optional[int] = None) -> dict:
+               before: Optional[int] = None, *, read_window: Optional[Callable] = None) -> dict:
     """``{"earlier"?, "turns"}``: the last ``last_n`` turns ending at ``before`` (``turns_of`` makes turns of the
     window's readable records, each keeping its record's ``OFFSET``), each whole: an earlier turn is added only while
     the text stays within ``READ_TEXT_CHARS`` (the last one always is), and a record's turns go together. Nothing
     before them is dropped silently: ``earlier`` is the position a read with ``before`` goes on from, and every record
     among the shown turns that could not be read stands in its place as ``{"gap": why}`` (consecutive ones as one), as
-    does a transcript that cannot be read at all. A ``before`` past the transcript's end raises ValueError."""
+    does a transcript that cannot be read at all. A ``before`` past the transcript's end raises ValueError.
+    A reader that must mask linked records together can supply its own offset-preserving window before gap removal."""
     try:
-        rows, start = jsonl_window(path, before)
+        rows, start = (read_window or jsonl_window)(path, before)
     except OSError as exc:
         return {"turns": [{"gap": f"the transcript cannot be read ({type(exc).__name__})"}]}
     turns, shown, used = turns_of([r for r in rows if not is_gap(r)]), [], 0
