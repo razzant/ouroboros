@@ -1,8 +1,5 @@
-"""Durable physical attempts: ``usage_store`` owns money in ``state/usage.sqlite``.
-
-Each transition updates its row and admission/display summaries atomically with the budget check.
-Events and state project attempts, never charge twice; pricing and network I/O stay outside.
-"""
+"""``usage_store`` owns money in ``state/usage.sqlite``. Each physical attempt's row and summaries move
+atomically with the budget check. Events and state only project them; pricing and network I/O stay outside."""
 
 from __future__ import annotations
 
@@ -20,20 +17,19 @@ import uuid
 from dataclasses import InitVar, asdict, dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_args
 
-from ouroboros._usage_settlement import failure_settlement_price, openrouter_free_rejection, openrouter_http_400, unresolved_fields
-from ouroboros.manual_pricing import pinned, pinned_bound
+from ouroboros._usage_settlement import ProviderJob, failure_settlement_price, openrouter_free_rejection, openrouter_http_400, unresolved_fields
+from ouroboros.manual_pricing import pinned_bound
 from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, with_dispatch_stamp
 from ouroboros.pricing import (cloudru_cost, cloudru_request_tariff, estimate_cost_optional, ordinary_reservation_second_look,
-                              openrouter_has_conditional_media, pin_cloudru_request)
+                              pin_cloudru_request)
 from ouroboros._usage_response import (
     _plain, _provider_exception_facts, _reported_token_count, chat_usage_fields,
-    chat_usage_receipt, failed_chat_completion, observed_processing_mode, physical_failure_evidence,
+    observed_processing_mode, physical_failure_evidence,
     physical_timing_fields, provider_cost_value, refusal_conflicts, refusal_failure_payload, usage_from_failure, usage_from_response,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
 from ouroboros.transport_custody import (
-    ProcessingNotStarted, YieldedToOwnerTurn, attempt_custody_event_fields,
-    release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
+    ProcessingNotStarted, YieldedToOwnerTurn, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     HTTP_REFUSED, QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _number,
@@ -47,7 +43,7 @@ log = logging.getLogger(__name__)
 __all__ = (
     "AttemptRequest", "AttemptReservation", "BillingAuthorityUnavailable", "BudgetExceeded", "ControlAuthorityUnavailable", "PhysicalAttemptCapture",
     "PhysicalAttemptContext", "PhysicalAttemptLimitExceeded", "PhysicalAttemptPreconditionFailed",
-    "PhysicalAttemptPreparationFailed",
+    "PhysicalAttemptPreparationFailed", "ProviderJob",
     "PhysicalAttemptState", "PHYSICAL_ATTEMPT_STATES", "POSITIVE_PHYSICAL_ATTEMPT_STATES",
     "UsageAccountingError", "UsageLedgerCorrupt", "UsageScope", "capture_attempt_ids",
     "bind_physical_attempt_context", "current_physical_attempt_context",
@@ -955,7 +951,7 @@ def _transition(reservation: AttemptReservation, state: str, **fields: Any) -> D
 
 def _transition_once(reservation: AttemptReservation, state: str, **fields: Any) -> Dict[str, Any]:
     """One transaction checks legality, dispatch authority and money, then writes summary deltas.
-    Expected seq/revision makes recovery losing a settlement race return the current row."""
+    A losing seq/revision or source-state check returns the current row."""
     from ouroboros._usage_wait import transition_acquisition
     from ouroboros.usage_admission import row_accounting_stash
     from ouroboros.usage_ledger import is_abandoned_settlement
@@ -975,9 +971,9 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
                 return {"state": "unknown"}
             raise UsageAccountingError(f"unknown usage attempt {reservation.attempt_id}")
         if ((expected_seq is not None and current.get("seq") != expected_seq)
-                or (expected_revision is not None and current.get("revision") != expected_revision)):
-            return copy.deepcopy(current)
-        if state == "released" and current["state"] == "released":
+                or (expected_revision is not None and current.get("revision") != expected_revision)
+                or ((from_states := fields.pop("_from_states", None)) is not None and current["state"] not in from_states)
+                or state == current["state"] == "released"):
             return copy.deepcopy(current)
         abandoned = is_abandoned_settlement(current)
         if abandon_reason:
@@ -1035,6 +1031,10 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
                              *(("cost_evidence",) if "cost_evidence" in fields else ())))  # A close keeps pre-send facts.
             if "effort" not in fields and isinstance(current.get("effort"), dict):  # Keep candidate facts, not older observations.
                 fields["effort"] = {**current["effort"], "reported": None, "report_source": None}
+        if fields.pop("_unbound_send_ended", False) and "physical_failure" not in current:
+            from ouroboros.local_custody_repair import _unbound
+            if _unbound(current):
+                fields["local_response_ended"] = True
         row = {key: value for key, value in current.items() if key not in replaced}
         row.update(state=state, **fields)
         stash = row_accounting_stash(view, current)  # read now: a claim's zero-wait COMMIT ends its statements
@@ -1094,9 +1094,9 @@ def release_attempt(
 
 
 def mark_unresolved(reservation: AttemptReservation, reason: str, *, token_source: Any = None,
-                    response_provider: str = "", cost_invalid: bool = False) -> None:
+                    response_provider: str = "", cost_invalid: bool = False, _response_end: dict | None = None) -> None:
     observed = {key: value for key, value in (("response_provider", response_provider), ("cost_invalid", cost_invalid)) if value}
-    _transition(reservation, "unresolved", **unresolved_fields(reservation, reason, token_source), **observed)
+    _transition(reservation, "unresolved", **dict(_response_end or {}, **unresolved_fields(reservation, reason, token_source), **observed))
 
 
 def terminalize_abandoned_attempt(
@@ -1107,14 +1107,10 @@ def terminalize_abandoned_attempt(
     expected_seq: Optional[int] = None,
     expected_revision: Optional[int] = None,
 ) -> str:
-    """Close a proven abandoned send without claiming its bound was an actual price.
+    """Close proven abandonment in one transaction without pricing its bound.
 
-    The current-state decision and the write share one store transaction; an
-    ``expected_revision`` (or the row's ``expected_seq``) that no longer matches
-    leaves a concurrent settlement authoritative. A late real receipt may
-    replace this administrative settlement; unknown price stays non-final.
-    Without usage the row keeps its reserved evidence (a pinned tariff) for it.
-    """
+    An expected sequence or revision leaves a concurrent settlement authoritative. A real late receipt may
+    replace this nonfinal administrative row. Without usage, the reserved evidence (a pinned tariff) survives."""
     normalized = dict(usage or {})
     measured = any(_reported_token_count(normalized, *keys) for keys in (
         ("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")))
@@ -1134,9 +1130,12 @@ def settle_attempt(
     expected_revision: Optional[int] = None,
     estimate_cache_ttl: Optional[str] = None,
     token_source: Any = None,
+    job_status: Optional[str] = None,
 ) -> Dict[str, Any]:  # the row as stored: a receipt that won the race stays the row
     fields = _settlement_fields(reservation, usage, cost_usd, cost_final,
                                 estimate_cache_ttl=estimate_cache_ttl, token_source=token_source)
+    if job_status is not None:
+        fields.update(ProviderJob(token_source, job_status).terminal_fields(reservation))
     row = _transition(reservation, "settled", _expected_revision=expected_revision, **fields)
     if not reservation.provider_reported_cost_only:
         stash_task_cache_split(
@@ -1173,7 +1172,8 @@ def apply_provider_price_receipt(drive_root, attempt_id: str, receipt: dict, *, 
             return {"status": "ineligible", "reason": "binding_mismatch"}
         if current.get("cost_final") is True:
             return {"status": "duplicate" if amount(current.get("cost_usd")) == amount(cost) else "conflict", "row": current}
-        if not provider_price_refinable(current):
+        if not provider_price_refinable(current) or (binding.get("api_surface") == "video_generation"
+                and current.get("provider_job_status") not in ProviderJob.TERMINAL):
             return {"status": "ineligible", "reason": "attempt_state"}
         if expected_revision is not None and current["revision"] != expected_revision:
             return {"status": "stale", "row": current}
@@ -1204,7 +1204,7 @@ def _retain_physical_failure(reservation, *, exc=None, response=None, request=No
     payload = None
     try:
         payload = refusal_failure_payload(exc) if exc is not None else _plain(response)
-        http_ids = http_error_generations(request, exc, payload)
+        http_ids = () if _usage_settlement.video_job_request(request) else http_error_generations(request, exc, payload)
         if http_ids is None:
             try:
                 # Cleanup workers clear ambient captures; bind the received ID, even on failure, to its own reservation.
@@ -1303,6 +1303,10 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         return "settled"
     if isinstance(exc, ProcessingNotStarted) and refusal_conflicts(exc):
         exc.processing_refusal_conflict = True
+    if _usage_settlement.video_job_request(request):
+        from ouroboros.video_order_receipts import settle_raised_create
+
+        return settle_raised_create(reservation, exc, _transition, _settlement_fields, _return_physical_claim)
     payload = _retain_physical_failure(reservation, exc=exc, request=request)
     tier_conflict = getattr(exc, "processing_refusal_conflict", False)
     if release_pre_dispatch_attempt(reservation, exc):
@@ -1310,9 +1314,12 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         return "released"
     from ouroboros.route_health import observe_attempt_outcome
     observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
+    # The sender's raise is known even if retaining its detailed failure was not possible.
+    # Do not infer a remote outcome or a bill, or retire a bound receiver.
+    end = {"_unbound_send_ended": not getattr(exc, "response_body_error", False)}
     receipt = getattr(exc, "stream_receipt", None)
     if isinstance(receipt, dict) and receipt.get("attempt_id") not in (None, "", reservation.attempt_id):
-        mark_unresolved(reservation, "Received stream evidence names another physical attempt")
+        mark_unresolved(reservation, "Received stream evidence names another physical attempt", _response_end=end)
         return "unresolved"
     provider = str(reservation.provider or "").strip().lower()
     stream_usage = getattr(exc, "stream_usage", None)
@@ -1344,11 +1351,8 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
             settle_attempt(reservation, {**named, **usage}, cost_usd=None, cost_final=False, token_source=exc,
                            estimate_cache_ttl=_usage_settlement.frame_estimate_ttl(reservation, request, exc))
             return "settled"
-    cause = attempt_custody_event_fields(exc).get("transport_cause_type")
-    suffix = f" [cause: {cause}]" if cause else ""
-    # Suffix leads: a verbose provider body must not truncate it away (mark_unresolved keeps 500 chars).
-    mark_unresolved(reservation, f"{type(exc).__name__}{suffix}: {exc}", token_source=exc, **named,
-                    cost_invalid=provider == "aimlapi" and bool(usage.get("cost_invalid")))
+    mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
+                    cost_invalid=provider == "aimlapi" and bool(usage.get("cost_invalid")), _response_end=end)
     return "unresolved"
 
 
@@ -1441,12 +1445,12 @@ def _pre_dispatch_failure(
 def execute_physical_attempt(
     request: AttemptRequest,
     send: Callable[[], Any],
-    *,
+    *, task_receiver: bool = True,
     extractor: Callable[[Any], Tuple[Dict[str, Any], Optional[float], bool]] = usage_from_response,
     before_dispatch: Optional[Callable[[AttemptReservation], Optional[Dict[str, Any]]]] = None,
     late_owner: Optional[Callable[[Any, Optional[BaseException]], None]] = None,
 ) -> Any:
-    """Execute one synchronous provider send with durable lifecycle accounting."""
+    """Execute one provider send; a tool that reads its own response sets ``task_receiver=False``."""
     _LAST_PHYSICAL_ATTEMPT.set(None)
     reservation = reserve_attempt(request)
     manifest_ref = None
@@ -1458,7 +1462,7 @@ def execute_physical_attempt(
         if (claim := single_send_claim()) is not None:
             claim(reservation)
         request = with_dispatch_stamp(request, mark_dispatched(reservation, candidate_manifest_ref=manifest_ref,
-                                                               local_answer_owner_pid=os.getpid()))
+                                                               local_answer_owner_pid=os.getpid(), task_receiver=task_receiver))
         dispatch_capture = replace(prepared_capture, state="dispatched", physical_context=request.physical_context)
         _LAST_PHYSICAL_ATTEMPT.set(dispatch_capture)
     except BaseException as exc:
@@ -1487,37 +1491,32 @@ def execute_physical_attempt(
 
 def _account_response(reservation, request, response, extractor, manifest_ref):
     """Complete received-response accounting once, preserving its open bound on failure."""
-    payload = _retain_physical_failure(reservation, response=response, request=request)
-    terminal_state, settled, density_scope = "settled", None, None
+    job = response if isinstance(response, ProviderJob) else None
+    response = job.payload if job else response
+    payload = response if job else _retain_physical_failure(reservation, response=response, request=request)
+    terminal_state, settled, density_scope, job_end = "settled", None, None, {}
     try:
-        if receipt := chat_usage_receipt(response):
-            receipt.tiers.every_frame = receipt.attempt_id == reservation.attempt_id and (
-                pinned(reservation.manual_tariff) is not None or failed_chat_completion(payload))
-        reported_only = (request.provider_reported_cost_only or request.unpriced_add_on
-                         or (request.provider == "openrouter" and request.has_nontext_input and openrouter_has_conditional_media(request.model)))
-        usage, cost, final = (extractor(response, payload=payload, provider=request.provider, opencode_go=reservation.opencode_go,
-                                        provider_reported_cost_only=reported_only) if extractor is usage_from_response else extractor(response))
-        usage = dict(usage or {})
-        from ouroboros.kimi_code import is_kimi_profile
-        if is_kimi_profile({"provider": request.provider, "profile": request.connection_profile}):
-            usage.pop("prompt_cache_ttl", None)  # a Kimi reply states no cache tier: the accepted attempt's own, or none
-        if request.prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
-            usage["prompt_cache_ttl"] = request.prompt_cache_ttl
-        if usage.pop("_failure_price_disputed", False) and cost is None:
-            mark_unresolved(reservation, "Received failure does not establish a complete bill", token_source=response,
-                            response_provider=usage.get("response_provider", "") if request.provider == "aimlapi" else "",
-                            cost_invalid=request.provider == "aimlapi" and bool(usage.get("cost_invalid")))
-            terminal_state = "unresolved"
+        if job and (job_end := job.local_response_fields()).get("reason"):
+            terminal_state = _transition(reservation, "unresolved", **job_end)["state"]
         else:
-            settled = settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=response)
-            from ouroboros.capability_evidence import observe_token_density
-            density_scope = observe_token_density(request, usage, payload, drive_root_resolver=_drive_root)
+            usage, cost, final = _usage_settlement.received_usage(reservation, request, response, payload, extractor)
+            if usage.pop("_failure_price_disputed", False) and cost is None:
+                mark_unresolved(reservation, "Received failure does not establish a complete bill", token_source=response,
+                                response_provider=usage.get("response_provider", "") if request.provider == "aimlapi" else "",
+                                cost_invalid=request.provider == "aimlapi" and bool(usage.get("cost_invalid")), _response_end=job_end)
+                terminal_state = "unresolved"
+            else:
+                settled = settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=response,
+                                         **({"job_status": job.status} if job else {}))
+                from ouroboros.capability_evidence import observe_token_density
+                density_scope = observe_token_density(request, usage, payload, drive_root_resolver=_drive_root)
     except Exception as exc:
-        # Preserve a paid/useful response; accounting failure leaves an open bound.
+        # Keep the bound open without losing any already validated local job-receipt evidence.
         log.exception("Failed to account paid provider response: %s", reservation.attempt_id)
         terminal_state = "dispatched"
         try:
-            mark_unresolved(reservation, f"post_response_accounting_failed:{type(exc).__name__}", token_source=response)
+            mark_unresolved(reservation, f"post_response_accounting_failed:{type(exc).__name__}", token_source=response,
+                            _response_end=job_end)
             terminal_state = "unresolved"
         except Exception:
             log.exception("Failed to mark post-response accounting failure unresolved")
