@@ -85,7 +85,25 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     let disposeFocus = null;
     let askedPin = '';
     let askedSettings = false;
+    let settingsRead = null;
     let activePlans = [], visiblePlans = new Set();
+    const plansWhileReading = new Set();
+    const omitsPlan = (index, id) => index.connectionPlansKnown && !index.connections.some((key) => key.id === id);
+    function readSettings() {
+        // A fresh read covers every source already seen, even when the store queues it behind another GET.
+        plansWhileReading.clear();
+        const reading = list.store.readConnections?.({ fresh: true });
+        if (!reading || reading === settingsRead) return;
+        settingsRead = reading;
+        void reading.then(() => {
+            if (closed || settingsRead !== reading) return;
+            settingsRead = null;
+            const index = list.store.index();
+            const missed = [...plansWhileReading].some((id) => visiblePlans.has(id) && omitsPlan(index, id));
+            plansWhileReading.clear();  // failure or repeated omission alone cannot re-arm a source
+            if (missed) readSettings();
+        });
+    }
     function readBindings() {
         const { store } = list;
         const index = store.index();
@@ -101,10 +119,13 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         const [main, chosen] = active;
         const sources = new Set([...active, ...index.sources.map(({ id }) => id),
             ...store.pins().map(routeSource), ...list.recents().map(routeSource)].filter(settingsPlanSource));
+        const addedPlans = [...sources].filter((id) => !visiblePlans.has(id));
         const needsPlan = (settingsPlanSource(main) && main !== activePlans[0])
             || (chosen !== main && settingsPlanSource(chosen) && chosen !== activePlans[1])
-            || [...sources].some((id) => !visiblePlans.has(id) && (!askedSettings
-                || (index.connectionPlansKnown && !index.connections.some((key) => key.id === id))));
+            || addedPlans.some((id) => !askedSettings || omitsPlan(index, id));
+        if (settingsRead && !index.connectionPlansKnown) {
+            for (const id of addedPlans) plansWhileReading.add(id);
+        }
         // Record the observation before reading: the store withdraws old facts synchronously and can repaint here.
         // A failed answer, catalogue repaint or reorder alone does not make the same source new again.
         activePlans = active;
@@ -112,7 +133,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         if (!needsPin && !needsPlan) return;
         askedSettings = true;
         askedPin = pinKey;
-        void store.readConnections?.({ fresh: true });
+        readSettings();
     }
     const rows = createModelList({ ...list, el: grid, input, id,
         onLeave: ({ focus }) => close({ focus }), onPaint: () => position?.reposition() });

@@ -2169,6 +2169,52 @@ test('the open sheet revalidates on compatible Main source changes, including a 
     assert.equal(removed.pin, true);
 });
 
+test('a new pin under an in-flight Model Settings read gets at most one follow-up for a successful omission', async (t) => {
+    const kind = 'openai-compatible', main = `${kind}@member::k3.1-pro`, pin = `${kind}@studio::kimi-k3`;
+    const member = { kind, name: 'member', profile: 'kimi-code' }, studio = { kind, name: 'studio', profile: 'kimi-payg' };
+    for (const [name, first, second, expected] of [
+        ['first names the pin', [member, studio], null, /· pay as you go/],
+        ['first omits the pin', [member], [member, studio], /· pay as you go/],
+        ['both omit the pin', [member], [member], /\(removed\)/],
+        ['first read fails', null, null, /payment plan unknown/],
+    ]) {
+        await t.test(name, async (t) => {
+            const replies = [];
+            const r = room({ main, storeOptions: { settings: (doc) => new Promise((resolve, reject) => {
+                replies.push((rows) => rows ? resolve({ ...doc, OUROBOROS_CONNECTIONS: rows,
+                    _meta: { ...doc._meta, connections: rows.map(({ name }) => ({ id: `${kind}@${name}`, kind, name, configured: true })) } })
+                    : reject(new Error('offline')));
+            }) } });
+            let preferencesChanged;
+            const detach = r.store.attach({ ws: { on: (_type, handler) => { preferencesChanged = handler; } } });
+            t.after(() => { detach(); r.controls.destroy(); });
+            const pinned = () => r.rows().find(({ key }) => key === `route|${pin}`);
+            const refreshPins = async () => { preferencesChanged({ keys: ['model_pins'] }); await flush(); };
+            await r.open();
+            const sheet = r.sheet();
+            assert.equal(r.reads.settings, 1);
+            assert.equal(pinned(), undefined);
+            r.answer.pins = [route(pin)];  // another window saved the key and pinned it without moving Main or this room
+            await refreshPins();
+            assert.equal(pinned().pin, true);
+            assert.match(pinned().facts, /payment plan unknown/);
+            assert.equal(r.reads.settings, 1, 'wait for the first snapshot before asking again');
+
+            replies.shift()(first); await flush();
+            assert.equal(r.reads.settings, second ? 2 : 1);
+            if (second) {
+                assert.match(pinned().facts, /payment plan unknown/);
+                replies.shift()(second); await flush();
+            }
+            assert.match(pinned().facts, expected);
+            await refreshPins(); r.controls.syncState(r.state()); await flush();
+            assert.equal(r.reads.settings, second ? 2 : 1, 'the same pin list and room state never poll');
+            assert.match(pinned().facts, expected);
+            assert.equal(r.sheet(), sheet);
+        });
+    }
+});
+
 // The catalog lists a named compatible key's models without its plan. Model reads Settings on opening, keeping the
 // rest of a cached row when it cannot say what pays for the next call.
 test('Model uses a fresh payment plan when read and keeps the rest of a listed row during a pending or failed read', async () => {
