@@ -8,9 +8,9 @@ import { isStackLayout } from './layout.js';
  * The sidebar's width is its column's (Ouroboros's card and the Projects): the rail beside the column adds a share of
  * its own to the box (style.css --nav-rail-extra, owner 24.11: the room pays for the rail, not the list), which every
  * width read off the box gives back, so a stored width keeps its meaning and a drag never adds the rail twice.
- * While a handle is dragged, each frame writes the measured width into the dragged box's own --drag-width, which no
- * element inherits (style.css), and everything that lines up with the box follows it by layout: one element
- * restyles. The stored width on :root is inherited by every element, so writing it per frame restyled the whole
+ * Each drag frame writes the box's own --drag-width. A sidebar drag mirrors it on the RTL Project bar for native
+ * clearance. Neither measurement inherits (style.css); the surrounding boxes follow by layout.
+ * The stored width on :root is inherited by every element, so writing it per frame restyled the whole
  * document, about half of a drag frame on the owner's Main in WebKit; it is written once, when the drag ends.
  * CW10 note: the DEVELOPMENT.md "no inline styles in JS" rule targets static styling
  * that belongs in a stylesheet — the drag's transient `userSelect:none` was that, and
@@ -86,6 +86,7 @@ export function setupResizablePanels(prefs) {
     const root = document.documentElement;
     const sidebarMin = sidebarMinWidth(root);
     const sidebar = document.getElementById('primary-sidebar');
+    const projectPanel = document.getElementById('project-panel');
     // CSS owns the room's remaining width, including when the window narrows without a handle drag; its maximum is the
     // whole box's, so the column's is that less the rail's share.
     const railExtra = () => sidebarRailExtra(sidebar);
@@ -145,14 +146,19 @@ export function setupResizablePanels(prefs) {
         handle.title = 'Drag to resize';
         target.appendChild(handle);
         let startX = 0, startW = 0, dragging = false, moved = false, frame = 0, wanted = 0;
-        // One write per displayed frame (a mouse reports more often than the screen draws), on the dragged box only.
+        let barStyle;
+        // Apply both local values in the same frame (a mouse reports more often than the screen draws).
         const apply = () => {
             frame = 0;
-            target.style.setProperty('--drag-width', `${wanted}px`);
+            const width = `${wanted}px`;
+            target.style.setProperty('--drag-width', width);
+            barStyle?.setProperty('--sidebar-drag-width', width);
         };
         handle.addEventListener('pointerdown', (e) => {
             if (isStackLayout()) return;  // the stack layout has a drawer, not a resizable column
             dragging = true; moved = false;
+            barStyle = target === sidebar && root.dir === 'rtl' && root.dataset.windowChrome === 'integrated'
+                ? projectPanel?.querySelector('.project-panel-bar')?.style : null;
             startX = e.clientX;
             startW = target.getBoundingClientRect().width - beside();
             try { handle.setPointerCapture(e.pointerId); } catch {}
@@ -189,10 +195,11 @@ export function setupResizablePanels(prefs) {
             }
             moved = false;
             target.style.removeProperty('--drag-width');
+            barStyle?.removeProperty('--sidebar-drag-width');
         };
         handle.addEventListener('pointerup', (e) => finish(e, false));
         handle.addEventListener('pointercancel', (e) => finish(e, true));
     };
     makeHandle(sidebar, '--sidebar-width', 'right', 'sidebar_width', sidebarMin, sidebarMax, railExtra, { preserveUnchanged: true });
-    makeHandle(document.getElementById('project-panel'), '--project-panel-width', 'left', 'project_panel_width', 320, () => 1100);
+    makeHandle(projectPanel, '--project-panel-width', 'left', 'project_panel_width', 320, () => 1100);
 }

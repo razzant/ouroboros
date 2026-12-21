@@ -6,10 +6,11 @@ root, its numbered indexes and the manifest, but does not resolve chats or query
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 from dataclasses import dataclass
-from typing import Optional
+from typing import Literal, Optional
 
 from . import common as c
 
@@ -19,6 +20,14 @@ MANIFEST = "agentHost:sessionManifest"  # the store's own JSON record of its lat
 HELD_TURN = "agentHost:heldTurn:"  # + a turn the daemon holds back: an ItemTable row and, same key, its request
 HELD_LOOKBACK = 16  # the held letters one look reads; a chat holding more proves nothing of ours
 MESSAGE = "agentHost:prompt:"  # + 12 digits from 0: the chat's messages in order; the value is a message's blob id
+PROMPT_LOOKBACK = 128
+PROMPT_WINDOWS = 8  # one snapshot, shared by passive, inline and final watcher looks
+PROMPT_BLOB_BYTES = 1024 * 1024  # do not materialize a giant tool result to classify an answer
+_PROMPT_RECHECK_ROWS = 4096  # bound the exact re-read of a retained fold separately from decoding new rows
+_PROMPT_RECHECK_BYTES = 32 * 1024 * 1024
+PROMPT_SCAN = "cursor_prompt_scan"  # opaque checkpoint in the caller's existing watermark
+PROMPT_LOOKED = "cursor_prompt_looked"  # transient: this observation spent the body-read budget
+_PROMPT_LIMIT = "the chat's prompt evidence exceeds the bounded reply check; no separate answer can be confirmed"
 RUNNING, COMPLETED, FAILED, INTERRUPTED = 1, 2, 3, 4  # a turn run record's status (its field 2); 0 is unspecified
 
 
@@ -167,7 +176,7 @@ def page(conn, last_n: int, before: Optional[int] = None) -> dict:
     ``c.READ_TEXT_CHARS`` (the last one is always shown, each whole). A message is ``{"role", "text"}``: the
     assistant's text, the person's input (a user message with ``<user_query>``, ``steer`` when Cursor steered it into
     a running turn; any other user message is the program's own, ``system``), and an ``AskQuestion`` card
-    (``_cards``); a message that is only tool work or reasoning is passed over by its head, never loaded whole. A
+    (``_cards``). Tool batches are checked for cards within the blob limit, without returning tool output. A
     message that cannot be read is ``{"gap": why}`` in its place. A ``before`` past the list's end raises ValueError."""
     heads = _manifest(conn).get("listHeads")
     count = heads.get("prompt") if isinstance(heads, dict) else None
@@ -200,18 +209,27 @@ def _steered(record: dict) -> bool:
     return isinstance(cursor, dict) and cursor.get("turnSteer") is True
 
 
-def _head(conn, n: int) -> Optional[tuple[str, str, bool]]:
-    """``(blob id, role, whether to load it)`` of message ``n`` from its first bytes, so a tool's long output is never
-    loaded: a tool message only for an ``AskQuestion`` result; None when the entry or its message is missing."""
+def _prompt_id(conn, n: int) -> str:
     row = conn.execute("SELECT value FROM cursorDiskKV WHERE key = ?", (f"{MESSAGE}{n:012d}",)).fetchone()
-    blob_id = _blob_id(row[0]) if row else ""
+    return _blob_id(row[0]) if row else ""
+
+
+def _head(conn, n: int) -> Optional[tuple[str, str, Optional[bool]]]:
+    """Return (blob id, role, load) or None for a missing row. A tool batch may end with a
+    card even if it starts with shell output. NULL load marks an opaque, oversized batch."""
+    blob_id = _prompt_id(conn, n)
     found = conn.execute("SELECT substr(value, 1, 200) FROM cursorDiskKV WHERE key = ?",
                          (f"agentKv:blob:{blob_id}",)).fetchone() if blob_id else None
     if not found or found[0] is None:
         return None
     start = found[0] if isinstance(found[0], bytes) else str(found[0]).encode("utf-8")
     role = start[9:].split(b'"')[0].decode("utf-8", "replace") if start.startswith(b'{"role":"') else ""
-    return blob_id, role, role != "tool" or f'"toolName":"{_ASK}"'.encode() in start
+    if role != "tool":
+        return blob_id, role, True
+    (card,) = conn.execute("SELECT CASE WHEN length(CAST(value AS BLOB)) <= ? THEN instr(CAST(value AS BLOB), ?) END"
+                           " FROM cursorDiskKV WHERE key = ?",
+                           (PROMPT_BLOB_BYTES, f'"{_ASK}"'.encode(), f"agentKv:blob:{blob_id}")).fetchone()
+    return blob_id, role, None if card is None else bool(card)
 
 
 def _message(conn, n: int, count: int) -> list:
@@ -219,6 +237,8 @@ def _message(conn, n: int, count: int) -> list:
     head = _head(conn, n)
     if head is None:
         return [{"gap": "a message the chat's list names is missing"}]
+    if head[2] is None:
+        return [{"gap": "a tool batch was too large to check for question cards"}]
     if not head[2]:
         return []
     parts, record = _parts(conn, head[0])
@@ -242,7 +262,7 @@ def _cards(conn, n: int, count: int, parts: list) -> list:
             continue
         if part.get("type") == "tool-call":
             while (near := near + 1) < count and (head := _head(conn, near)) and head[1] == "tool":
-                if any(p.get("toolCallId") == call_id for p in _parts(conn, head[0])[0] if head[2]):
+                if head[2] and any(p.get("toolCallId") == call_id for p in _parts(conn, head[0])[0]):
                     break
             else:
                 cards.append(_card(part.get("args"), None))
@@ -275,6 +295,189 @@ def _card(args: object, answer: Optional[str]) -> dict:
     asked = args.get("questions") if isinstance(args.get("questions"), list) else []
     return c.card(({"id": q.get("id"), "question": q.get("prompt"), "options": q.get("options")}
                    for q in asked if isinstance(q, dict)), answer, str(args.get("title") or ""))
+
+
+def _prompt_bytes(conn, blob_id: str) -> Optional[bytes]:
+    """None if not written; b'' for oversized (opaque) values. Bound each value before materializing it."""
+    row = conn.execute("SELECT CASE WHEN length(CAST(value AS BLOB)) <= ? THEN value END, value IS NOT NULL"
+                       " FROM cursorDiskKV WHERE key = ?",
+                       (PROMPT_BLOB_BYTES, f"agentKv:blob:{blob_id}")).fetchone() if blob_id else None
+    if not row or not row[1]:
+        return None
+    value = row[0]
+    raw = value if isinstance(value, bytes) else str(value).encode() if value is not None else b""
+    return raw if len(raw) <= PROMPT_BLOB_BYTES else b""
+
+
+def _reply_prompt(raw: bytes) -> dict:
+    record = _json(raw)
+    return record if isinstance(record, dict) else {}
+
+
+def _prompt_present(conn, n: int) -> bool:
+    blob_id = _prompt_id(conn, n)
+    return bool(blob_id and conn.execute("SELECT 1 FROM cursorDiskKV WHERE key = ? AND value IS NOT NULL",
+                                         (f"agentKv:blob:{blob_id}",)).fetchone())
+
+
+_CardProof = Literal["clear", "answered", "ambiguous", "pending"]
+
+
+def _scan_cards(parts: list[dict], dismissed: set[str], proof: _CardProof) -> _CardProof:
+    for part in reversed(parts):
+        if part.get("toolName") != _ASK:
+            continue
+        kind, call_id = part.get("type"), part.get("toolCallId")
+        if kind == "tool-result" and part.get("result") is not None:
+            return "answered"  # the result itself is evidence, even without a nearby call
+        if isinstance(call_id, str) and 0 < len(call_id) <= 256:
+            if kind == "tool-result" and "result" in part and len(dismissed) < PROMPT_LOOKBACK:
+                dismissed.add(call_id)  # explicit null result, not a missing result
+                continue
+            if kind == "tool-call" and call_id in dismissed:
+                dismissed.remove(call_id)
+                continue
+        proof = "ambiguous"  # an unanswered/unreadable card is not a proved dismissal
+    return proof
+
+
+def _hash_prompt(digest, blob_id: str, raw: bytes) -> None:
+    digest.update(json.dumps(blob_id).encode())
+    digest.update(struct.pack("!I", len(raw)))
+    digest.update(raw)
+
+
+def _prompt_span(conn, start: int, end: int):
+    """Return (digest, hit_limit) for a row-bounded fold; a missing row supplies neither.
+
+    Check the references and their current bytes; the vendor can rewrite a blob under the same id.
+    The row that reaches the byte limit is itself materialized only up to PROMPT_BLOB_BYTES.
+    """
+    digest = hashlib.sha256()
+    left = _PROMPT_RECHECK_BYTES
+    for n in range(end - 1, start - 1, -1):
+        blob_id = _prompt_id(conn, n)
+        raw = _prompt_bytes(conn, blob_id)
+        if raw is None:
+            return None, False
+        left -= len(raw)
+        if left < 0:
+            return None, True
+        _hash_prompt(digest, blob_id, raw)
+    return digest, False
+
+
+def _personal_input(text: str) -> tuple[bool, str]:
+    _, opens, query = text.partition("<user_query>")
+    body, closes, _ = query.rpartition("</user_query>")
+    return bool(opens and closes), body
+
+
+def _card_input(conn, look: dict, mark: dict, mine: dict, turns: list) -> tuple[_CardProof, str]:
+    """Scan backwards in one snapshot, stopping at the matched input, a gap or the look's row budget.
+
+    A retained fold names the native take and its entire inspected prompt span. Rechecking it must
+    leave room to decode older rows. A later append can be skipped only when a distinct personal input
+    at or before that boundary resets the fold. Only a complete proof can attribute the final words.
+    """
+    look[PROMPT_SCAN] = None  # terminal observations discard the checkpoint
+    manifest = _manifest(conn)
+    heads = manifest.get("listHeads", {})
+    if not isinstance(heads, dict):
+        return "pending", ""
+    if "prompt" not in heads:
+        return "clear", ""  # older stores keep no prompt list
+    count = heads["prompt"]
+    if type(count) is not int or not 0 <= count <= 10**12:
+        return "pending", ""
+    if any(t and t["turn_id"] != mine["turn_id"] and any(
+        (not mine["user_message_id"] or e["message_id"] != mine["user_message_id"])
+        and c.is_our_letter(e["text"], mark) for e in t["inputs"]) for t in turns):
+        # The prompt list does not supply the native message ids used by _match.
+        return "ambiguous", ""
+
+    root = manifest.get("latestRootBlobIdHex")
+    binding = [mine["turn_id"], mine["user_message_id"], mark.get("turn_id"), mark.get("letter_sha256")]
+    before, end, final, proof, dismissed = count, count, "", "clear", set()
+    digest, left, separated, gap = hashlib.sha256(), PROMPT_LOOKBACK * PROMPT_WINDOWS, False, False
+    saved = mark.get(PROMPT_SCAN)
+    saved = saved if isinstance(saved, dict) else {}
+    start, old_end = saved.get("before"), saved.get("end")
+    look[PROMPT_LOOKED] = True
+    if (saved.get("binding") == binding and type(start) is int and type(old_end) is int
+            and 0 < start < old_end <= count and (old_end < count or saved.get("root") == root)):
+        span = old_end - start
+        if span > _PROMPT_RECHECK_ROWS:
+            look["prompt_limit"] = True
+            return "ambiguous", ""
+        same_head = old_end == count
+        if same_head and saved.get("gap") and not _prompt_present(conn, start - 1):
+            # The old fold is still only a candidate. Recheck its bytes before using it when the gap clears.
+            look[PROMPT_SCAN] = saved
+            return "pending", ""
+        prior, hit_limit = _prompt_span(conn, start, old_end)
+        if hit_limit and span >= left:  # a fresh scan could not go farther than this fold
+            look["prompt_limit"] = True
+            return "ambiguous", ""
+        if prior is not None and prior.hexdigest() == saved.get("span_sha256"):
+            separate = same_head or saved.get("separated") is True
+            if not separate:
+                raw = _prompt_bytes(conn, _prompt_id(conn, old_end))
+                left -= 1
+                row = _reply_prompt(raw) if raw is not None else {}
+                text = c.text_of(row.get("content")) if row.get("role") == "user" else ""
+                personal, body = _personal_input(text)
+                separate = personal and not (c.is_our_letter(text, mark) or c.is_our_letter(body, mark))
+            if separate:
+                before, end, digest = start, old_end, prior
+                final, proof, dismissed = saved["final"], saved["proof"], set(saved["dismissed"])
+                separated = saved.get("separated") is True
+
+    for n in range(before - 1, max(-1, before - left - 1), -1):
+        blob_id = _prompt_id(conn, n)
+        raw = _prompt_bytes(conn, blob_id)
+        if raw is None:
+            gap = True
+            break  # retry this row; do not advance through bytes that might still be written
+        before = n
+        _hash_prompt(digest, blob_id, raw)
+        record = _reply_prompt(raw)
+        role, content = record.get("role"), record.get("content")
+        if role not in ("user", "assistant", "tool", "system") or not isinstance(content, (str, list)):
+            if proof != "answered":
+                proof = "ambiguous"
+            continue
+        text = c.text_of(content).strip() if role == "user" or role == "assistant" and not final else ""
+        if role == "user":
+            personal, body = _personal_input(text)
+            if c.is_our_letter(text, mark) or personal and c.is_our_letter(body, mark):
+                return (proof, final) if final and final != "work" else ("ambiguous", "")
+            if personal:  # the block above belongs to a different personal input
+                final, proof, dismissed = "", "clear", set()
+                separated = True
+            elif "<user_query>" in text and proof != "answered":
+                proof = "ambiguous"
+            continue
+        if role == "system":
+            continue
+        parts = [p for p in content if isinstance(p, dict)] if isinstance(content, list) else []
+        if isinstance(content, list) and len(parts) != len(content) and proof != "answered":
+            proof = "ambiguous"
+        work = role == "tool" or any(p.get("type") == "tool-call" for p in parts)
+        if not final and (text or work):
+            final = "work" if work else hashlib.sha256(text.encode()).hexdigest()
+        if proof != "answered":
+            proof = _scan_cards(parts, dismissed, proof)
+    else:
+        if before == 0:
+            return "ambiguous", ""  # a complete prompt list cannot align the final to this input
+        look["prompt_limit"] = True
+
+    if 0 < before < end:
+        look[PROMPT_SCAN] = {"binding": binding, "root": root, "before": before, "end": end,
+                             "span_sha256": digest.hexdigest(), "final": final, "proof": proof,
+                             "dismissed": sorted(dismissed), "separated": separated, "gap": gap}
+    return "pending", ""
 
 
 def held(conn) -> dict:
@@ -653,7 +856,18 @@ def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, curr
                 # cannot use that stop to certify a different execution; wait for its own completion.
                 return mine, "", None, "no record shows how the later execution on this letter ended"
         try:
+            card, final = _card_input(conn, look, mark, mine, turns) if current_root else ("clear", "")
+            if card == "pending":
+                return mine, "", None, (_PROMPT_LIMIT if look.get("prompt_limit") else
+                                         "the chat's prompt list cannot rule out a person's answer to a question")
+            if card == "ambiguous" and look.get("prompt_limit"):
+                return mine, "ambiguous", None, _PROMPT_LIMIT
             mine = _words(conn, mine)
+            if mine["reply"]:
+                if card == "ambiguous" or final and final != hashlib.sha256(mine["reply"].strip().encode()).hexdigest():
+                    return mine, "ambiguous", None, "the chat's prompt list cannot establish a separate answer to this letter"
+                if card == "answered":
+                    return mine, "ambiguous", None, _SHARED
         except Unreadable as exc:
             return mine, "", None, str(exc)
         return (mine, "replied", mine["reply"], "") if mine["reply"] else (mine, "ambiguous", None, _WORDLESS)

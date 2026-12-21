@@ -311,6 +311,71 @@ test('the Access step says what a Reviewer tick means under the chosen Access, r
     }, { prepare });
 });
 
+// The Access note's two states by their words, whatever the punctuation.
+const UNREAD_NOTE = /reviewers will be prepared from your connected access/i;
+const ZERO_NOTE = /main model reviews alone/i;
+const accessNote = (doc) => doc.getElementById('root').innerHTML.match(/data-reviewers-note>([^<]*)</)?.[1] || '';
+
+// A list not read yet is no zero; a read empty one, Off too, is the list Start saves (`keeps_posted`): Main reviews alone.
+test('the Access note tells a list not read yet from an empty one', async () => {
+    const reviewIndex = BOOTSTRAP.stepOrder.indexOf('review_mode');
+    const stepOrder = [...BOOTSTRAP.stepOrder.slice(reviewIndex), ...BOOTSTRAP.stepOrder.slice(0, reviewIndex)];
+    for (const [query, availableSubagents, said] of [['unread', null, UNREAD_NOTE],
+        ['empty', { enabled: true, items: [] }, ZERO_NOTE], ['empty-off', { enabled: false, items: [] }, ZERO_NOTE],
+        ['disabled', { enabled: true, items: [{ subagent_id: 'reviewer_one', review_eligible: true, enabled: false,
+            recommended_use: 'Reviews changes.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } }] }, ZERO_NOTE]]) {
+        const bootstrap = { ...BOOTSTRAP, stepOrder, initialState: { ...BOOTSTRAP.initialState, availableSubagents } };
+        await withWizard(bootstrap, `reviewers-note-${query}`, async ({ doc }) => {
+            assert.match(accessNote(doc), said, query);
+            if (said === ZERO_NOTE) assert.match(accessNote(doc), /enable an agent.*Reviewer.*Available subagents/i);
+            assert.doesNotMatch(accessNote(doc), said === ZERO_NOTE ? UNREAD_NOTE : ZERO_NOTE, query);
+        });
+    }
+});
+
+// Access may open before the preview answers: the note says the list is still to come, and the late answer repaints
+// the held note in place (no rebuilt step), here with an empty list.
+test('a late preview repaints the Access note from a list to come to its zero', async () => {
+    const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
+    const held = [];
+    const reply = (body) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+    const fetch = async (url, init = {}) => {
+        if (String(url) === '/api/model-catalog?view=sources' || String(url).startsWith('/api/onboarding/model-catalog')) return reply(subscription.catalog);
+        if (String(url) === '/api/claudexor/status') return reply(subscription.status);
+        if (String(url) !== '/api/onboarding/subagents/preview') return reply({});
+        const payload = JSON.parse(init.body);
+        const body = { ok: true, available_subagents: { enabled: true, items: [] },
+            model_settings: Object.fromEntries(Object.keys(subscription.preview.model_settings).map((key) => [key, payload[key]])) };
+        return new Promise((resolve) => held.push(() => resolve(reply(body))));
+    };
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const note = { textContent: '' };
+    const prepare = (doc) => {
+        const root = doc.getElementById('root');
+        const query = root.querySelector;
+        root.querySelector = (selector) => (selector === '[data-reviewers-note]' ? note : query(selector));
+    };
+    const bootstrap = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, mainModel: 'claudexor::codex=gpt-test',
+        fallbackModel: '', automaticModels: [] } };
+    await withWizard(bootstrap, 'reviewers-note-late', async ({ doc }) => {
+        await settle();
+        for (let next = 0; next < 2; next += 1) {   // Accounts → Models → Access, the preview held all the way
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+        }
+        assert.ok(held.length > 0, 'the preview is still out');
+        assert.match(accessNote(doc), UNREAD_NOTE);
+        assert.match(note.textContent, UNREAD_NOTE);
+        assert.doesNotMatch(note.textContent, ZERO_NOTE);
+        for (let round = 0; round < 3 && held.length; round += 1) {
+            held.splice(0).forEach((release) => release());
+            await settle();
+        }
+        assert.match(note.textContent, ZERO_NOTE);
+        assert.doesNotMatch(note.textContent, UNREAD_NOTE);
+    }, { fetch, prepare });
+});
+
 for (const authored of [false, true]) test(`Kimi Code wizard Finish ${authored ? 'keeps the chosen' : 'drops the proposed'} fallback`, { timeout: 3000 }, async () => {
     const route = 'openai-compatible@membership::k3.1-pro';
     const fallback = authored ? 'openrouter::fixture/owner-fallback' : BOOTSTRAP.initialState.fallbackModel;

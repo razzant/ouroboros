@@ -99,3 +99,51 @@ test('a list without rows needs no tick and says the main model reviews alone; a
     assert.equal(dom.pool['empty-text'].textContent, '');
     editor.destroy();
 });
+
+// Until its first preview answers, the setup editor keeps its host's placeholder: no 0/50, no "Reviewers: 0" and no
+// load failure, also when Finish is pressed early (noteSaveAttempt patches the pool lines in place). A failed read counts nothing.
+test('an editor whose first preview has not answered states no count and no failure', () => {
+    const dom = accessEditorDom();
+    const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null, baseline: 'generated' });
+    editor.paint();
+    editor.noteSaveAttempt();
+    assert.match(dom.html(), /Loading Available subagents/);
+    assert.equal(dom.pool.count.textContent, '');
+    assert.match(editor.validate()[0], /still loading/);
+    editor.setPreviewFailure(new Error('Engine unavailable.'));
+    assert.match(editor.validate()[0], /Engine unavailable/);
+    assert.match(dom.html(), /Could not prepare agent suggestions.*Accounts/);
+    assert.doesNotMatch(dom.html(), /saved configuration/i);
+    assert.equal(dom.html().split('Engine unavailable').length, 2, 'one diagnostic in Details');
+    assert.doesNotMatch(dom.html(), /0\/50|Reviewers: 0/, 'a failed first read counts nothing');
+    assert.equal(dom.pool.count.textContent, '');
+    editor.previewStarted();
+    assert.match(dom.html(), /Loading Available subagents/);
+    assert.match(editor.validate()[0], /still loading/);
+    editor.applyGeneratedPreview({ available_subagents: setting([apiRow({ review_eligible: true })]) });
+    assert.match(dom.html(), /1\/50/);
+    assert.equal(dom.pool.count.textContent, 'Reviewers: 1');
+    editor.destroy();
+});
+
+// "Save without reviewers" answers the list it was given for: a generated preview that replaces the list asks again,
+// the same list keeps it, and an explicit discard (Reload saved agents) takes it with the draft.
+test('a replaced or discarded list asks again for Save without reviewers; the same list keeps it', () => {
+    const dom = accessEditorDom();
+    const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null, baseline: 'generated' });
+    const preview = (items) => editor.applyGeneratedPreview({ available_subagents: setting(items) });
+    preview([apiRow()]);
+    dom.toolbar.allowEmpty.toggle(true);
+    preview([apiRow()]);
+    assert.equal(editor.allowEmptyReviewPool, true, 'the same list keeps its confirmation');
+    preview([apiRow({ review_eligible: true }), sessionRow()]);
+    dom.row(0).querySelector('[data-subagent-field="enabled"]').toggle(false);
+    assert.deepEqual([editor.allowEmptyReviewPool, dom.toolbar.allowEmpty.checked], [false, false], 'a replaced list asks again');
+    assert.match(editor.validate().join(' '), /Save without reviewers/);
+    dom.toolbar.allowEmpty.toggle(true);
+    editor.discardDraft();
+    assert.equal(editor.allowEmptyReviewPool, false, 'a discarded draft takes its confirmation');
+    preview([apiRow({ review_eligible: true, enabled: false }), sessionRow()]);  // the saved list read back
+    assert.deepEqual([editor.allowEmptyReviewPool, dom.toolbar.allowEmpty.checked], [false, false]);
+    editor.destroy();
+});

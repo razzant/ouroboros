@@ -1,4 +1,4 @@
-"""Room notices the skill owes: that another program's settings changed, and that a kept answer waits to be read.
+"""Room notices the skill owes: settings changes, late delivery facts, and kept answers waiting to be read.
 
 Each is one passive line through the host's keyed ``POST /project-notice`` (no model turn, no mirror). It is written
 down before it is sent, with its key, text and room exactly as decided (``Outbox.owe_notice``), and stays owed until
@@ -71,6 +71,9 @@ class Notices:
         if not self._host_ok() or _over(live):
             return None, ""
         still = self._room_still(row)
+        if still and key.startswith("peer-placement:"):
+            source = self._source_state(row)
+            still = False if source == "gone" else None if source else True
         if not self._host_ok() or _over(live):  # reading the placement can outlast Panic's start or this run's end
             return None, ""
         if still is None:

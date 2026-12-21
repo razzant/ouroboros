@@ -160,6 +160,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("OUROBOROS_BOOT_RUNTIME_MODE", raising=False)
     monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "")
     monkeypatch.setattr(queue, "DRIVE_ROOT", data)
+    # Publication writes the saved queue, queue.alive and the dispatch file beside this path: this data's
+    # state, never the session's, where a later test's Stop or context build would read a running row.
+    monkeypatch.setattr(queue, "QUEUE_SNAPSHOT_PATH", data / "state" / "queue_snapshot.json")
+    monkeypatch.setattr(queue, "QUEUE_PUBLICATION", None)
     monkeypatch.setattr(queue, "PENDING", [])
     monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(queue, "ADMISSION_RESERVATIONS", {})

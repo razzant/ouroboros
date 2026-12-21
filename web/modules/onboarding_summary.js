@@ -51,7 +51,8 @@ const noteHtml = (attr, text) => `<div class="wizard-inline-note" ${attr}${text 
  * Summary's lead where a first state is still to come); `localSlot(slot)`: the local runtime serves the role;
  * `accessLabel(mode)`: an Access level in words; `keyWords(key)`: a built-in key's choices in words; `reads()`: what the
  * wizard has read of this draft, `{ api, subscription, local, profile, connected, sources, draft, catalog, agents:
- * { snapshot, catalogKnown, seats }, mainBinding, tiers }`; `seats` maps an agent's id to its review seat (`reviewSeat`);
+ * { snapshot, catalogKnown, seats, loaded, previewError }, mainBinding, tiers }`; `seats` maps an agent's id to its review
+ * seat (`reviewSeat`); `loaded` false: the list is a placeholder its first preview has not answered (`previewError`: refused);
  * `tiers`: the kept old tier and the roles picked since (`{ tier, chosen }`), which Start fills as it shows (setupTiers).
  */
 export function createSummaryStep({ contract = {}, state, consciousness, localSlot, accessLabel, keyWords, reads }) {
@@ -84,10 +85,13 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         return `${inherits ? `Uses ${from} · ` : ''}${facets.join(' · ')}`;
     }
 
+    // A placeholder before the first successful preview carries no count or reviewer assignment.
+    const unread = ({ agents }) => agents.loaded === false ? (agents.previewError ? 'Could not be prepared' : 'Being prepared') : '';
+
     function agentsValue(read) {
         const labels = familyLabels(state.agentsConnected, read.agents.snapshot, { catalogKnown: read.agents.catalogKnown });
         const count = (read.catalog?.items || []).length;
-        const actors = `${count} Available subagent${count === 1 ? '' : 's'}`;
+        const actors = unread(read) || `${count} Available subagent${count === 1 ? '' : 's'}`;
         if (!labels.length) return `${actors} · API/local access only`;
         if (state.skipSubscriptionPresets) return `${actors} · ${labels.join(', ')} connected · automatic subscription preset skipped`;
         return `${actors} · ${labels.join(', ')} connected`;
@@ -152,7 +156,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 ...slots.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''),
                     roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)).join(' → ') || 'None']),
                 ['Agents', agentsValue(read)],
-                ['Reviewers', reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id), connections)).join('; ')
+                ['Reviewers', unread(read) || reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id), connections)).join('; ')
                     || 'None — the main model reviews alone']],
         };
     }

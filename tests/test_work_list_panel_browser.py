@@ -5,8 +5,8 @@ The real SPA (room_work.js, room_work.css, ui.css) in Chromium and WebKit over t
 awkward names and actions the product really shows. Four oracles; the geometry and material ones are falsified in-test
 (a translucent sheet and a wrong edge must fail them) and the rest by the recorded source mutations:
 
-* geometry: the sheet hangs under the capsules, from the status capsule's left edge to the bar's last control, a gap
-  below the capsule, and follows the bar when it resizes;
+* geometry: the sheet hangs under the capsules, from the status capsule to the bar's last control (at most a reading
+  column wide), a gap below the capsule, and follows the bar when it resizes;
 * material: its own opaque sheet, float shadow and sheet radius, the same whatever its ARIA role, and no pixel of what
   lies under it shows through (a differential screenshot over deliberately loud content), nor through a row's menu;
 * containment: names clamp, targets stay inside the sheet and reachable, nothing overflows sideways;

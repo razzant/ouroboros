@@ -28,6 +28,10 @@ def _isolate_queue(monkeypatch, tmp_path, tasks):
 
     pending = [dict(task) for task in tasks]
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
+    # A Stop miss also consults the saved queue and its restore handoff.
+    monkeypatch.setattr(queue, "QUEUE_SNAPSHOT_PATH", tmp_path / "state" / "queue_snapshot.json")
+    monkeypatch.setattr(queue, "QUEUE_PUBLICATION", None)
+    monkeypatch.setattr(queue, "PRIOR_DIRECT_ROOTS", {})
     monkeypatch.setattr(queue, "PENDING", pending)
     monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(workers, "WORKERS", {}, raising=False)

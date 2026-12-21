@@ -17,6 +17,7 @@ import pytest
 
 from ouroboros import process_custody
 from ouroboros.process_custody import PARENT_PID_ENV, _orphaned_at_start
+from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401 (autouse fixture)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="lifeline is POSIX-only")
