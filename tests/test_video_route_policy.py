@@ -3,11 +3,16 @@
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ouroboros import config, openrouter_attribution, provider_connections, video_routes
 from ouroboros.gateways import video_api
-from ouroboros.serving_preferences import save_serving_preference, set_work_route_choice
+from ouroboros.llm_route_options import with_work_route_options
+from ouroboros.route_health import connection_revision_key
+from ouroboros.serving_preferences import (
+    record_observed_refusal, resolve_standing_layers_for_dispatch, save_serving_preference, set_work_route_choice,
+)
 from tests._safety_fixtures import settings_install
 
 _NEW = "fixture/new-video-99"
@@ -106,7 +111,8 @@ def test_discovery_refuses_invalid_selector_before_fetch(settings_install, selec
         video_routes.discover_video_models(_context(settings_install), selector)
 
 
-def test_video_composes_compatible_settings_standing_and_work_owner_constraints(settings_install):
+def test_video_composes_compatible_settings_standing_and_work_owner_constraints(settings_install, monkeypatch):
+    monkeypatch.setattr(video_routes, "get_runtime_mode", lambda: "pro")
     path = settings_install
     # The flat setting stores JSON text; a connection row can store a mapping.
     _save(path, OPENROUTER_API_KEY="fixture-default", OUROBOROS_OR_PROVIDER=json.dumps({
@@ -132,19 +138,101 @@ def test_video_composes_compatible_settings_standing_and_work_owner_constraints(
 
 @pytest.mark.parametrize("work", [
     {"only": ["Azure"]}, {"ignore": ["Google"]}, {"data_collection": "allow"},
-    {"zdr": True}, {"allow_fallbacks": False}, {"max_price": {"completion": 1}},
+    {"zdr": True}, {"allow_fallbacks": False}, {"max_price": {"completion": 1}}, {"sort": "price"},
 ])
-def test_video_refuses_a_policy_it_cannot_honor(settings_install, work):
+@pytest.mark.parametrize("by", ["owner_words", "mind"])
+def test_video_refuses_a_policy_it_cannot_honor(settings_install, monkeypatch, work, by):
+    monkeypatch.setattr(video_routes, "get_runtime_mode", lambda: "pro")
     path = settings_install
     _save(path, OPENROUTER_API_KEY="fixture-default", OUROBOROS_OR_PROVIDER='{"data_collection":"deny","only":["Google"]}')
     ctx = _context(path)
-    assert video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx).policy["data_collection"] == "deny"
-    set_work_route_choice(ctx, _MODEL, work, by="owner_words", basis={"text": "Test policy"})
+    before = video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx)
+    assert before.policy["data_collection"] == "deny"
+    set_work_route_choice(ctx, _MODEL, work, by=by, basis={"source": "chat", "cited": "Test policy"})
     assert video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx) is None
     # The current owner policy for creation does not rewrite the identity of an already submitted job.
-    assert video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx, for_recovery=True)
-    set_work_route_choice(ctx, _MODEL, work, by="mind")
-    assert video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx).policy["data_collection"] == "deny"
+    read = video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx, for_recovery=True)
+    assert read.policy == {} and (read.identity, read.payer, read.recipient) == (before.identity, before.payer, before.recipient)
+
+
+def test_video_standing_and_work_choices_reach_only_their_video_post(settings_install, monkeypatch):
+    path = settings_install
+    monkeypatch.setattr(video_routes, "get_runtime_mode", lambda: "pro")
+    _save(path, OPENROUTER_API_KEY="fixture-default", OUROBOROS_OR_PROVIDER='{"ignore":["Together"]}',
+          OUROBOROS_CONNECTIONS=[{"kind": "openrouter", "name": "team", "api_key": "fixture-team"}])
+    ctx = _context(path)
+    save_serving_preference(_MODEL, {"data_collection": "deny"}, by="mind", drive_root=path.parent)
+    set_work_route_choice(ctx, _NAMED, {"only": ["Azure"]})
+    other_model = "openrouter::fixture/other-video"
+    ctx.active_model = other_model  # a route choice here cannot select or constrain _MODEL
+    set_work_route_choice(ctx, other_model, {"zdr": True})
+    requests = []
+
+    def handle(req):
+        requests.append((req.method, str(req.url), req.headers["Authorization"], json.loads(req.content)))
+        return httpx.Response(202, json={"id": "fixture-job", "status": "pending"})
+
+    monkeypatch.setattr(video_api, "_client", lambda timeout: httpx.Client(
+        transport=httpx.MockTransport(handle), timeout=timeout))
+
+    def post(model):
+        route = video_routes.resolve_video_route(model, path.parent, ctx=ctx)
+        body = video_api.generation_body(route.target, route.wire_model, "Paper boat", duration=4,
+                                         resolution="720p", aspect_ratio="16:9", provider_policy=route.policy)
+        assert video_api.start_video(route.target, body)["status"] == "pending"
+
+    post(_MODEL)
+    post(_NAMED)
+    set_work_route_choice(ctx, _MODEL, {"ignore": ["Fireworks"]})
+    post(_MODEL)
+    set_work_route_choice(ctx, _MODEL, {})
+    post(_MODEL)
+    body = {"model": _NEW, "prompt": "Paper boat", "duration": 4, "resolution": "720p", "aspect_ratio": "16:9"}
+    assert requests == [("POST", f"{_OR_BASE}/videos", f"Bearer fixture-{account}", {**body, "provider": policy})
+                        for account, policy in (
+                            ("default", {"ignore": ["Together"], "data_collection": "deny"}),
+                            ("team", {"ignore": ["Together"], "only": ["Azure"]}),
+                            ("default", {"ignore": ["Fireworks", "Together"]}),
+                            ("default", {"ignore": ["Together"]}),
+                        )]
+    assert video_routes.resolve_video_route(f"{_MODEL}:floor", path.parent, ctx=ctx) is None
+    assert video_routes.resolve_video_route(f"{_MODEL}:nitro", path.parent, ctx=ctx) is None
+
+
+def test_video_owner_override_keeps_privacy_in_effective_cyber_pro_only(settings_install, monkeypatch):
+    path = settings_install
+    monkeypatch.setattr(video_routes, "get_runtime_mode", lambda: "cyber_pro")
+    _save(path, OPENROUTER_API_KEY="fixture-default", OUROBOROS_OR_PROVIDER='{"data_collection":"deny","only":["Google"]}')
+    ctx = _context(path)
+    # The verified work binding suppresses a mind standing layer, and replaces only the inherited Settings pool axis.
+    save_serving_preference(_MODEL, {"zdr": True}, by="mind", drive_root=path.parent)
+    assert video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx) is None
+    choice = set_work_route_choice(ctx, _MODEL, {"only": ["Azure"]}, by="owner_words",
+                                   basis={"source": "chat", "cited": "Use Azure for this work"})
+    expected = {"data_collection": "deny", "only": ["Azure"]}
+    assert video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx).policy == expected
+    ctx.task_metadata["runtime_mode_cap"] = "light"
+    assert video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx) is None
+    with with_work_route_options(choice.options, route=_MODEL, by=choice.by, runtime_mode="cyber_pro"):
+        assert video_routes.resolve_video_route(_MODEL, path.parent).policy == expected
+        assert video_routes.resolve_video_route(_MODEL, path.parent, ctx=ctx) is None
+    with with_work_route_options(choice.options, route=_MODEL, by=choice.by, runtime_mode="light"):
+        assert video_routes.resolve_video_route(_MODEL, path.parent) is None
+
+
+def test_video_chat_refusal_cannot_shed_a_matching_standing_privacy_choice(settings_install):
+    path = settings_install
+    _save(path, OPENROUTER_API_KEY="fixture-default", OUROBOROS_CONNECTIONS=[
+        {"kind": "openrouter", "name": "team", "api_key": "fixture-team"},
+    ])
+    first = video_routes.resolve_video_route(_NAMED, path.parent)
+    save_serving_preference(_NAMED, {"data_collection": "deny"}, by="mind", drive_root=path.parent)
+    rev = connection_revision_key(_NAMED, dispatch_account=first.target.get("dispatch_account", ""),
+                                  connection_document=first.target.get("connection_document", ""), use_local=False)
+    assert rev and record_observed_refusal(_NAMED, connection_revision=rev, status=400, drive_root=path.parent)
+    _, chat_layer, refusal = resolve_standing_layers_for_dispatch(_NAMED, path.parent, connection_revision=rev)
+    assert chat_layer is None and refusal["connection_revision"] == rev
+    assert video_routes.resolve_video_route(_NAMED, path.parent).policy == {"data_collection": "deny"}
 
 
 def test_video_uses_cached_names_only_to_intersect_selectors(settings_install, monkeypatch):

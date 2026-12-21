@@ -198,10 +198,13 @@ then sequence order for the same money reduction. The open-set indexes
   descriptor changes. Neither ends unknown spend or licenses a resend.
 - For an ended owner's video order, the same maintenance pass consults its
   fixed receipt records before closing open spend. `video_price_recovery`
-  names already settled orders owed an offline read of a possible late bill.
-  `video_order_receipts` uses the same job and payer evidence as `recover_video`;
-  conflicting bills and insufficient BYOK evidence stay unknown. The pass does
-  no provider request, media read, or settled-history scan.
+  addresses an order before a new receipt or billing mode can make a bill
+  complete, even while the row is open: another reader may settle without a
+  price. `video_order_receipts` uses the same attempt and payer evidence as
+  `recover_video`, including a retained raised-create failure with no job ID.
+  It preserves the first complete bill and its basis. Conflicting evidence or
+  an incomplete bill leaves the price unknown. The pass does no provider
+  request, media read, or settled-history scan.
 - A partial root index seeks possible handoffs (dispatched or unresolved),
   falling back to the old open index. Paused cards batch sends per owned
   payer (queue row, else metadata, else local). A display reads only published
@@ -606,11 +609,18 @@ Safety. AI/ML API uses reported prices only: a usable standard bill (zero includ
 `meta.usage.usd_spent`. A provisional zero does not price work; an unreadable amount with no valid bill sets
 `cost_invalid`. The bounded `meta.provider` can survive independently as `response_provider`, even on failure.
 Raised HTTP, returned body errors and SSE read the envelope's and nested error's usage and routing metadata
-together for billing and pre-work refusal. A BYOK label alone does not show work. Partial charges constrain a whole
+together for billing and pre-work refusal. Routing metadata constrains a bill; it does not supply one.
+Video applies the strict wallet rule to both raised creates and returned jobs: the bill needs a proved retail mode
+or a complete BYOK split, and missing or conflicting amounts stay unknown. A BYOK label alone does not show work. Partial charges constrain a whole
 bill and keep its late-receipt right. An attributed, fully read typed refusal can support a wire repair, while its
 routing evidence still vetoes a bare `usage.cost: 0`. A consistent
 explicit total (`total_cost_usd` on the envelope, `total_cost` or `total_cost_usd` in usage) or a complete wallet pair
 can still settle, including at zero. A received empty 401 establishes access refusal, not a bill.
+The failure reader exposes structural facts and an evidence address. It keeps failure bodies privately, without
+turning a usable response into a failure; `_response_failed` and `body_usability` classify the body. A raised response
+marks `stream_rejected` when its stream ended whole and was judged unusable, whatever it cost. If private retention
+fails, the evidence gap stays visible.
+Settlement prepares evidence outside the write transaction. Admission cannot veto recording provider spend that already occurred.
 Absent cash permits nonfinal text-token estimates, never media pricing;
 OpenRouter's sealed `unpriced_add_on` needs a reported total even after reconciliation.
 `provider_reported_cost_only` (non-public namespaces, compatible or relocated endpoints) bars public rates for

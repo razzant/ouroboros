@@ -32,8 +32,7 @@ from ouroboros._usage_response import (
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
 from ouroboros.transport_custody import (
-    ProcessingNotStarted, YieldedToOwnerTurn, attempt_custody_event_fields,
-    release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
+    ProcessingNotStarted, YieldedToOwnerTurn, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     HTTP_REFUSED, QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _number,
@@ -952,7 +951,8 @@ def _transition(reservation: AttemptReservation, state: str, **fields: Any) -> D
 
 
 def _transition_once(reservation: AttemptReservation, state: str, **fields: Any) -> Dict[str, Any]:
-    """Check authority and money, then write deltas atomically; a losing seq/revision returns the current row."""
+    """One transaction checks legality, dispatch authority and money, then writes summary deltas.
+    A losing seq/revision or source-state check returns the current row."""
     from ouroboros._usage_wait import transition_acquisition
     from ouroboros.usage_admission import row_accounting_stash
     from ouroboros.usage_ledger import is_abandoned_settlement
@@ -972,9 +972,9 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
                 return {"state": "unknown"}
             raise UsageAccountingError(f"unknown usage attempt {reservation.attempt_id}")
         if ((expected_seq is not None and current.get("seq") != expected_seq)
-                or (expected_revision is not None and current.get("revision") != expected_revision)):
-            return copy.deepcopy(current)
-        if state == "released" and current["state"] == "released":
+                or (expected_revision is not None and current.get("revision") != expected_revision)
+                or ((from_states := fields.pop("_from_states", None)) is not None and current["state"] not in from_states)
+                or state == current["state"] == "released"):
             return copy.deepcopy(current)
         abandoned = is_abandoned_settlement(current)
         if abandon_reason:
@@ -1109,10 +1109,10 @@ def terminalize_abandoned_attempt(
     expected_seq: Optional[int] = None,
     expected_revision: Optional[int] = None,
 ) -> str:
-    """Close proven abandonment in one CAS without pricing its bound.
+    """Close proven abandonment in one transaction without pricing its bound.
 
-    A concurrent settlement wins; a late receipt may replace this non-final
-    administrative settlement. Without usage, the reserved tariff survives."""
+    An expected sequence or revision leaves a concurrent settlement authoritative. A real late receipt may
+    replace this nonfinal administrative row. Without usage, the reserved evidence (a pinned tariff) survives."""
     normalized = dict(usage or {})
     measured = any(_reported_token_count(normalized, *keys) for keys in (
         ("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")))
@@ -1245,9 +1245,11 @@ def _settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cac
 
 
 def record_received_attempt(request: AttemptRequest, usage: Dict[str, Any], *, cost_usd=None, pending=False) -> AttemptReservation:
-    """Record past spend through the reducer without admitting another send.
+    """Record an already billed receipt; admission cannot veto past provider spend.
 
-    Pending work stays dispatched until final usage arrives."""
+    Already-started work can remain dispatched until its final usage arrives.
+    Receipts traverse the ordinary reducer without authorizing another send.
+    """
     request, scope = _merge_scope(request)
     root = _drive_root(scope.drive_root)
     policy = request.settlement_policy()
@@ -1303,15 +1305,17 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         return "settled"
     if isinstance(exc, ProcessingNotStarted) and refusal_conflicts(exc):
         exc.processing_refusal_conflict = True
+    if _usage_settlement.video_job_request(request):
+        from ouroboros.video_order_receipts import settle_raised_create
+
+        return settle_raised_create(reservation, exc, _transition, _settlement_fields, _return_physical_claim)
     payload = _retain_physical_failure(reservation, exc=exc, request=request)
     tier_conflict = getattr(exc, "processing_refusal_conflict", False)
     if release_pre_dispatch_attempt(reservation, exc):
         _return_physical_claim(reservation.attempt_id)
         return "released"
-    video_job = _usage_settlement.video_job_request(request)
-    if not video_job:  # A video endpoint's outcome is not evidence about its account's Chat route.
-        from ouroboros.route_health import observe_attempt_outcome
-        observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
+    from ouroboros.route_health import observe_attempt_outcome
+    observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
     # The sender's raise is known even if retaining its detailed failure was not possible.
     # Do not infer a remote outcome or a bill, or retire a bound receiver.
     end = {"_unbound_send_ended": not getattr(exc, "response_body_error", False)}
@@ -1323,24 +1327,23 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     stream_usage = getattr(exc, "stream_usage", None)
     usage, _, _ = usage_from_failure(payload, stream_usage, opencode_go=reservation.opencode_go, provider=provider,
                                      stream_meta=getattr(exc, "stream_meta", None))  # Counters and invalid facts, not authority to settle a price.
-    priced = failure_settlement_price(exc, payload, provider, opencode_go=reservation.opencode_go, facts=usage, video_job=video_job)
+    priced = failure_settlement_price(exc, payload, provider, opencode_go=reservation.opencode_go, facts=usage)
     named = _usage_settlement.failure_upstream(exc, payload, provider)  # this attempt's own serving label, any outcome
     if isinstance(exc, ProcessingNotStarted) and not tier_conflict and not (reservation.opencode_go and priced):
         _transition(reservation, "settled", cost_usd=priced[1] if priced else None,
                     cost_final=priced is not None, settle_reason="processing_not_started", **named,
                     **chat_usage_fields(exc, reservation.attempt_id), **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
-    if not tier_conflict and (not priced or video_job and priced[1] == 0) and (
-            reason := openrouter_free_rejection(reservation, request, exc, payload, cost_invalid=usage.get("cost_invalid", False))):
-        _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason,
-                    **physical_timing_fields(exc, reservation.attempt_id))
-        return "settled"
     if priced:
         # A reconciled provider bill settles, a reported zero included, even with work evidence.
         usage, cost, final = priced  # in the row, the reply's own label (``named``) outranks its usage report's
         settle_attempt(reservation, {**usage, **named}, cost_usd=cost, cost_final=final, token_source=exc)
         return "settled"
-    if (not video_job and not tier_conflict and not usage.get("_failure_price_disputed")
+    if not tier_conflict and (reason := openrouter_free_rejection(reservation, request, exc, payload)):
+        _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason,
+                    **physical_timing_fields(exc, reservation.attempt_id))
+        return "settled"
+    if (not tier_conflict and not usage.get("_failure_price_disputed")
             and isinstance(stream_usage, dict) and stream_usage and not any(
             isinstance(frame, dict) and frame.get("object") == "response" for frame in getattr(exc, "stream_prior_usage", None) or ())):
         _, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, opencode_go=reservation.opencode_go)
@@ -1350,11 +1353,8 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
             settle_attempt(reservation, {**named, **usage}, cost_usd=None, cost_final=False, token_source=exc,
                            estimate_cache_ttl=_usage_settlement.frame_estimate_ttl(reservation, request, exc))
             return "settled"
-    cause = attempt_custody_event_fields(exc).get("transport_cause_type")
-    suffix = f" [cause: {cause}]" if cause else ""
-    # Suffix leads: a verbose provider body must not truncate it away (mark_unresolved keeps 500 chars).
-    mark_unresolved(reservation, f"{type(exc).__name__}{suffix}: {exc}", token_source=exc, **named,
-                    cost_invalid=(provider == "aimlapi" or video_job) and bool(usage.get("cost_invalid")), _response_end=end)
+    mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
+                    cost_invalid=provider == "aimlapi" and bool(usage.get("cost_invalid")), _response_end=end)
     return "unresolved"
 
 

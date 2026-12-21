@@ -343,8 +343,12 @@ def test_unknown_create_without_id_does_not_retire_a_bound_receiver(request_job,
     pytest.param(429, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {}, 0.0, id="rate-refusal"),
     pytest.param(499, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {}, None, id="cancelled-unknown"),
     pytest.param(502, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {}, None, id="server-error-unknown"),
-    pytest.param(502, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .21}, .21, id="server-error-bill"),
-    pytest.param(400, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .21}, .21, id="contrary-bill-wins"),
+    pytest.param(502, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .21}, None, id="bare-amount-may-be-fee"),
+    pytest.param(400, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .21}, None, id="bare-amount-is-no-refusal"),
+    pytest.param(502, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .21, "is_byok": False}, .21,
+                 id="server-error-retail-bill"),
+    pytest.param(400, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": .21, "is_byok": False}, .21,
+                 id="contrary-retail-bill-wins"),
     pytest.param(400, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": -.21}, None, id="negative-is-not-free"),
     pytest.param(403, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": 0, "is_byok": True}, None, id="byok-partial"),
     pytest.param(403, "POST", "https://openrouter.ai/api/v1/videos", "openrouter", {"cost": 0, "is_byok": "true"}, None, id="byok-malformed"),
@@ -378,8 +382,8 @@ def test_create_failure_bills_only_exact_cash_evidence_or_documented_rejection(r
     assert row["state"] == ("settled" if price is not None else "unresolved")
     assert row.get("cost_basis") == (BYOK_COST_BASIS if usage.get("is_byok") is True and price is not None else None)
     if price == 0:
-        assert row["settle_reason"] == "video_create_rejected"
-    if usage.get("cost", 0) < 0 or usage.get("is_byok") == "true":
+        assert row["settle_reason"] == "video_create_rejected" and row["physical_failure"]["video_create_rejected"] is True
+    if usage.get("cost", 0) < 0 or usage.get("is_byok") == "true" or usage.get("cost") and "is_byok" not in usage:
         assert row.get("cost_invalid") is True
 
 
@@ -408,3 +412,189 @@ def test_bare_create_error_zero_needs_independent_refusal_proof(request_job, sta
     assert row.get("cost_usd") == (0.0 if refused else None)
     assert bool(row.get("cost_final")) is refused
     assert row.get("settle_reason") == ("video_create_rejected" if refused else None)
+
+
+def _raise_create(req, monkeypatch, payload, status, attempts, *, publish_request=True, payer="openrouter"):
+    from ouroboros import video_order_receipts as receipts
+
+    error = VideoAPIError("VIDEO_PROVIDER_REJECTED", "Synthetic response", status_code=status)
+    _attach_receipt(error, httpx.Response(status, json=payload), "POST", "https://openrouter.ai/api/v1/videos",
+                    time.monotonic() + 30)
+
+    def before(reservation):
+        attempts.append(reservation)
+        if publish_request:
+            receipts.publish(req.drive_root, req.task_id, reservation.attempt_id, req.model, "request", {
+                "identity": [payer, "work", "synthetic-endpoint", req.connection_revision], "recipient": "synthetic-bound",
+                "backend": "openrouter"}, None)
+
+    def send():
+        raise error
+
+    with pytest.raises(VideoAPIError):
+        ua.execute_physical_attempt(req, send, before_dispatch=before, task_receiver=False)
+    return _row(attempts[0])
+
+
+@pytest.mark.parametrize("usage,metadata,price", [
+    pytest.param({"cost": .21}, {"is_byok": False}, .21, id="metadata-retail"),
+    pytest.param({"cost": .21}, {"is_byok": True}, None, id="metadata-byok-fee-only"),
+    pytest.param({"cost": .21, "is_byok": False}, {"is_byok": True}, None, id="contradicting-carriers"),
+    pytest.param({"cost": .05, "cost_details": {"upstream_inference_cost": .40}}, {"usage": {"is_byok": True}}, .45,
+                 id="metadata-usage-byok-split"),
+])
+def test_create_failure_reads_nested_billing_mode(request_job, monkeypatch, usage, metadata, price):
+    payload = {"error": {"code": 502, "message": "Synthetic error", "usage": usage, "metadata": metadata}}
+    row = _raise_create(request_job, monkeypatch, payload, 502, [])
+    assert row["state"] == ("settled" if price is not None else "unresolved")
+    assert row.get("cost_usd") == price and (row.get("cost_final") is True) == (price is not None)
+    assert row.get("cost_basis") == (BYOK_COST_BASIS if price == .45 else None)
+    assert (row.get("cost_invalid") is True) == (price is None)
+
+
+@pytest.mark.parametrize("fallback_fails", [False, True], ids=["fallback-ends-send", "fallback-fails-stays-dispatched"])
+@pytest.mark.parametrize("task_receiver", [True, False], ids=["bound", "unbound"])
+def test_failed_terminal_write_falls_back_to_one_bounded_unresolved_write(request_job, monkeypatch, task_receiver,
+                                                                          fallback_fails):
+    req = request_job
+    write_task_result(req.drive_root, req.task_id, "running", root_task_id=req.root_task_id)
+    monkeypatch.setattr(usage_store.Txn, "record_evidence",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("synthetic evidence store failure")))
+    transition, writes = ua._transition, []
+
+    def contended(reservation, state, **fields):
+        writes.append((state, "_from_states" in fields))
+        if state == "unresolved" and ("_from_states" not in fields or fallback_fails):
+            raise usage_store.UsageLockUnavailable("synthetic row contention")
+        return transition(reservation, state, **fields)
+
+    monkeypatch.setattr(ua, "_transition", contended)
+    attempts = []
+    error = VideoAPIError("VIDEO_OUTCOME_UNKNOWN", "response could not be read", status_code=502)
+    with model_wait.task_model_wait_scope(task={"id": req.task_id, "root_task_id": req.root_task_id, "_attempt": 1},
+            drive_root=req.drive_root, event_queue=None, worker_slot_held=True):
+        with pytest.raises(VideoAPIError) as caught:
+            ua.execute_physical_attempt(req, lambda: (_ for _ in ()).throw(error), before_dispatch=attempts.append,
+                                        task_receiver=task_receiver)
+        assert caught.value is error  # the sender's own failure reaches the caller either way
+        row = _row(attempts[0])
+    assert writes[-2:] == [("unresolved", False), ("unresolved", True)]
+    assert "physical_failure" not in row and row.get("cost_usd") is None and not row.get("cost_final")
+    if fallback_fails:
+        assert row["state"] == "dispatched" and not row.get("local_response_ended")
+        return
+    assert row["state"] == "unresolved" and row["reason"].startswith("failure_accounting_failed:")
+    assert bool(row.get("local_response_ended")) is not task_receiver  # a bound receiver is never retired here
+    assert bool(row.get("local_answer_consumer_id")) is task_receiver
+
+
+def test_failed_terminal_write_fallback_never_reopens_a_closed_row(request_job, monkeypatch):
+    attempts, transition = [], ua._transition
+
+    def settle_then_fail(reservation, state, **fields):
+        stored = transition(reservation, state, **fields)
+        if state == "settled":
+            raise OSError("synthetic failure after the settlement committed")
+        return stored
+
+    monkeypatch.setattr(ua, "_transition", settle_then_fail)
+    row = _raise_create(request_job, monkeypatch, {"error": {"code": 400, "message": "Synthetic error"}}, 400, attempts,
+                        publish_request=False)
+    assert (row["state"], row["cost_usd"], row["settle_reason"]) == ("settled", 0.0, "video_create_rejected")
+
+
+def _orphan(req, monkeypatch, payload, status, *, payer="openrouter"):
+    """The failure was retained and addressed, but neither its row evidence nor its settlement was written."""
+    transition = ua._transition
+
+    def no_settle(reservation, state, **fields):
+        if state == "settled":
+            raise OSError("synthetic settlement contention")
+        return transition(reservation, state, **fields)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(usage_store.Txn, "record_evidence",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("synthetic evidence store failure")))
+        patched.setattr(ua, "_transition", no_settle)
+        row = _raise_create(req, patched, payload, status, [], payer=payer)
+    assert row["state"] == "unresolved" and "physical_failure" not in row and not row.get("cost_final")
+    assert row["local_response_ended"] is True  # the unbound sender's raise is known
+    return row
+
+
+@pytest.fixture
+def bound_job(request_job):
+    return replace(request_job, provider_receipt_binding={"api_surface": "video_generation", "recipient": "synthetic-bound",
+                                                          "model": request_job.model,
+                                                          "dispatch_account": request_job.connection_revision})
+
+
+@pytest.mark.parametrize("status,usage,price,basis", [
+    pytest.param(400, {}, 0.0, None, id="refusal-proven-live"),
+    pytest.param(502, {"cost": .21, "is_byok": False}, .21, None, id="retail-bill"),
+    pytest.param(502, {"cost": .05, "is_byok": True, "cost_details": {"upstream_inference_cost": .40}}, .45,
+                 BYOK_COST_BASIS, id="byok-split"),
+])
+def test_replay_settles_an_orphaned_create_failure_once_offline(bound_job, monkeypatch, status, usage, price, basis):
+    from ouroboros.gateways import video_api
+
+    payload = {"error": {"code": status, "message": "Synthetic error", **({"usage": usage} if usage else {})}}
+    row = _orphan(bound_job, monkeypatch, payload, status)
+    monkeypatch.setattr(video_api, "openrouter_video_create_rejected", lambda *a: pytest.fail("no wire re-reading"))
+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: pytest.fail("no network"))
+    from ouroboros import video_order_receipts as receipts
+
+    stored = receipts.reconcile(bound_job.drive_root, row)
+    assert _row(SimpleNamespace(drive_root=bound_job.drive_root, attempt_id=row["attempt_id"]))["revision"] == stored["revision"]
+    assert (stored["state"], stored["cost_usd"], stored["cost_final"]) == ("settled", price, True)
+    assert stored.get("cost_basis") == basis and stored["revision"] == row["revision"] + 1  # one write
+    witness, _ref = receipts.read(bound_job.drive_root, bound_job.task_id, row["attempt_id"], "create_failure", bound_job.model)
+    assert stored["physical_failure"] == witness["physical_failure"]  # the lost failure facts return with the bill
+    assert stored["physical_failure"]["stage"] == "raised_exception" and stored["physical_failure"]["provider_status_code"] == status
+    assert stored["physical_failure"]["video_create_rejected"] is (price == 0.0)  # the proof outlives late_receipt
+    assert stored["settle_reason"] == "late_receipt"
+    assert receipts.reconcile(bound_job.drive_root, row) == stored  # a stale revision returns the newer row
+    assert receipts.reconcile(bound_job.drive_root, stored) == stored  # a final bill is never rewritten
+
+
+def test_replay_needs_the_proof_of_this_attempt_and_payer(bound_job, monkeypatch):
+    from ouroboros import video_order_receipts as receipts
+    from ouroboros.observability import write_blob
+
+    refusal = {"error": {"code": 400, "message": "Synthetic error"}}
+    unproven = _orphan(bound_job, monkeypatch, {"error": {"code": 502, "message": "Synthetic error"}}, 502)
+    assert receipts.read(bound_job.drive_root, bound_job.task_id, unproven["attempt_id"], "create_failure", bound_job.model) is None
+    assert receipts.reconcile(bound_job.drive_root, unproven) == unproven  # no bill, no refusal: untouched
+
+    other_payer = _orphan(bound_job, monkeypatch, refusal, 400, payer="aimlapi")
+    assert receipts.reconcile(bound_job.drive_root, other_payer) == other_payer
+
+    foreign = _orphan(bound_job, monkeypatch, refusal, 400)
+    _manifest, kept, _ref = read_call_payload(bound_job.drive_root, task_id=bound_job.task_id,
+                                              call_id=receipts.call_id(foreign["attempt_id"], "create_failure"))
+    assert kept["physical_failure"]["video_create_rejected"] is True
+    with ua._locked(bound_job.drive_root) as txn:  # the row names another retained failure than the record
+        txn.record_evidence(foreign["attempt_id"], {"physical_failure": {"stage": "raised_exception", "evidence_ref":
+            write_blob(bound_job.drive_root, {"attempt_id": "another-attempt", "body": refusal})}},
+            expected_revision=foreign["revision"])
+    current = _row(SimpleNamespace(drive_root=bound_job.drive_root, attempt_id=foreign["attempt_id"]))
+    assert receipts.reconcile(bound_job.drive_root, current) == current
+    assert current["state"] == "unresolved" and not current.get("cost_final")
+
+
+def test_fixed_raised_create_requires_the_original_request_bytes(bound_job, monkeypatch):
+    from ouroboros import video_order_receipts as receipts
+    from ouroboros.observability import persist_call
+
+    refusal = {"error": {"code": 400, "message": "Synthetic error"}}
+    row = _orphan(bound_job, monkeypatch, refusal, 400)
+    root, task, model, attempt = bound_job.drive_root, bound_job.task_id, bound_job.model, row["attempt_id"]
+    request, ref = receipts.read(root, task, attempt, "request", model)
+    witness, _ = receipts.read(root, task, attempt, "create_failure", model)
+    assert witness["request_sha256"] == ref["sha256"]
+    # Same task, provider, connection, recipient token, invocation ID and model; different retained request.
+    replacement = {**request, "identity": [*request["identity"][:2], "other-endpoint", request["identity"][3]]}
+    persist_call(root, task_id=task, call_id=receipts.call_id(attempt, "request"), call_type="video_api_request",
+                 payload=replacement, keep_raw=True, manifest={"invocation_id": attempt, "model": model})
+    assert receipts.reconcile(root, row) == row
+    assert _row(SimpleNamespace(drive_root=root, attempt_id=attempt)) == row

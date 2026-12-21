@@ -1168,16 +1168,14 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
     """Terminal bills agree; older snapshots can be lower. Only AI/ML API can fill a missing bill from metadata."""
     hints = [node for meta in (*routing, *(m for body, _, _ in reports for m in _metadata_carriers(body)))
              for node in (meta, meta.get("usage")) if isinstance(node, dict)]
-    modes = [node["is_byok"] for node in (*hints, *(n for body, _, raw in reports for n in (body, raw))) if "is_byok" in node]
-    has_byok = any(mode is True for mode in modes)
+    has_byok = (any(node.get("is_byok") is True for node in hints)
+                or any(body.get("is_byok") is True or raw.get("is_byok") is True for body, _, raw in reports))
     chosen, basis, confirmed_zero = None, "", False
     meta_amounts = {provider_cost_value(aimlapi_reply_meta(body, provider, "usage", "usd_spent"))
                     for body, _, _ in reports[:terminal_count]} - {None} if provider == "aimlapi" else set()
     gateway_min = upstream_min = unlabelled_min = 0.0
     malformed = partial_wallet = False
     conflict = _FailureBill(invalid=True, disputed=True)
-    if strict_wallet and (any(type(mode) is not bool for mode in modes) or has_byok and False in modes):
-        return conflict
     for index, (body, sdk_total, raw) in enumerate([*reports, *((None, None, node) for node in hints)]):
         total = body.get("total_cost_usd") if body is not None else None
         meta = aimlapi_reply_meta(body, provider, "usage", "usd_spent") if not prefer_standard else None
@@ -1210,18 +1208,6 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
         return bill
     disputed = (chosen is None and (partial_wallet or minimum > 0)) or (strict_wallet and has_byok and not basis)
     return _FailureBill(None if disputed else chosen, basis, malformed or disputed, confirmed_zero or meta_amounts == {0.0}, disputed)
-
-
-def video_job_price(body: dict, byok: bool | None) -> tuple[float | None, bool, str]:
-    """Explicit USD from an unsuccessful OpenRouter job; an unknown wallet needs a complete split."""
-    reports = _billing_reports(((body, None),))
-    prior = ({"is_byok": True},) if byok is True else ()  # An earlier receipt labels unmarked amounts.
-    reports = [(node, total, {**prior[0], **raw}) for node, total, raw in reports] if prior else reports
-    bill = _reconcile_failure_price(reports, len(reports), routing=prior, strict_wallet=True)
-    cost = bill.chosen[0] if bill.chosen else None
-    if bill.invalid or (cost is not None and (cost == 0 and not bill.confirmed_zero or byok is None and not bill.basis)):
-        return None, True, ""
-    return cost, False, bill.basis
 
 
 def _confirmed_zero_bill(payload: Any, cost: Optional[float], final: bool) -> bool:
@@ -1517,7 +1503,14 @@ def _provider_exception_facts(exc: BaseException, *, payload=_UNREAD_PAYLOAD) ->
 
 def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, response=None, job_failure=False,
                               private_body=None) -> Optional[dict]:
-    """Retain failures (unusable adapter replies or exceptions) in private CAS even when a bill settles."""
+    """Retain full failure source in private CAS and expose only structural facts.
+
+    A returned reply is a failure exactly when the adapters find it no result (``_response_failed``: a provider error
+    beside no usable completion, a Chat ``error`` finish; a Responses body as its adapter reads it, a typed refusal
+    without a valid call included), even when its monetary evidence settles; a raised one marks ``stream_rejected``
+    when its stream ended whole and was judged unusable, whatever it cost. A provider job's adapter has already judged
+    its terminal state (``job_failure``). Retention failure leaves an explicit gap.
+    """
     from ouroboros.credit_admission_evidence import create_refusal_fields
     from ouroboros.llm_stream import AssembledResponse
     from ouroboros.observability import write_blob
@@ -1529,7 +1522,6 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
             payload = response.json()
         except Exception:
             pass
-    # A job adapter already judged its terminal state; keep the observed body, not a made-up Chat error.
     if exc is None and not job_failure and not (body_usability(payload) == "unusable" if responses_body(payload) else _response_failed(payload)):
         return None
     error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}

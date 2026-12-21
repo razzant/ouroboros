@@ -64,7 +64,8 @@ may have left the machine, use recovery rather than generating again:
    before considering any new order.
    If no job receipt or explicit refusal survives, the outcome stays unknown. Recovery
    never sends a second creation request. Stopping the local wait cannot
-   cancel an order already accepted by the provider.
+   cancel an order already accepted by the provider. Once a usable output
+   address is saved, interrupted downloads can use it independently of price.
 3. Collect before the **ordering task ends**, including when a helper orders
    the clip. A parent can receive a helper's saved files, but cannot collect
    an unfinished order. Keep the original connection and key available. A changed
@@ -97,7 +98,8 @@ without evidence of its billing mode may be only a fee; its total stays unknown.
 a missing price, even after saving the file. The first retained outcome
 and its first complete bill govern settlement. If the task ends after
 keeping the bill but before recording the charge, maintenance can settle
-from the retained receipt without contacting the provider.
+from the retained receipt without contacting the provider. This includes
+a complete bill supplied with a failed create, even without a job ID.
 
 Direct Gemini reports usage in tokens; see [Google pricing](https://aistudio.google.com/docs/pricing).
 The dollar amount stays unknown, including on a direct Gemini refusal.

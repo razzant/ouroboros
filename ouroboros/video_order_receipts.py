@@ -1,22 +1,31 @@
-"""One video order's retained receipts and their settlement, offline: no provider call, file read or UI.
+"""One video order's retained receipts and settlement: no provider call, media read or UI.
 
-An order keeps fixed records beside its ledger row: ``request`` and ``submission`` (persisted calls), then
-``refusal``, ``byok``, ``byok_reply``, ``terminal`` and ``bill``, each created once. The first terminal reply is the
-order's outcome and the first priced reply of that outcome its bill; a later reply replaces neither. ``reconcile``
-records what these say for a row whose owner ended, through the same revision-checked writes ``recover_video`` uses
-(docs/VIDEO_GENERATION.md).
+An order keeps fixed records beside its ledger row: ``request``, ``submission``, ``refusal``, ``create_failure``,
+``byok``, ``byok_reply``, ``terminal``, ``bill`` and ``media``, each created once. The first terminal reply is the
+outcome; its first complete bill and its first usable media address can arrive separately. A closed bill's amount
+and basis are kept with the reply that established them, independent of any later billing marker. A raised create's
+fixed failure record can recover a bill or proved refusal even if the ledger never learned the exception. ``reconcile``
+uses the same revision-checked writes as ``recover_video`` for an ended owner's row (docs/VIDEO_GENERATION.md).
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
+from typing import Any
 
-from ouroboros import usage_accounting as usage, usage_store
-from ouroboros._usage_response import BYOK_COST_BASIS, consumed_cost_value, provider_cost_value, video_job_price
-from ouroboros.observability import read_call_payload, write_blob, write_call_manifest
+from ouroboros import usage_store
+from ouroboros._usage_response import (
+    BYOK_COST_BASIS, _billing_reports, _metadata_carriers, _reconcile_failure_price, consumed_cost_value,
+    physical_failure_evidence, provider_cost_value, refusal_failure_payload,
+)
+from ouroboros._usage_settlement import ProviderJob, failure_description, unresolved_fields
+from ouroboros.observability import read_blob_ref, read_call_manifest, read_call_payload, write_blob, write_call_manifest
 from ouroboros.store import StoreError
-from ouroboros.usage_ledger import is_abandoned_settlement
+from ouroboros.usage_ledger import UsageAccountingError, is_abandoned_settlement
+
+log = logging.getLogger(__name__)
 
 CATEGORY = "video_generation"
 TERMINAL = frozenset({"completed", "failed", "cancelled", "expired"})
@@ -61,11 +70,18 @@ def private(backend: str, body):
     return {**body, "steps": [step(item) for item in body["steps"]]}
 
 
-def reply(backend, job, marker=None) -> dict:
+def reply(backend, job, marker=None, *, byok=UNPROVEN) -> dict:
     """One validated reply as it is kept: its fields (the clip itself is kept as the file) and its private body.
     ``marker`` is the job's BYOK marker known only to this process, carried so it survives the process."""
-    return {"backend": backend, "job": {key: value for key, value in job.items() if key != "mp4"},
-            "reply": private(backend, getattr(job, "source", {})), **({"is_byok": marker} if marker is not None else {})}
+    payload = {"backend": backend, "job": {key: value for key, value in job.items() if key != "mp4"},
+               "reply": private(backend, getattr(job, "source", {}))}
+    if marker is not None:
+        payload["is_byok"] = marker
+    if job["status"] in TERMINAL:
+        counts, amount, final = counters(backend, job, byok)
+        if final:
+            payload["price"] = {"cost_usd": amount, "basis": counts.get("cost_basis", "")}
+    return payload
 
 
 def publish(root, task, attempt, model, kind, payload, notes):
@@ -94,7 +110,9 @@ def read(root, task, attempt, stage, model):
         if getattr(exc, "call_manifest_present", False):
             raise  # the record exists but its body is gone: unreadable, never "not kept"
         return None
-    if (manifest.get("invocation_id"), manifest.get("model")) != (attempt, model) or not isinstance(payload, dict):
+    kind = stage.partition("_")[0] if stage.startswith(("obs_", "error_")) else stage
+    if (manifest.get("invocation_id"), manifest.get("model"), manifest.get("call_type")) != (
+            attempt, model, f"video_api_{kind}") or not isinstance(payload, dict):
         raise ValueError("A video record does not belong to this order.")
     return payload, (ref or {}).get("manifest_ref")
 
@@ -105,7 +123,14 @@ def projection(payload):
     if (backend not in BACKENDS or not isinstance(fields, dict) or not isinstance(fields.get("id"), str)
             or fields.get("status") not in STATES):
         raise ValueError("A kept video reply is malformed.")
-    return usage.ProviderJob.Projection(body if isinstance(body, dict) else {}, **fields), backend
+    job = ProviderJob.Projection(body if isinstance(body, dict) else {}, **fields)
+    if "price" in payload:
+        price = payload["price"]
+        if (backend != "openrouter" or job["status"] not in TERMINAL or not isinstance(price, dict)
+                or provider_cost_value(price.get("cost_usd")) is None or price.get("basis") not in ("", BYOK_COST_BASIS)):
+            raise ValueError("A kept video price is malformed.")
+        job.retained_price = price
+    return job, backend
 
 
 def observation(root, task, attempt, stage, model):
@@ -122,7 +147,7 @@ def pointed(root, task, attempt, model, kind="terminal", notes=None):
     without ``notes`` an unreadable record raises."""
     try:
         found = observation(root, task, attempt, kind, model)
-        if found and found[0]["status"] not in TERMINAL:
+        if found and found[0]["status"] not in (TERMINAL if kind != "media" else {"completed"}):
             raise ValueError(f"The order's {kind} record is not a terminal reply.")
     except KEEP_ERRORS as exc:
         if notes is None:
@@ -132,17 +157,22 @@ def pointed(root, task, attempt, model, kind="terminal", notes=None):
     return found
 
 
-def claim(root, task, attempt, model, kind, backend, observed, notes, marker=None):
+def claim(root, task, attempt, model, kind, backend, observed, notes, marker=None, *, byok=UNPROVEN):
     """The first reply of ``kind`` wins, as ``(job, kind, ref)``: kept itself once at the order's ``kind`` record, which
     every later reader adopts. When storage fails ``observed`` returns unchanged; the ledger revision orders writers."""
     if observed[1] == kind:
         return observed
+    payload = reply(backend, observed[0], marker, byok=byok)
     try:
-        ref = publish(root, task, attempt, model, kind, reply(backend, observed[0], marker), notes)
+        ref = publish(root, task, attempt, model, kind, payload, notes)
     except FileExistsError:
         first = pointed(root, task, attempt, model, kind, notes)
         return first[:3] if first and first[3] == backend and first[0]["id"] == observed[0]["id"] else observed
-    return (observed[0], kind, ref) if ref else observed
+    if not ref:
+        return observed
+    if "price" in payload:
+        observed[0].retained_price = payload["price"]
+    return observed[0], kind, ref
 
 
 def same(one, other) -> bool:
@@ -155,10 +185,62 @@ def recorded(row):
     return status if status in TERMINAL else None
 
 
-def keep_mode(root, task, attempt, model, backend, job, notes) -> bool:
+def request_backend(row, request):
+    """Confirm an archived request addresses the original ledger payer without resolving the current credential."""
+    binding = row.get("provider_receipt_binding")
+    backend, payer = request.get("backend"), request.get("identity")
+    if (backend not in BACKENDS or not isinstance(binding, dict) or binding.get("api_surface") != CATEGORY
+            or not isinstance(payer, list) or len(payer) != 4 or not all(isinstance(v, str) for v in payer)
+            or not payer[2] or not isinstance(recipient := request.get("recipient"), str) or not recipient
+            or (recipient, row.get("model")) != (binding.get("recipient"), binding.get("model"))
+            or (payer[0], payer[1] or "default") != (row.get("provider"), row.get("connection") or "default")
+            or payer[3] != binding.get("dispatch_account", "")
+            or (backend == "openrouter") != (row.get("provider") == "openrouter")):
+        return None
+    return backend
+
+
+def video_billing_mode(body: Any) -> tuple[bool | None, bool]:
+    """``(is_byok, conflict)`` of one OpenRouter video reply, a create's error envelope or a job: its envelope and error,
+    their usage and metadata carriers, as the failure reader prices them. Absent is ``(None, False)``; a malformed or
+    contradicting marker is ``(None, True)``. Without a mode a bare amount can be the BYOK gateway fee alone."""
+    marks = [part["is_byok"] for node, _, _ in _billing_reports(((body, None),))
+             for carrier in (node, *_metadata_carriers(node)) for part in (carrier, carrier.get("usage"))
+             if isinstance(part, dict) and "is_byok" in part]
+    if any(type(mark) is not bool for mark in marks) or len(set(marks)) > 1:
+        return None, True
+    return (marks[0] if marks else None), False
+
+
+def video_job_price(body: Any, byok: bool | None) -> tuple[float | None, bool, str]:
+    """``(cost, invalid, basis)`` of an unsuccessful OpenRouter video reply, a refused create or a failed job. ``byok`` is
+    the order's kept mode or None; the reply's own mode joins it and never lowers a kept BYOK. Retail prices the agreeing
+    amount and BYOK only its complete split; an amount without a mode is ambiguous (invalid). An unconfirmed zero is no
+    price: a refusal's $0 needs its own proof."""
+    own, conflict = video_billing_mode(body)
+    if conflict or (byok is True and own is False):
+        return None, True, ""
+    wallet = own if own is not None else byok
+    reports = _billing_reports(((body, None),))
+    if wallet is True:  # A BYOK mode labels unmarked amounts.
+        reports = [(node, total, {"is_byok": True, **raw}) for node, total, raw in reports]
+    bill = _reconcile_failure_price(reports, len(reports), strict_wallet=True)
+    cost = bill.chosen[0] if bill.chosen else None
+    if bill.invalid or (cost and (wallet is None or wallet and not bill.basis)):
+        return None, True, ""
+    return (cost, False, bill.basis) if cost or (cost == 0 and bill.confirmed_zero) else (None, False, "")
+
+
+def reported_mode(job):
+    """Reply-local mode: bool, UNPROVEN if absent, None if malformed or contradictory."""
+    raw = getattr(job, "source", None)
+    mode, conflict = video_billing_mode(raw if isinstance(raw, dict) else {})
+    return None if conflict else UNPROVEN if mode is None else mode
+
+
+def keep_mode(root, task, attempt, model, backend, job, stated, notes) -> bool:
     """Keep a reply's BYOK marker at the order's ``byok`` record, else the reply itself at ``byok_reply``. True when
     either holds it now, False when both writes failed."""
-    stated = usage_of(job).get("is_byok", False)
     for kind, payload in (("byok", {"job": job["id"], "is_byok": stated}), ("byok_reply", reply(backend, job))):
         try:
             if publish(root, task, attempt, model, kind, payload, notes):
@@ -185,7 +267,7 @@ def mark_mode(root, attempt, stated) -> bool:
                 if txn.record_evidence(attempt, {"provider_receipt_binding": {**binding, "is_byok": value}},
                                        expected_revision=row["revision"]):
                     return True
-    except (*KEEP_ERRORS, usage.UsageAccountingError):
+    except (*KEEP_ERRORS, UsageAccountingError):
         return False
     return False
 
@@ -216,8 +298,9 @@ def mode(root, task, attempt, model, backend, notes=None, held=None, row=None):
                     for kind in ("submission", "byok_reply", "terminal", "bill")}
             marks = list(ledger)
             for payload in filter(None, kept.values()):
-                marks += [usage_of(projection(payload[0])[0]).get("is_byok", False), payload[0].get("is_byok", False)]
-    except (*KEEP_ERRORS, usage.UsageAccountingError) as exc:
+                stated = reported_mode(projection(payload[0])[0])
+                marks += [payload[0].get("is_byok", False), stated if stated != UNPROVEN else False]
+    except (*KEEP_ERRORS, UsageAccountingError) as exc:
         if notes is None:
             raise
         note(notes, f"The take's BYOK marker cannot be read ({type(exc).__name__}); its bill stays unknown.")
@@ -241,22 +324,25 @@ def counters(backend: str, job, byok=False) -> tuple[dict, float | None, bool]:
                  ("total_tokens", "total_tokens"))
         return {name: seen[key] for name, key in names if key in seen}, None, False
     counts = {key: seen[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens") if key in seen}
+    if (pinned := getattr(job, "retained_price", None)) is not None:
+        if pinned["basis"]:
+            counts["cost_basis"] = pinned["basis"]
+        return counts, pinned["cost_usd"], True
     raw = getattr(job, "source", None)
-    own = seen.get("is_byok") if "is_byok" in seen else None  # the reply's own explicit word, if any
+    own = reported_mode(job)
+    conflict = byok is None or own is None or byok is True and own is False
+    stated = None if conflict else byok if own == UNPROVEN else own
+    if stated == UNPROVEN:
+        stated = None
     if job.get("status") in TERMINAL - {"completed"}:
-        wallet = (own if type(own) is bool else None) if byok == UNPROVEN else byok
-        cost, invalid, basis = video_job_price(raw if isinstance(raw, dict) else {}, wallet)
+        if conflict:
+            return {**counts, "cost_invalid": True}, None, False
+        cost, invalid, basis = video_job_price(raw if isinstance(raw, dict) else {}, stated)
         return {**counts, **({"cost_basis": basis} if basis else {}), **({"cost_invalid": True} if invalid else {})}, \
             cost, cost is not None
     raw = raw["usage"] if isinstance(raw, dict) and isinstance(raw.get("usage"), dict) else {}
     share = (raw.get("cost_details") if isinstance(raw.get("cost_details"), dict) else {}).get("upstream_inference_cost")
     numeric = type(share) in (int, float) and provider_cost_value(share) is not None  # as the gateway reads a cost
-    if byok == UNPROVEN:
-        stated = own if type(own) is bool else None
-    else:
-        stated = seen.get("is_byok", byok)
-        if byok is not False and stated is False:
-            stated = None  # a reply that denies the job's earlier marker is unreadable, never retail
     cost, amount = None, "cost" in seen or raw.get("cost") is not None
     if type(stated) is bool and "cost" in seen:
         details = {"upstream_inference_cost": share if numeric else None}
@@ -274,17 +360,26 @@ def first_bill(root, task, attempt, model, backend, observed, byok, notes, *, ma
     """The order's first retained price for ``observed``'s outcome, as ``(job, stage, ref)``. Its ``bill`` record stands
     even when it reads unknown now; a priced kept outcome is its own bill (no copy is made); else ``observed``, when
     priced, is claimed as the bill. ``observed`` itself while nothing kept priced the take. A caller keeping a new
-    priced reply of a settled take names it as owed first (``video_tools._owe``)."""
+    reply that can complete a bill names it as owed first (``video_tools._owe``). A media receipt can preserve the
+    first bill if its own record could not be written."""
     job = observed[0]
     outcome = (*observed, backend) if observed[1] == "terminal" else pointed(root, task, attempt, model, "terminal", notes)
-    if outcome and outcome[3] == backend and same(outcome[0], job) and outcome[2] and counters(backend, outcome[0], byok)[2]:
+    if not (outcome and outcome[3] == backend and same(outcome[0], job) and outcome[2]):
+        outcome = None
+    if outcome and getattr(outcome[0], "retained_price", None) is not None:
         return outcome[:3]
     if (bill := pointed(root, task, attempt, model, "bill", notes)) and bill[3] == backend and same(bill[0], job):
         return bill[:3]
-    if bill or retained_only or not counters(backend, job, byok)[2]:
-        return observed
-    first = claim(root, task, attempt, model, "bill", backend, observed, notes, marker)
-    return first if same(first[0], job) else observed
+    media = pointed(root, task, attempt, model, "media", notes)
+    if media and media[3] == backend and same(media[0], job) and getattr(media[0], "retained_price", None) is not None:
+        return media[:3]
+    candidate = next((kept[:3] for kept in (outcome, media)
+                      if kept and kept[3] == backend and same(kept[0], job) and counters(backend, kept[0], byok)[2]),
+                     observed)
+    if retained_only or not counters(backend, candidate[0], byok)[2]:
+        return candidate
+    first = claim(root, task, attempt, model, "bill", backend, candidate, notes, marker, byok=byok)
+    return first if same(first[0], job) else candidate
 
 
 def _row(root, attempt) -> dict:
@@ -293,7 +388,9 @@ def _row(root, attempt) -> dict:
 
 
 def _reservation(root, row):
-    return usage.AttemptReservation(
+    from ouroboros.usage_accounting import AttemptReservation
+
+    return AttemptReservation(
         row["attempt_id"], Path(root), row["model"], row["provider"], row.get("reservation_upper_bound_usd"),
         provider_reported_cost_only=bool(row.get("provider_reported_cost_only")),
         connection=str(row.get("connection") or ""), connection_revision=str(row.get("connection_revision") or ""),
@@ -306,6 +403,8 @@ def settle(root, task, attempt, model, backend, observed, notes, *, held=None, s
     outcome claims nothing. Only the outcome's first retained price prices a settled take. ``strict`` raises custody
     and ledger faults; otherwise they leave notes and the row as last read. With ``revision`` only that revision of the
     row is written: a newer one is returned untouched."""
+    from ouroboros import usage_accounting as usage
+
     row, quiet = {}, None if strict else notes
     for _ in range(1 if revision is not None else 3):
         row = _row(root, attempt)
@@ -354,7 +453,7 @@ def settle(root, task, attempt, model, backend, observed, notes, *, held=None, s
             continue  # a marker was added to the binding meanwhile: read the row again
         if receipt["status"] != "stale":
             if strict:
-                raise usage.UsageAccountingError(f"video price receipt {receipt.get('reason') or receipt['status']}")
+                raise UsageAccountingError(f"video price receipt {receipt.get('reason') or receipt['status']}")
             note(notes, f"The provider's bill could not be recorded ({receipt.get('reason') or receipt['status']}).")
             return row
     note(notes, "Other readers kept changing this order's ledger row; read it again with recover_video.")
@@ -363,20 +462,35 @@ def settle(root, task, attempt, model, backend, observed, notes, *, held=None, s
 
 def outcome(root, task, attempt, model, row, notes=None):
     """The order's kept outcome for settling ``row`` offline, ``(job, stage, ref, backend)`` or None: its terminal
-    record, else a create receipt that ended the take, else its bill. Where the ledger settled another outcome first,
-    a bill of the ledger's outcome is used, so its price still lands."""
+    record, else a create receipt that ended the take, else its bill or media. Where the ledger settled another outcome
+    first, use only a receipt matching that outcome and the submitted job."""
     first = pointed(root, task, attempt, model, "terminal", notes)
-    if first is None and (submitted := observation(root, task, attempt, "submission", model)):
+    submitted = observation(root, task, attempt, "submission", model)
+    if first is None and submitted:
         if submitted[0]["status"] in TERMINAL and recorded(row) in (None, submitted[0]["status"]):
             first = submitted
-    bill = pointed(root, task, attempt, model, "bill", notes)
-    job = first or observation(root, task, attempt, "submission", model)
-    if bill and job and (bill[0]["id"], bill[3]) != (job[0]["id"], job[3]):
-        bill = None  # not this order's job
+    job = submitted or first
     settled = recorded(row)
-    if settled and (first is None or first[0]["status"] != settled):
-        return bill if bill and bill[0]["status"] == settled else None
-    return first or bill
+    for kind in ("terminal", "bill", "media"):
+        kept = first if kind == "terminal" else pointed(root, task, attempt, model, kind, notes)
+        if (kept and settled in (None, kept[0]["status"])
+                and (job is None or (job[0]["id"], job[3]) == (kept[0]["id"], kept[3]))):
+            return kept
+    return None
+
+
+def _original_row(root, row):
+    """Reload one attempt, comparing all fixed coordinates before giving any newer row back to its caller."""
+    attempt = row.get("attempt_id")
+    current = _row(root, attempt) if isinstance(attempt, str) and attempt else {}
+    keys = ("attempt_id", "task_id", "model", "provider", "category", "connection")
+    original, stored = row.get("provider_receipt_binding"), current.get("provider_receipt_binding")
+    if (current.get("kind") == "attempt" and current.get("category") == CATEGORY
+            and all(current.get(key) == row.get(key) for key in keys)
+            and isinstance(original, dict) and isinstance(stored, dict) and stored.get("api_surface") == CATEGORY
+            and all(stored.get(key) == original.get(key) for key in ("api_surface", "recipient", "model", "dispatch_account"))):
+        return current
+    return None
 
 
 def reconcile(root: Path, row: dict) -> dict:
@@ -385,28 +499,158 @@ def reconcile(root: Path, row: dict) -> dict:
     itself when it is absent, belongs to another order or account, or nothing kept applies. A kept priced outcome
     settles as it is, without a bill copy. Custody, parse and ledger faults raise, so the debt stays owed. No provider
     is contacted and no clip is read."""
-    attempt = str(row.get("attempt_id") or "")
-    current = _row(root, attempt) if attempt else {}
-    identity = ("attempt_id", "task_id", "model", "provider", "category")
-    if (not current or current.get("category") != CATEGORY
-            or any(current.get(key) != row.get(key) for key in identity)):
+    current = _original_row(root, row)
+    if current is None:
         return row
     if current.get("revision") != row.get("revision"):
         return current  # a newer revision than the one supplied is never written here
     open_order = current["state"] in OPEN or is_abandoned_settlement(current)
     if current.get("cost_final") or not (open_order or current["state"] == "settled"):
         return row
-    if current.get("settle_reason") == PROVEN_REFUSAL:
-        return row
-    task, model = current["task_id"], current["model"]
+    task, model, attempt = current["task_id"], current["model"], current["attempt_id"]
     request = read(root, task, attempt, "request", model)
-    binding = current.get("provider_receipt_binding")
-    backend = request[0].get("backend") if request else None
-    if (backend not in BACKENDS or not isinstance(binding, dict)
-            or (request[0].get("recipient"), model) != (binding.get("recipient"), binding.get("model"))):
+    backend = request_backend(current, request[0]) if request else None
+    if backend is None:
         return row  # not a receipt of this row's account
     found = outcome(root, task, attempt, model, current)
-    if found is None or found[3] != backend:
+    if found is None:
+        return replay_create_failure(root, current, request)
+    if found[3] != backend:
         return row
     settled = settle(root, task, attempt, model, backend, found[:3], [], strict=True, revision=row["revision"])
     return settled if settled.get("revision") != row.get("revision") else row
+
+
+def proven_create_refusal(row):
+    """A finalized exact $0 for a proved refused create, including its ``late_receipt`` replacement."""
+    facts = row.get("physical_failure")
+    amount = row.get("cost_usd")
+    return (row.get("provider") == "openrouter" and row.get("state") == "settled" and row.get("cost_final") is True
+            and not row.get("provider_job_status") and type(amount) in (int, float) and amount == 0
+            and (row.get("settle_reason") == PROVEN_REFUSAL or (
+                isinstance(facts, dict) and facts.get(PROVEN_REFUSAL) is True)))
+
+
+def _create_failure_price(provider, payload, refused):
+    """One reading of a raised create, live or replayed: a qualified bill, or an independently proved no-order $0."""
+    if provider != "openrouter":  # direct Gemini's token counts are not a dollar amount
+        return {}, None, ""
+    cost, invalid, basis = video_job_price(payload, None)
+    free = refused and not invalid and cost in (None, 0.0)
+    counts = {"cost_basis": basis} if basis else {"cost_invalid": True} if invalid else {}
+    return counts, 0.0 if free else cost, PROVEN_REFUSAL if free else ""
+
+
+def _settle_create(reservation, price, facts, transition, settlement_fields, *, exc=None, revision=None):
+    """Book an observed bill and any retained refusal proof together; the ledger owns the revision and late reason."""
+    counts, amount, reason = price
+    fields = settlement_fields(reservation, counts, amount, True, token_source=exc)
+    if reason:
+        fields["settle_reason"] = reason
+    if facts:
+        fields["physical_failure"] = facts
+    return transition(reservation, "settled", _expected_revision=revision, **fields)
+
+
+def _keep_create_failure(reservation, facts):
+    """Index a qualified raised create before the ledger write. The fixed address belongs to the physical send and
+    the exact original request, so a failed row write leaves an offline witness, never a second order."""
+    root, attempt, model = reservation.drive_root, reservation.attempt_id, reservation.model
+    task = reservation.scope.task_id if reservation.scope is not None else ""
+    if not (task and facts.get("stage") == "raised_exception" and facts.get("evidence_ref")):
+        return
+    try:
+        try:
+            manifest, ref = read_call_manifest(root, task_id=task, call_id=call_id(attempt, "request"))
+        except FileNotFoundError:
+            return  # no original request witness; nothing can replay this record
+        if (manifest.get("invocation_id"), manifest.get("model"), manifest.get("call_type")) != (
+                attempt, model, "video_api_request"):
+            return
+        publish(root, task, attempt, model, "create_failure", {
+            "physical_failure": facts, "request_sha256": ref["manifest_ref"]["sha256"]}, None)
+    except Exception:
+        log.exception("Failed to address a video create failure: %s", attempt)
+
+
+def settle_raised_create(reservation, exc, transition, settlement_fields, return_claim):
+    """Settle a raising video endpoint on its own receipts, apart from Chat price, health and retries. A local send
+    end survives a missing failure record but does not retire a bound receiver or prove a remote outcome."""
+    from ouroboros._usage_wait import bounded_cleanup
+    from ouroboros.gateways.video_api import openrouter_video_create_rejected
+    from ouroboros.transport_custody import release_pre_dispatch_attempt
+
+    root, attempt = reservation.drive_root, reservation.attempt_id
+    reason = failure_description(exc)
+    end = {"_unbound_send_ended": not getattr(exc, "response_body_error", False)}
+    price, facts = ({}, None, ""), None
+    receipt = getattr(exc, "stream_receipt", None)
+    if isinstance(receipt, dict) and receipt.get("attempt_id") not in (None, "", attempt):
+        reason = "Received stream evidence names another physical attempt"
+    else:
+        try:
+            payload = refusal_failure_payload(exc)
+            refused = (reservation.provider == "openrouter" and not getattr(exc, "processing_refusal_conflict", False)
+                       and openrouter_video_create_rejected(exc, payload))
+            price = _create_failure_price(reservation.provider, payload, refused)
+            facts = physical_failure_evidence(root, attempt, payload=payload, exc=exc)
+            if facts is not None:
+                facts[PROVEN_REFUSAL] = refused  # live wire proof, never re-derived from an error body alone
+                if price[1] is not None:
+                    _keep_create_failure(reservation, facts)
+                with usage_store.hold(root) as txn:
+                    current = txn.attempt(attempt)
+                    txn.record_evidence(attempt, {"physical_failure": facts}, expected_revision=current["revision"])
+        except Exception:
+            log.exception("Failed to retain video create failure evidence: %s", attempt)
+    if release_pre_dispatch_attempt(reservation, exc):
+        return_claim(attempt)
+        return "released"
+    try:
+        if price[1] is not None:
+            return _settle_create(reservation, price, facts, transition, settlement_fields, exc=exc)["state"]
+        return transition(reservation, "unresolved", **end, **unresolved_fields(reservation, reason, exc), **price[0])["state"]
+    except Exception as failure:
+        log.exception("Failed to settle a raised video create: %s", attempt)
+        reason = f"failure_accounting_failed:{type(failure).__name__}: {reason}"
+        with bounded_cleanup():  # the dispatched row alone; a concurrently closed row stands
+            return transition(reservation, "unresolved", _from_states=("dispatched",), **end,
+                              **unresolved_fields(reservation, reason, None))["state"]
+
+
+def replay_create_failure(root, row, request):
+    """Replay one raised create from its own physical row or fixed failure witness, restoring proof and money in
+    one revision-checked transition. A kept submission wins over a raised create. Missing proof leaves the row
+    unchanged; I/O faults propagate so maintenance keeps the debt. No network, media reads or history scans."""
+    from ouroboros import usage_accounting as usage
+
+    current = _original_row(root, row)
+    if current is None or not request or request_backend(current, request[0]) != "openrouter":
+        return row
+    if current["revision"] != row["revision"]:
+        return current
+    if (current.get("cost_final") or current.get("provider_job_status") in STATES
+            or not (current["state"] in OPEN or is_abandoned_settlement(current))):
+        return row
+    task, model, attempt = current["task_id"], current["model"], current["attempt_id"]
+    if read(root, task, attempt, "submission", model):
+        return row
+    witness = read(root, task, attempt, "create_failure", model)
+    facts = current.get("physical_failure")
+    if witness:
+        kept = witness[0].get("physical_failure")
+        if (not isinstance(request[1], dict) or witness[0].get("request_sha256") != request[1].get("sha256")
+                or (facts is not None and facts != kept)):
+            return row
+        facts = kept
+    if not (isinstance(facts, dict) and facts.get("stage") == "raised_exception" and facts.get("evidence_ref")):
+        return row
+    evidence = read_blob_ref(Path(root), facts["evidence_ref"], task_id=task)
+    if (not isinstance(evidence, dict) or evidence.get("attempt_id") != attempt
+            or not isinstance(body := evidence.get("body"), dict)):
+        return row
+    price = _create_failure_price("openrouter", body, facts.get(PROVEN_REFUSAL) is True)
+    if price[1] is None:
+        return row
+    return _settle_create(_reservation(root, current), price, facts, usage._transition, usage._settlement_fields,
+                          revision=current["revision"])

@@ -7,8 +7,9 @@ import httpx
 import pytest
 
 from ouroboros import usage_accounting as ua, usage_store
-from ouroboros._usage_response import BYOK_COST_BASIS, video_job_price
+from ouroboros._usage_response import BYOK_COST_BASIS
 from ouroboros.gateways.video_api import VideoAPIError, _attach_receipt
+from ouroboros.video_order_receipts import video_billing_mode, video_job_price
 
 
 @pytest.mark.parametrize("outer_total,upstream,expected", [
@@ -60,7 +61,13 @@ _SPLIT = {"cost": 0.05, "cost_details": {"upstream_inference_cost": 0.40}}
     pytest.param({"usage": {"cost": 0.05}}, None, (None, True, ""), id="uncertain-wallet-fee-only"),
     pytest.param({"usage": {**_SPLIT, "is_byok": True}}, None,
                  (0.45, False, BYOK_COST_BASIS), id="uncertain-wallet-resolved"),
-    pytest.param({"usage": {"cost": 0}}, False, (None, True, ""), id="unqualified-zero"),
+    pytest.param({"usage": {"cost": 0}}, False, (None, False, ""), id="unqualified-zero-is-no-price"),
+    pytest.param({"usage": {"cost": 0.21}}, None, (None, True, ""), id="bare-amount-may-be-fee"),
+    pytest.param({"usage": {"cost": 0.21}, "metadata": {"is_byok": False}}, None, (0.21, False, ""), id="metadata-retail"),
+    pytest.param({"error": {"usage": {"cost": 0.21}, "openrouter_metadata": {"usage": {"is_byok": False}}}}, None,
+                 (0.21, False, ""), id="nested-error-metadata-retail"),
+    pytest.param({"usage": {"cost": 0.21, "is_byok": False}, "error": {"metadata": {"is_byok": True}}}, None,
+                 (None, True, ""), id="contradicting-carriers"),
     pytest.param({"total_cost_usd": 0}, False, (0.0, False, ""), id="explicit-zero"),
     pytest.param({}, False, (None, False, ""), id="absent-as-unknown"),
 ])
@@ -69,3 +76,16 @@ def test_failed_job_reconciles_original_reports_without_mutation(fields, byok, e
     original = copy.deepcopy(body)
     assert video_job_price(body, byok) == expected
     assert body == original
+
+
+@pytest.mark.parametrize("body,expected", [
+    pytest.param({}, (None, False), id="absent"),
+    pytest.param("not a reply", (None, False), id="not-a-body"),
+    pytest.param({"usage": {"is_byok": False}}, (False, False), id="usage-retail"),
+    pytest.param({"error": {"metadata": {"usage": {"is_byok": True}}}}, (True, False), id="nested-error-metadata"),
+    pytest.param({"is_byok": True, "openrouter_metadata": {"is_byok": True}}, (True, False), id="agreeing-carriers"),
+    pytest.param({"usage": {"is_byok": False}, "error": {"usage": {"is_byok": True}}}, (None, True), id="contradiction"),
+    pytest.param({"usage": {"is_byok": "true"}}, (None, True), id="malformed"),
+])
+def test_video_billing_mode_reads_every_carrier_of_one_reply(body, expected):
+    assert video_billing_mode(body) == expected

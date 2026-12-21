@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from ouroboros.config import get_runtime_mode
+from ouroboros.consciousness_authority import effective_runtime_mode
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec
 from ouroboros.gateways import video_api
 from ouroboros.llm_attempt import ConnectionUnavailable
@@ -16,7 +18,8 @@ from ouroboros.pricing import PartialEndpointCatalog, read_openrouter_endpoint_c
 from ouroboros.provider_connections import configured_connections
 from ouroboros.provider_models import BUILTIN_CONNECTION, RouteParts, connection_id, parse_model_route
 from ouroboros.route_choice import live_route_scope
-from ouroboros.serving_preferences import prepare_dispatch_refusal_layers, work_route_state
+from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+from ouroboros.serving_preferences import resolve_standing_layers, work_route_state
 
 _BACKENDS = {"openrouter": "openrouter", "openai-compatible": "gemini"}
 # Selectors go into a JSON model field, never a network address. Keep exact IDs, including unknown ones.
@@ -80,24 +83,30 @@ def _selector(model: str) -> tuple[RouteParts, str]:
 
 
 def _openrouter_owner_policy(model: str, target: dict, drive_root, *, ctx=None) -> dict:
-    """Apply the existing owner constraints, without chat-only pins, mind routing or retries."""
+    """Compose the exact route's preferences, without Chat pins, fit checks or retry degradation."""
     from ouroboros.llm_pricing import openrouter_pool_sort
 
     if openrouter_pool_sort(model):
         raise video_api.VideoAPIError("VIDEO_POLICY_UNSUPPORTED", "Video generation cannot honor this sort suffix.")
     floor = _resolve_or_provider(target.get("provider_routing"))
     if ctx is None:
-        work, author, _mode = current_work_route_binding(model)
+        work, author, mode = current_work_route_binding(model)
+        mode = mode or get_runtime_mode()
     else:
         choice = work_route_state(ctx).choice(model)
         work, author = (choice.options, choice.by) if choice else (None, "mind")
-    _, standing_owner, _, work, _, _ = prepare_dispatch_refusal_layers(
-        model, model, target, drive_root=drive_root, work_opts=work, work_by=author)
-    owner = merge_owner_words_layers(standing_owner, work if author == "owner_words" else None)
+        mode = effective_runtime_mode(get_runtime_mode(), getattr(ctx, "task_metadata", None))
+    # A Chat refusal does not show that a video POST must shed a preference on this connection.
+    owner, standing = resolve_standing_layers(model, drive_root=drive_root)
+    if work is not None and author == "owner_words":
+        owner, work = merge_owner_words_layers(owner, work), {}
+    mind = standing if work is None else work
     # Cached chat endpoint names can relate selectors but cannot admit a video pool.
-    cached, _ = read_openrouter_endpoint_catalog(model, allow_live_fetch=False) if owner and floor else ({}, "")
+    names_needed = sum(bool(layer and layer.get("only")) for layer in (floor, owner, mind)) > 1
+    cached, _ = read_openrouter_endpoint_catalog(model, allow_live_fetch=False) if names_needed else ({}, "")
     composed = compose_openrouter_routing(
-        model=model, owner_floor=floor, owner_words_options=owner,
+        model=model, owner_floor=floor, owner_words_options=owner, standing_options=standing, work_options=work,
+        cyber_pro=mode_has_unrestricted_agency(mode),
         names=cached.rows if isinstance(cached, PartialEndpointCatalog) else cached,
     )
     return video_api.openrouter_video_policy(composed.provider)
