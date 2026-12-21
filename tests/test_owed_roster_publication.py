@@ -9,7 +9,6 @@ compacts as before, and a Pause duty kept by ``replace=False`` owes the same ros
 from __future__ import annotations
 
 import json
-import pathlib
 from types import SimpleNamespace
 
 import pytest

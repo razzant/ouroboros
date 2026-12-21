@@ -375,10 +375,8 @@ def _merge_attempt(existing: CommitAttemptRecord, incoming: CommitAttemptRecord)
     )
     merged = CommitAttemptRecord(**data)
     roster = _rs()._attempt_review_roster_rows(merged)
-    from ouroboros.review_state_custody import _stop_read_held
-
     if merged.late_result_pending and roster and roster != _rs()._attempt_review_roster_rows(incoming) and not any(
-            _rs()._review_roster_row_is_pending(row) for row in roster) and not _stop_read_held(merged):
+            _rs()._review_roster_row_is_pending(row) for row in roster) and not _rs()._stop_read_held(merged):
         merged.late_result_pending = False  # only a late snapshot raised it: the rows it named stay settled
     if merged.raw_stripped:
         # A late terminal merging onto an already-compacted row (a stale
