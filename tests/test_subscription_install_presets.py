@@ -507,9 +507,48 @@ def test_agy_old_catalog_takes_flash_high_with_its_successor_reason_receipted():
     assert _pool_rows(preset) == []
 
 
+# `agy 1.6.1 models`, read live on 2026-12-20, lists `gemini-helium-high`: the task seat's third preference.
+AGY_HELIUM_MODELS = tuple(f"gemini-helium-{level}" for level in ("high", "medium", "low"))
+
+
+@pytest.mark.parametrize("connected", AGY_COMBINATIONS)
+def test_agy_without_hydrogen_or_flash_high_takes_helium_high_and_says_so(connected):
+    catalog = {**LIVE_MODELS, "agy": ("gemini-3.7-flash-high", "gemini-3.1-pro-high", *AGY_HELIUM_MODELS)}
+    preset = compile_install_preset(_discoveries(*connected, models=catalog))
+
+    assert preset.ok, preset.refusal
+    [seat] = [row for row in preset.receipt["surfaces"]["subagent"] if row["harness"] == "agy"]
+    assert (seat["preference"], seat["chosen_preference"], seat["model"], seat["effort"]) == (
+        "gemini-4-hydrogen", "gemini-helium", "gemini-helium-high", "high")
+    [note] = [note for note in preset.diagnostics
+              if note["code"] == "model_preference_successor" and note["harness"] == "agy"]
+    assert note["message"] == seat["reason"] and note in preset.receipt["diagnostics"]
+    [actor] = [row for row in json.loads(preset.available_subagents)["items"]
+               if row["route"]["target_id"].startswith("agy=")]
+    assert (actor["route"]["target_id"], actor["effort"]) == ("agy=gemini-helium-high", "high")
+    assert not actor.get("review_eligible")
+    # Antigravity stays task-only: the reviewers and the preset's version are the core harnesses' alone.
+    core = tuple(harness for harness in connected if harness in CORE_HARNESSES)
+    assert _pool_rows(preset) == (_pool_rows(compile_install_preset(_discoveries(*core))) if core else [])
+    assert preset.receipt["version"] == SUBSCRIPTION_PRESET_VERSION == "4"
+
+
+@pytest.mark.parametrize("models, chosen", [
+    ((*AGY_HELIUM_MODELS, "gemini-3.8-flash-high"), "gemini-3.8-flash-high"),
+    ((*AGY_HELIUM_MODELS, *AGY_HYDROGEN_MODELS), "gemini-4-hydrogen-high"),
+])
+def test_agy_helium_answers_only_after_hydrogen_and_flash(models, chosen):
+    preset = compile_install_preset([HarnessDiscovery("agy", models)])
+
+    assert preset.ok, preset.refusal
+    [actor] = json.loads(preset.available_subagents)["items"]
+    assert actor["route"]["target_id"] == f"agy={chosen}"
+
+
 @pytest.mark.parametrize("models", [
     ("gemini-4-hydrogen-medium", "gemini-3.8-flash-medium"),  # never substitute a different effort
     ("gemini-3.7-flash-high", "gemini-3.1-pro-high"),
+    ("gemini-helium-medium", "gemini-helium-low", "gemini-3.8-flash-low"),  # Helium at another effort is no answer
 ])
 def test_agy_neither_exact_preference_refuses_without_partial_output(models):
     preset = compile_install_preset([HarnessDiscovery("agy", models)])
@@ -517,7 +556,7 @@ def test_agy_neither_exact_preference_refuses_without_partial_output(models):
     assert not preset.ok
     assert preset.refusal is not None and preset.refusal.code == "model_not_in_discovery"
     assert preset.refusal.seat.preference == "gemini-4-hydrogen"
-    assert preset.refusal.candidates == ("gemini-4-hydrogen-high", "gemini-3.8-flash-high")
+    assert preset.refusal.candidates == ("gemini-4-hydrogen-high", "gemini-3.8-flash-high", "gemini-helium-high")
     assert preset.available_subagents == "" and preset.settings_keys() == {}
     assert preset.receipt == {}
 
@@ -554,6 +593,8 @@ def test_agy_alias_table_spells_effort_inside_the_id():
     assert aliases["gemini-4-hydrogen"] == ("gemini-4-hydrogen-{effort}",)
     assert {aliases["gemini-4-hydrogen"][0].format(effort=level) for level in ("high", "xhigh", "medium", "low")} == set(
         AGY_HYDROGEN_MODELS)
+    assert aliases["gemini-helium"] == ("gemini-helium-{effort}",)
+    assert aliases["gemini-helium"][0].format(effort="high") in AGY_HELIUM_MODELS
     # Historical aliases keep the pinned CLI's exact spellings and effort limits.
     assert aliases["gemini-3.8-flash"][0].format(effort="high") in AGY_LIVE_MODELS
     assert aliases["gemini-3.1-pro"][0].format(effort="high") in AGY_LIVE_MODELS
