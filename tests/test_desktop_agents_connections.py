@@ -11,6 +11,7 @@ import os
 import pathlib
 import shutil
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from starlette.applications import Starlette
@@ -1087,14 +1088,19 @@ def test_the_hook_road_a_listing_shows_is_the_one_a_send_would_take(cn, home, tm
     road = importlib.import_module("desktop_agents.lib.service").Service(state)._hook_road
 
     def agrees(expected):
-        assert road(cn.settings(state), set(cn.settings(state).get("declined") or [])) == expected
-        if expected != "enabled":
-            done = cn.run_action("cursor_hooks", "enable", state, automatic=True)
-            assert (done["status"] == "ok") is (expected == "on_first_send"), done
-    agrees("on_first_send")  # nothing yet: a send adds it
+        before = _files(home, state)
+        choices = cn.settings(state)
+        assert road(choices, set(choices.get("declined") or [])) == expected
+        assert _files(home, state) == before  # no connection is inferred or made by the listing
+    agrees("on_first_send")  # an explicitly deferred send can add it; this listing never does
+    assert cn.run_action("cursor_hooks", "enable", state)["enabled"] is True
     agrees("enabled")
+    cn.set_auto_connect(state, False)
+    agrees("enabled")  # the existing registration does not depend on the automatic setting
     monkeypatch.setattr(cn.sys, "executable", "/mount/second/python3")
-    agrees("on_first_send")  # our exact entry on an earlier Python: a send only moves it
+    agrees("off")  # the old registration is stale; explicit setup (or startup repair) is separate
+    assert cn.repair(state)["cursor_hooks"]["updated"] is True
+    agrees("enabled")
     cn.cursor_hooks_file().write_text('{"hooks": {"stop": []}}')  # someone took ours out
     agrees("off")
     cn.run_action("cursor_hooks", "enable", state)  # the person puts it back
@@ -1106,6 +1112,128 @@ def test_the_hook_road_a_listing_shows_is_the_one_a_send_would_take(cn, home, tm
     cn.set_declined(state, "cursor_hooks", False)
     cn.set_auto_connect(state, False)
     agrees("off")
+
+
+@pytest.mark.parametrize("barrier", ["send", "missing_epoch", "changed_epoch", "stop", "panic", "off", "declined",
+                                      "auto_off", "already_reserved", "epoch_during_setup", "lost_during_setup"])
+def test_cursor_first_use_reserves_before_settings_and_notifies_only_a_real_change(cn, tmp_path, monkeypatch,
+                                                                                barrier):
+    from desktop_agents.lib import cursor, service
+    from ouroboros import packaged_cli
+
+    state, hooks, saved = tmp_path / "state", cn.cursor_hooks_file(), b'{"hooks":{"stop":[{"command":"theirs"}]}}'
+    hooks.write_bytes(saved)
+    ctx = SimpleNamespace(task_id="origin", current_chat_id=1)
+    changes, notices, stopped = [], [], []
+    sid, epoch = "synthetic-chat", "synthetic-epoch"
+    svc = service.Service(state, notify=lambda *args: notices.append(args) or (200, {"ok": True}),
+                          stop_state=lambda: {"status": "stop" if "stop" in stopped else "continue"},
+                          panic=lambda: "panic" in stopped, admitted=lambda: "off" not in stopped)
+    svc._write_authority({"epoch": epoch})
+    monkeypatch.setattr(packaged_cli, "installed_command", lambda: ["ouroboros"])
+    monkeypatch.setattr(svc, "_live_epoch", lambda: "" if barrier == "missing_epoch" else epoch)
+    monkeypatch.setattr(cursor, "target", lambda *args: (None, "", cursor._ABSENT))
+    monkeypatch.setattr(cursor, "local_session", lambda actual: "" if actual == sid else "session_not_found")
+    monkeypatch.setattr(cursor, "_meta", lambda sid: {})
+    monkeypatch.setattr(cursor, "watermark", lambda row: {})
+
+    reserve, enable = svc.outbox.begin, cn.run_action
+
+    def after_reserve(**fields):
+        record = reserve(**fields)
+        if barrier in ("stop", "panic", "off"):
+            stopped.append(barrier)
+        elif barrier == "changed_epoch":
+            svc._write_authority({"epoch": "replacement"})
+        elif barrier == "declined":
+            cn.set_declined(state, "cursor_hooks", True)
+        elif barrier == "auto_off":
+            cn.set_auto_connect(state, False)
+        return record
+
+    during_setup = barrier in ("epoch_during_setup", "lost_during_setup")
+
+    def configure(program, action, state_dir, **kw):
+        assert barrier == "send" or during_setup
+        pending, = svc.outbox.pending()
+        assert (pending["session_id"], pending["delivery"], pending["authority_epoch"]) == (sid, "next_turn", epoch)
+        assert svc.outbox.cursor_slot(sid) is None and kw["automatic"] and kw["may_act"]() and kw["owed"]
+        if during_setup:
+            # Interpreter discovery runs after admission but before the settings lock.
+            def restart():
+                if barrier == "epoch_during_setup":
+                    svc._write_authority({"epoch": "replacement"})
+                else:
+                    assert svc.outbox.transition(pending["corr_id"], state=service.EXPIRED)
+                changes.append(pending["corr_id"])
+                return cn._resolve_interpreter()
+            monkeypatch.setattr(cn, "hook_interpreter", restart)
+        else:
+            changes.append(pending["corr_id"])
+        return enable(program, action, state_dir, **kw)
+
+    if barrier == "already_reserved":
+        reserve(program="cursor", session_id=sid, expires_at="2999-01-01T00:00:00+00:00")
+    monkeypatch.setattr(svc.outbox, "begin", after_reserve)
+    monkeypatch.setattr(cn, "run_action", configure)
+    backup = hooks.with_name("hooks.json.ouroboros-backup")
+    now = svc.send(ctx, "cursor", sid, "Must reach this turn", wait_sec=0)
+    assert now["status"] == "adapter_not_connected" and changes == notices == [] and not backup.exists()
+
+    later = svc.send(ctx, "cursor", sid, "This may wait", wait_sec=0, delivery="next_turn")
+    if barrier != "send":
+        assert later["status"] in ("failed", "adapter_not_connected") and not notices
+        assert changes == ([later["correlation_id"]] if during_setup else [])
+        assert not backup.exists() and hooks.read_bytes() == saved and svc.outbox.cursor_slot(sid) is None
+        return
+    assert later["status"] == "queued_next_turn" and changes == [later["correlation_id"]]
+    assert len(notices) == 1 and "A copy" in notices[0][2] and backup.read_bytes() == saved
+    assert later["settings_changed"][0]["changes"][-1]["copy"] == str(backup)
+    assert _stop(cn)[0] == {"command": "theirs"} and cn.cursor_status(state)["enabled"]
+    slot = svc.outbox.cursor_slot(sid)
+    assert slot["corr_id"] == later["correlation_id"] and slot["epoch"] == epoch and "This may wait" in slot["text"]
+
+
+@pytest.mark.parametrize("socket", ["idle", "busy", "unsupported", "denied"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cursor_deferral_uses_an_existing_hook_without_connecting_on_a_responding_socket(cn, home, tmp_path,
+                                                                                       monkeypatch, socket, enabled):
+    from desktop_agents.lib import cursor, service
+    from ouroboros import packaged_cli
+
+    c, state = cursor.c, tmp_path / "state"
+    sid, epoch = "synthetic-chat", "synthetic-epoch"
+    svc = service.Service(state)
+    svc._write_authority({"epoch": epoch})
+    if enabled:
+        assert cn.run_action("cursor_hooks", "enable", state)["enabled"] is True
+        cn.set_auto_connect(state, False)  # an existing connection does not require permission to install
+    calls = {
+        "idle": ({"sessionId": sid, "status": cursor.IDLE}, "", ""),
+        "busy": (None, c.SESSION_BUSY, "a turn runs"),
+        "unsupported": (None, "", cursor._DRIFTED),
+        "denied": (None, c.ACCESS_REFUSED, "access refused: a daemon denied this sender"),
+    }
+    monkeypatch.setattr(packaged_cli, "installed_command", lambda: ["ouroboros"])
+    monkeypatch.setattr(cursor, "target", lambda actual: calls[socket])
+    monkeypatch.setattr(cursor, "local_session", lambda actual: "" if actual == sid else c.SESSION_NOT_FOUND)
+    monkeypatch.setattr(cursor, "_meta", lambda sid: {})
+    monkeypatch.setattr(cursor, "watermark", lambda row: {})
+    monkeypatch.setattr(cursor, "send", lambda *args, **kw: pytest.fail("explicit deferral must not send now"))
+    monkeypatch.setattr(cn, "run_action", lambda *args, **kw: pytest.fail("no automatic settings change"))
+    monkeypatch.setattr(svc, "_live_epoch", lambda: epoch)
+    before = _files(home)
+    result = svc.send(SimpleNamespace(task_id="origin", current_chat_id=1), "cursor", sid, "This may wait", wait_sec=0,
+                      delivery="next_turn")
+    queued = enabled and socket != "denied"
+    expected = c.ACCESS_REFUSED if socket == "denied" else c.PROTOCOL_UNSUPPORTED if socket == "unsupported" else \
+        c.ADAPTER_NOT_CONNECTED
+    assert result["status"] == (c.QUEUED_NEXT_TURN if queued else expected)
+    assert _files(home) == before and "settings_changed" not in result
+    if queued:
+        assert svc.outbox.cursor_slot(sid)["corr_id"] == result["correlation_id"]
+    else:
+        assert not svc.outbox.db.exists() and svc.outbox.cursor_slot(sid) is None
 
 
 def test_antigravity_sends_only_through_its_own_registered_and_switched_on_sidecar(cn, home, tmp_path, monkeypatch):

@@ -14,28 +14,31 @@ Rules kept here:
   default, naming no model;
 * never the vendor desktop bridge (``composer.desktopBridge.sendMessage``), which clears the composer draft;
 * a refusal of this sender's rights (the operating system's, an HTTP 401/403 or the daemon's own code, in the
-  handshake or at send) is ``access_refused`` and ends the send; only a socket proven absent (nothing listens there,
-  by the connection's own error) or an interface this daemon explicitly lacks (``lacks``) lets the next-turn hook
-  carry the letter (``other_road``); anything else without a clear answer (a socket not this user's private one, a
-  timeout even before connecting, another error or status, a malformed answer) fails the send with nothing changed;
-* on Windows the daemon listens on a named pipe, not this socket, so the next-turn hook carries every letter there;
+  handshake or at send) is ``access_refused`` and ends the send. A socket proven absent or a daemon without the
+  interface may leave the hook available (``other_road``), but only for an explicit next-turn letter. An unproved
+  socket or unclear handshake does not admit either road;
+* on Windows the daemon listens on a named pipe, not this socket; only explicit next-turn delivery is available;
 * a chat id is used only when it is exactly a folder name of the daemon's store, never normalised into another's;
 * right before a send the daemon is asked for that chat again (``session_row``) and a letter goes only where that
   look admits it (``admission``). An ordinary letter (``SendMessage``) needs an idle chat that runs, queues and holds
   back nothing (behind a running turn it would wait unseen; a held letter would join its turn): a busy one is refused
-  with its running turn's id, and the sender waits and sends again itself. A letter sent now (``now_for``: exactly
+  with its running turn's id for a sender already authorized to interrupt. A letter sent now (``now_for``: exactly
   the running turn its sender may interrupt) is one ``SendAction`` with delivery ``NOW`` while that turn still runs
   alone: Cursor stops it and starts the letter's turn, or by its person's setting folds the letter into it. The
-  daemon compares nothing, so a later turn may be the one stopped. Only an ordinary letter may take the hook;
+  daemon compares nothing, so a later turn may be the one stopped. Neither socket send falls back to the hook;
 * a chat is named a Send Now target (``read``'s ``running_turn_id``, ``admission``'s hint) only while exactly its one
   turn runs alone with nothing queued: never an idle row's residual running id, never a chat with queued work, and
   never a stale daemon row of a chat its own metadata archives (``_placement`` proves nothing of such a row);
 * once a request may have gone out, a timeout or unknown outcome is ``sent_unconfirmed``: never a second copy, by
   the socket or through the hook;
-* the receipt's ``deliveredAs`` is kept (``_receipt``), with ``model_default`` when no saved model went along.
-  ``QUEUE`` or ``NOW`` is acceptance only, so a look right after places our turn as every later look does
-  (``_placement``); ``INTERRUPTED`` also stopped the running turn, said loudly; ``STEERED`` folded the letter into it
-  (``reply_ambiguous``, taken); any other mode leaves the turn ``sent_unconfirmed``, watched by its ids.
+* the receipt's ``deliveredAs`` is kept (``_receipt``), with ``model_default`` when no saved model went along, and
+  its ``turn_effect`` is only the daemon's own word on what happened to a turn: ``steered`` (``STEERED`` folded the
+  letter into the running one — a successful terminal delivery, ``delivered_steered``, taken, whose turn's answer is
+  not the letter's alone and none is forwarded), ``interrupted`` (``INTERRUPTED`` stopped the running turn, said
+  loudly), ``queued`` (``QUEUE``: accepted, nothing stopped or folded) or ``unknown`` (any other word proves neither;
+  a steer is never claimed the receipt did not confirm). ``QUEUE`` or ``NOW`` is acceptance only, so a look right
+  after places our turn as every later look does (``_placement``); any other mode leaves the turn ``sent_unconfirmed``,
+  watched by its ids.
 
 Replies are read passively from the chat's own ``session.sqlite``, read-only and one snapshot a look (``_look``:
 the root its manifest names, else ``meta.json``'s, and the letters held back, ``cursor_history.held``), so watching never attaches.
@@ -69,24 +72,27 @@ from . import cursor_history as history
 from . import h2c
 
 PROGRAM = "cursor"
+PROMPT_LOOKED = history.PROMPT_LOOKED
 SERVICE = "agent.v1.AgentHostService/"
 SCHEMA_REVISION = "1"
 REQUIRED_CAPABILITIES = ("agent_host_list_all_workspaces.v1", "last_turn_outcome.v1", "http_compatibility.v1")
-# A refusal of this sender's rights ends the send: no hook fallback routes around it (the owner's rule). An interface
-# this daemon does not offer, or a shape it rejects, is an incompatible transport: the next-turn hook may carry it.
+# A refusal of this sender's rights ends the send. Incompatibility is a fact about the socket, not a retry decision.
 _RIGHTS = ("unauthenticated", "permission_denied")
 _INCOMPATIBLE = ("unimplemented", "invalid_argument")
 # The daemon's AgentHostSendDelivery and session status as its JSON names them (Cursor 3.33.38's daemon, read
-# statically): NOW is only asked for, never answered locally; QUEUE is any accepted turn, running or waiting.
-QUEUE_DELIVERY = c.QUEUE_DELIVERY
-NOW_DELIVERY, STEERED_DELIVERY, INTERRUPTED_DELIVERY = (
-    "AGENT_HOST_SEND_DELIVERY_" + mode for mode in ("NOW", "STEERED", "INTERRUPTED"))
+# statically): NOW is a request mode, not proof of a turn effect; QUEUE is acceptance, either running or waiting.
+QUEUE_DELIVERY, INTERRUPTED_DELIVERY = c.QUEUE_DELIVERY, c.INTERRUPTED_DELIVERY
+NOW_DELIVERY, STEERED_DELIVERY = ("AGENT_HOST_SEND_DELIVERY_" + mode for mode in ("NOW", "STEERED"))
 IDLE, BUSY, AWAITING = ("AGENT_HOST_SESSION_STATUS_" + state for state in ("IDLE", "RUNNING", "AWAITING_INPUT"))
 _STATES = {IDLE: "idle", BUSY: "busy", AWAITING: "held"}
+# What the daemon's own word on a delivery says happened to a turn (``_receipt``'s ``turn_effect``): a fold into the
+# running one (``steered``), a stop of it (``interrupted``), a plain acceptance (``queued``). Other words, including
+# ``NOW`` echoed from the request, prove no turn effect.
+_TURN_EFFECT = {STEERED_DELIVERY: "steered", INTERRUPTED_DELIVERY: "interrupted", QUEUE_DELIVERY: "queued"}
 _DENIED_HTTP = (401, 403)
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 PREVIEW_CHARS = 200  # a listing's preview: steps are decoded only until it is filled
-NAMED_PIPE = "Cursor's agent-host daemon on Windows listens on a named pipe; the next-turn hook carries letters"
+NAMED_PIPE = "Cursor's agent-host daemon on Windows listens on a named pipe; only explicit next-turn delivery is available"
 
 
 def daemon_dir() -> pathlib.Path:
@@ -123,10 +129,15 @@ def lacks(reason: str) -> bool:
     return reason.startswith((_DRIFTED, *_LACKS))
 
 
+def socket_unavailable(reason: str) -> bool:
+    """Whether no socket route exists here, rather than a working daemon refusing or lacking an operation."""
+    return reason.startswith((NAMED_PIPE, _ABSENT))
+
+
 def other_road(reason: str) -> bool:
     """Whether ``reason`` lets the next-turn hook carry the letter: Windows' named pipe, a socket proven absent, or
     an interface this daemon lacks (``lacks``). A refusal of rights and anything unclear never do."""
-    return reason.startswith((NAMED_PIPE, _ABSENT)) or lacks(reason)
+    return socket_unavailable(reason) or lacks(reason)
 
 
 def _absent(exc: BaseException) -> bool:
@@ -255,14 +266,24 @@ def _meta(session_id: str) -> dict:
         return {}
 
 
-def _summary(row: dict) -> dict:
-    """A chat the daemon lists; an archived one (``_archived``) is closed and takes no letter."""
+def _summary(row: dict, hook: str = "off") -> dict:
+    """A chat the daemon lists; an archived one (``_archived``) is closed and takes no letter. A live, non-archived row
+    that runs exactly one turn alone with nothing queued names it as ``running_turn_id`` — the same id ``read`` gives,
+    by the same rule, and the one turn a letter sent now (``cursor_send_now_for``) may name; anything else (a queued
+    chat, an idle row's residual id) proves no such turn."""
     paths, closed = (row.get("workspace") or {}).get("workspacePaths") or [], _archived(row)
-    return {"program": PROGRAM, "session_id": row["sessionId"], "title": c.redact(row.get("title"), 200),
-            "workspace_path": c.local_path(paths[0]) if paths else "", "live": True, "send_capable": not closed,
-            "transport": "daemon_socket",
-            "state": "closed" if closed else _STATES.get(str(row.get("status")), "unknown"),
-            "last_active_at": str(row.get("updatedAt") or "")}
+    out = {"program": PROGRAM, "session_id": row["sessionId"], "title": c.redact(row.get("title"), 200),
+           "workspace_path": c.local_path(paths[0]) if paths else "", "live": True, "send_capable": not closed,
+           "next_turn_capable": not closed and hook == "enabled",  # a working socket rules out first-use setup
+           "transport": "daemon_socket",
+           "state": "closed" if closed else _STATES.get(str(row.get("status")), "unknown"),
+           "last_active_at": str(row.get("updatedAt") or "")}
+    if not closed:
+        if running := _running_alone(row):
+            out["running_turn_id"] = running
+        if queue := _queue(row):
+            out["queued_turns"] = len(queue)
+    return out
 
 
 def _hook_rows(include_closed: bool) -> list[dict]:
@@ -300,7 +321,8 @@ def _when(value: object) -> list:
 def _hook_session(light: dict, hook: str = "on_first_send") -> dict:
     meta, closed = light["_meta"], light["_closed"]
     return {"program": PROGRAM, "session_id": light["session_id"], "title": c.redact(meta.get("title"), 200),
-            "workspace_path": light["workspace_path"], "live": None, "send_capable": not closed and hook != "off",
+            "workspace_path": light["workspace_path"], "live": None, "send_capable": False,
+            "next_turn_capable": not closed and hook in ("enabled", "on_first_send"),
             "transport": "cursor_hook", "state": "closed" if closed else "unknown",
             "last_active_at": str(meta.get("updatedAtMs") or "")}
 
@@ -316,7 +338,9 @@ _HOOK_STATUS = {"enabled": "hook_enabled", "on_first_send": "hook_on_first_send"
 def discover(*, hook: str = "on_first_send", include_closed: bool = False,
              select: Optional[Callable[[list[dict]], tuple[list[dict], Optional[list]]]] = None) -> dict:
     """The chats ``select`` picks (a folder, a position, a page, newest first), by the socket or (without one) from
-    Cursor's own metadata for the hook; only those are masked and previewed. ``include_closed`` also requests
+    Cursor's own metadata for the hook; only those are masked and previewed. A socket row that runs exactly one turn
+    alone with nothing queued names it (``running_turn_id``), the same id ``read`` gives and the one turn a letter
+    sent now may name; the hook road has no live row and names none. ``include_closed`` also requests
     archives when the daemon supports that option. A chat on the hook road can be written
     to only while that road is open: ``hook`` is ``enabled``, ``on_first_send`` (a send adds it) or ``off`` (the
     person disabled it, or turned automatic connection off before it was added). The socket is its own road,
@@ -325,7 +349,7 @@ def discover(*, hook: str = "on_first_send", include_closed: bool = False,
     Cursor's own chats and offers none of them."""
     rows, reason = list_sessions(include_archives=include_closed)
     unclear = bool(reason) and not reason.startswith("access refused") and not other_road(reason)
-    hook = "off" if unclear else hook
+    hook = "off" if unclear or hook == "on_first_send" and lacks(reason) else hook
     if reason and not reason.startswith("access refused"):
         light = _hook_rows(include_closed)
         status = "unknown" if unclear else (_HOOK_STATUS.get(hook, "connect_required") if installed()
@@ -341,7 +365,7 @@ def discover(*, hook: str = "on_first_send", include_closed: bool = False,
     page, resume = select(light) if select else (light, None)
     sessions = []
     for item in page:
-        shown = _summary(item["_row"]) if "_row" in item else _hook_session(item, hook)
+        shown = _summary(item["_row"], hook) if "_row" in item else _hook_session(item, hook)
         turn = _look(item["session_id"], words=PREVIEW_CHARS)["turn"]
         shown["preview"] = c.redact((turn or {}).get("assistant") or (turn or {}).get("user") or "", 200)
         sessions.append({**shown, "_pos": item["_pos"]})
@@ -407,9 +431,12 @@ def last_turn(session_id: str) -> Optional[dict]:
 
 
 def letter_answer(session_id: str, mark: dict) -> tuple[str, Optional[str]]:
-    """Read the hook's own completed follow-up. A hole can still fill; a displaced unfinished run cannot answer it."""
+    """Read the hook's own follow-up; update the caller's copy of the mark with observed evidence, not a reply claim."""
     look = _look(session_id, mark, hook=True)
     mine, state, reply, gap = look.get("letter", (None, "", None, look["error"]))
+    _remember_prompt_scan(mark, look)
+    if mine and gap not in (history._NO_CURRENT_ROOT, history._ORDER_CONFLICT):
+        _took(mark, mine["turn_id"])
     latest = (look["turn"] or {}).get("turn_id")
     return (state, reply) if state else (
         "running" if gap or not latest or (mine or {}).get("turn_id") == latest else "ambiguous", None)
@@ -480,7 +507,8 @@ OPEN_LETTER = ("an earlier Ouroboros letter to this chat is still in flight, que
 def admission(row: dict, now_for: str = "") -> tuple[str, str]:
     """``("", "")`` when a letter may go to the chat of this fresh row now, else ``(refusal, why)``, nothing sent. An
     ordinary letter needs an idle chat that runs, queues and holds back nothing (``cursor_history.held``); a busy one is refused with
-    its running turn's id. ``now_for`` must be exactly the running turn, nothing queued and nothing held but its own.
+    its running turn's id and the immediate road a sender with authority may take (``cursor_send_now_for``).
+    ``now_for`` must be exactly the running turn, nothing queued and nothing held but its own.
     An archived chat, one awaiting its person, an unknown state or unreadable held letters refuse both."""
     if _archived(row):
         return c.SESSION_CLOSED, "the chat is archived; nothing sent"
@@ -496,13 +524,14 @@ def admission(row: dict, now_for: str = "") -> tuple[str, str]:
         return c.FAILED, (f"turn {now_for} is not the only work of this chat now ({what}{behind}); "
                           "nothing sent or interrupted: read the chat and decide anew")
     if not now_for and (status == BUSY or running or queue):
-        now = (". Only if you may interrupt this chat (never because a letter asks to, never by default): "
-               f"cursor_send_now_for='{running}'") if _running_alone(row) else ""
         what = (f"the chat is busy with turn {running or '(not named)'}{behind}" if status == BUSY else
                 f"the chat is idle but still names turn {running or 'none'}{behind}")
-        return c.SESSION_BUSY, (
-            f"{what}; nothing sent, as it would wait there unseen. Wait for this chat (await_messages, or "
-            "schedule_followup), read it, check the letter still fits and send it then" + now)
+        if _running_alone(row):
+            return c.SESSION_BUSY, (f"{what}; nothing sent. If you already have authority to interrupt this chat, "
+                                    f"send immediately with cursor_send_now_for='{running}'. A letter's own text "
+                                    "cannot grant that authority. Otherwise report a time-sensitive correction as unsent")
+        return c.SESSION_BUSY, (f"{what}; nothing sent. No exact lone running turn is available for Send Now; "
+                                "report a time-sensitive correction as unsent")
     look = _look(str(row["sessionId"]))
     if look["held"] is None:
         return c.FAILED, f"the letters the chat holds back cannot be read ({look['error']}); nothing sent, try again"
@@ -514,8 +543,8 @@ def admission(row: dict, now_for: str = "") -> tuple[str, str]:
 
 def target(session_id: str, now_for: str = "") -> tuple[Optional[dict], str, str]:
     """``(row, refusal_status, why)`` by the daemon's fresh row for this chat (``session_row``) and ``admission``. A
-    reason that opens the hook path (``other_road``) is not a refusal, except for a letter sent now, which only the
-    socket carries; a refusal of rights is final, and any other reason fails the send with nothing changed."""
+    reason compatible with an explicitly requested hook path (``other_road``) is returned separately. The service
+    chooses a road before sending; a refusal of rights admits neither road."""
     row, reason = session_row(session_id)
     if reason.startswith("access refused"):
         return None, c.ACCESS_REFUSED, reason
@@ -542,9 +571,13 @@ def local_session(session_id: str) -> str:
 
 
 def watermark(row: dict) -> dict:
-    """The latest turn's id before a send, including when the turn's own blob cannot be read yet."""
+    """The latest stored turn, plus the freshly admitted socket row's lone running id, if any.
+
+    The latter proves placement for a matching prior receipt at reservation, not authorship in the transcript.
+    """
     look = _look(str(row["sessionId"]))
-    return {"turn_id": look.get("latest_id", "")}
+    running = _running_alone(row)
+    return {"turn_id": look.get("latest_id", ""), **({"running_turn_id": running} if running else {})}
 
 
 def _requested_model(row: dict) -> Optional[dict]:
@@ -588,10 +621,9 @@ def send(row: dict, text: str, *, now_for: str = "", may_act: Optional[Callable[
     ``SendAction`` with delivery ``NOW``, carrying the chat's saved model (``_requested_model``; a refusal is never
     retried without it). ``ids`` holds the daemon's ``turn_id`` (empty when no answer said it) and our ``message_id``
     once the request may have left, with the ``receipt`` to keep (``model_default`` when no saved model went along,
-    whatever the answer) and the ``mark`` (``_receipt``). Only an ordinary
-    letter whose socket was proven absent before sending (``_absent``) or whose interface the daemon lacks may take the
-    hook; a request that left without a conclusive receipt is ``sent_unconfirmed``, watched by its exact text and
-    ``messageId``, never resent."""
+    whatever the answer) and the ``mark`` (``_receipt``). An incompatible socket is reported without switching
+    transports. A request that may have left without a conclusive receipt is ``sent_unconfirmed``, watched by its
+    exact text and ``messageId``, never resent."""
     sid = str(row["sessionId"])
     fresh, refusal, why = target(sid, now_for)
     if fresh is None:  # nothing sent; only a road the next-turn hook may take (``other_road``) is incompatible
@@ -616,14 +648,16 @@ def send(row: dict, text: str, *, now_for: str = "", may_act: Optional[Callable[
     except h2c.H2Error as exc:
         if exc.denied:
             return c.ACCESS_REFUSED, f"the daemon socket refused this user: {exc}; nothing sent", False, {}
-        if not exc.sent:  # nothing left; only a daemon proven absent lets the hook carry an ordinary letter
+        if not exc.sent:  # nothing left; do not confuse a missing socket with an unconfirmed request
             if _absent(exc):
                 return c.FAILED, f"{_ABSENT}: {method}: {exc}; nothing sent", not now_for, {}
             return c.FAILED, f"{_UNCLEAR}: {method}: {exc}; nothing sent, try again", False, {}
         return c.SENT_UNCONFIRMED, f"{method} outcome unknown ({exc}); not resent", False, unknown
     except OSError as exc:  # after the connection: the request may have left
         return c.SENT_UNCONFIRMED, f"{method} outcome unknown ({exc}); not resent", False, unknown
-    how = body.get("deliveredAs") if isinstance(body, dict) else None
+    raw_mode = body.get("deliveredAs") if isinstance(body, dict) else None
+    # Preserve scalar receipt codes. Only the named delivery strings below can prove a turn effect.
+    how = str(raw_mode or "") if type(raw_mode) in (str, int, float) else ""
     if status == 200 and isinstance(body, dict) and isinstance(body.get("turnId"), str) and body["turnId"].strip():
         return _receipt(sid, body["turnId"], how, message_id, now_for, default)
     denied = _refused(status, body)
@@ -631,22 +665,25 @@ def send(row: dict, text: str, *, now_for: str = "", may_act: Optional[Callable[
     if not denied and not incompatible and not (400 <= status < 500 and status not in (408, 429)):
         # An incomplete success, timeout, throttle or server error does not establish whether the turn was queued.
         return c.SENT_UNCONFIRMED, f"{method} outcome unknown (HTTP {status}); not resent", False, {
-            **unknown, "receipt": {"delivered_as": str(how or ""), **default}}
+            **unknown, "receipt": {"delivered_as": how, "turn_effect": "unknown", **default}}
     refusal = c.ACCESS_REFUSED if denied else c.PROTOCOL_UNSUPPORTED if incompatible else c.FAILED
     return refusal, f"{method} refused: {status} {c.redact(body, 300)}", incompatible and not now_for, {}
 
 
-def _receipt(session_id: str, turn: str, how: object, message_id: str, now_for: str, default: dict
+def _receipt(session_id: str, turn: str, how: str, message_id: str, now_for: str, default: dict
              ) -> tuple[str, str, bool, dict]:
-    """What the daemon's receipt proves, kept with the letter (``receipt``, with ``default``): ``STEERED`` folded it
-    into the running turn, whose answer is then not ours alone (taken, ``reply_ambiguous``); ``QUEUE``, ``NOW`` or
-    ``INTERRUPTED`` accepted our turn, placed by a look right after (``_placed``), ``INTERRUPTED`` stopping the running
-    one, said loudly; any other mode proves nothing of the turn."""
-    ids = {"turn_id": turn, "message_id": message_id, "receipt": {"delivered_as": str(how or ""), **default}}
+    """What the daemon's receipt proves, kept with the letter (``receipt``, with ``default``): its ``turn_effect`` is
+    the daemon's own word on what happened to a turn — ``steered`` (``STEERED`` folded our letter into the running
+    one: a successful terminal delivery, ``delivered_steered``, taken, whose turn's answer is not the letter's alone
+    and none is forwarded), ``interrupted`` (``INTERRUPTED`` stopped the running one, said loudly), ``queued``
+    (``QUEUE`` accepted our turn; nothing was stopped or folded) or ``unknown``. The mode alone does not place a
+    new turn, so for ``QUEUE``, ``NOW`` and ``INTERRUPTED`` a fresh look checks placement (``_placed``)."""
+    ids = {"turn_id": turn, "message_id": message_id,
+           "receipt": {"delivered_as": how, "turn_effect": _TURN_EFFECT.get(how, "unknown"), **default}}
     note = " (no saved model; using Cursor's default)" if default else ""
     if how == STEERED_DELIVERY:
         ids["mark"] = {"seen": turn, "took": True}
-        return c.REPLY_AMBIGUOUS, (f"Cursor folded this letter into its running turn {turn} (its person's setting); "
+        return c.DELIVERED_STEERED, (f"Cursor folded this letter into its running turn {turn} (its person's setting); "
                                    f"that turn's answer is not this letter's alone, so none is forwarded{note}; not "
                                    "resent"), False, ids
     if how not in (QUEUE_DELIVERY, NOW_DELIVERY, INTERRUPTED_DELIVERY):
@@ -662,9 +699,11 @@ def _receipt(session_id: str, turn: str, how: object, message_id: str, now_for: 
             "nothing: it may have been a later one), to start this letter's; commands it ran may have stopped midway. "
             "Tell your person which chat was interrupted")
         detail = f"{ids['receipt']['interrupted']}; {detail}"
-    elif now_for:  # QUEUE: that turn had ended, or Cursor lets it finish first (a summary it runs)
+    elif now_for and how == QUEUE_DELIVERY:
         detail = (f"Cursor stopped no turn for this letter (the one running had ended, or Cursor lets it finish "
                   f"first): nothing was interrupted; {detail}")
+    elif now_for:  # NOW can prove placement, not what happened to the preceding turn
+        detail = f"Cursor did not confirm whether it interrupted a turn; {detail}"
     return status, detail, False, ids
 
 
@@ -706,7 +745,21 @@ def _placed(session_id: str, turn: str, message_id: str) -> tuple[str, str, bool
 
 
 def _took(mark: dict, turn_id: str) -> dict:
-    return {**mark, "seen": mark.get("seen") or turn_id, "took": True}
+    mark.update(seen=mark.get("seen") or turn_id, took=True)
+    return mark
+
+
+def _remember_prompt_scan(mark: dict, look: dict) -> None:
+    key = history.PROMPT_SCAN  # an absent observation leaves the checkpoint alone
+    if look.get(PROMPT_LOOKED):
+        mark[PROMPT_LOOKED] = True
+    else:
+        mark.pop(PROMPT_LOOKED, None)
+    if key in look:
+        if look[key] is None:
+            mark.pop(key, None)
+        else:
+            mark[key] = look[key]
 
 
 def _unproved(mark: dict, why: str) -> tuple[str, None, dict]:
@@ -725,6 +778,7 @@ def progress(session_id: str, mark: dict, corr_id: str) -> tuple[str, Optional[s
     passed (``look["displaced"]``), that nothing of it is left: an open idle chat, no running id, no queue, nothing held."""
     mark = {key: value for key, value in mark.items() if key != "why"}
     look = _look(session_id, mark)
+    _remember_prompt_scan(mark, look)
     mine, state, reply, gap = look.get("letter", (None, "", None, look["error"]))
     if mine:
         mark = _took(mark, mine["turn_id"])

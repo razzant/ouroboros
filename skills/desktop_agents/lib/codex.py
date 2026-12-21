@@ -1,32 +1,41 @@
-"""Codex: threads from Codex's own state database, delivery only through Codex's own message queue, replies read
-from the thread's rollout.
+"""Codex: thread and turn evidence from Codex's own state database and rollout.
 
-Explicit next-turn delivery uses one ``codex queue --thread <full uuid> --message <text>`` under the person's
-``CODEX_HOME`` (codex-cli 0.177.1's ``codex queue --help``): Codex keeps the message in its queue store, and the Codex
+Only explicit deferral uses ``codex queue --thread <full uuid> --message <text>`` (the
+contract of codex-cli 0.177.1's ``codex queue --help``): Codex keeps the message in its queue store, and the Codex
 that holds the thread runs it as a turn of its own once the turn running there ends (seen in a live probe). The
 receipt ``Queued message <id> for thread <uuid>.`` proves queueing only. An archived thread or a finished ``codex
 exec`` run is refused before the queue, and so is a thread observed interrupted as a precaution: its queue may
 wait until the person goes on there. The send says whether a turn was running in its snapshot; idle proves
 nothing more, since nothing here observes which thread a running Codex holds, so ``queued_next_turn`` may wait until
-the person opens the thread and no time is promised. Nothing here puts a letter into a turn already running.
+the person opens the thread and no time is promised. This queue never puts a letter into a turn already running.
 ``--resume``, ``--remote``, ``codex exec resume`` and a forced wake are never used, and an uncertain submission is
-never retried. While a letter is locally retained, a second to that thread is refused until Codex's own record
-shows it taken (``reconcile_queue``, ``Outbox.begin``). A local expiry does not recall or cancel anything.
+never retried. A possible queue entry blocks a second queue submission until Codex records a take or cleanup
+removes the entry (``reconcile_queue``, ``Outbox.begin``). Local expiry does not recall or cancel anything.
+An open current-turn offer is not a queue entry; an explicit deferral of a different body can coexist until the
+offer claims its handoff. An in-flight handoff still holds both routes. An unacknowledged settled offer cannot hold
+a different body past a proved later turn boundary in the same rollout (or its watch expiry). The old letter is
+never resent and its outcome remains unconfirmed.
 
 The answer is proved by identities, never by the absence of other words after a position: a turn whose start, input
 and end the rollout records under one turn id, that Codex started from its queue (when it says what started a turn),
 whose only input is our exact letter (Desktop's own ``UserMessage`` item, one id, in this thread; else the CLI's
 ``user_message`` event) and that completed with words, all read on in the same file from where the last read ended
-(``_read_on``). A letter taken where no turn's start was seen, beside anyone's other input, under an id that names
+(``_read_on``). A peer receiver call may add another installation's letter even if our outbox has no such record.
+A letter taken where no turn's start was seen, beside anyone's other input, under an id that names
 another thread or turn, in a turn the person started, across an unreadable or misshapen record or in a replaced or
 rewritten file, is ``ambiguous``: that turn's final belongs to no single letter, and an earlier version's answer
 taken without this proof is never shown or handed on (``store.unproved_reply``).
 
 ``codex queue`` takes the text only as ``--message``. On Windows that argv stays whole only through the native
 ``codex.exe``; a ``codex.cmd``/``.bat`` wrapper passes it through ``cmd.exe``, which cuts a multi-line letter at its
-first line break, so such an installation is refused (``unsupported``) before anything is queued. Codex has no
-separate role for another agent's message: the signed letter is the thread's ordinary user input, and the thread
-keeps its own sandbox, tool policy and approval mode (the letter grants nothing).
+first line break, so such an installation is refused (``unsupported``) before anything is queued. A queued letter
+is ordinary user-role input with visible peer attribution. Neither route grants permissions.
+
+For a running turn, ``now`` offers an in-memory letter to the opt-in one-use mailbox for that exact turn.
+The recipient's ``read_letter`` consumes the offer. Only its matching acknowledgment proves delivery there;
+it proves neither model reading nor an individual answer.
+An idle rollout cannot distinguish a loaded thread from an unloaded one. ``now`` never invokes the CLI
+or becomes a queued letter, including when an active offer fails or is uncertain.
 """
 from __future__ import annotations
 
@@ -41,7 +50,7 @@ import subprocess
 from typing import Any, Callable, Optional
 
 from . import common as c
-from .store import EXPIRED, FAILED, PENDING_SEND
+from .store import EXPIRED, FAILED, PENDING_SEND, Outbox, expired
 
 PROGRAM = "codex"
 QUEUE_TIMEOUT_SEC = 30
@@ -53,10 +62,26 @@ _LOOKS = 8  # the reads a send may take to see whether an earlier letter was tak
 # turns (2026-12-13). Recheck on rollout format changes: misclassifying real input as context can mislabel an answer.
 _META = "internal_chat_message_metadata_passthrough"
 _ENDS = ("task_complete", "turn_aborted")
-HELD = ("an earlier Ouroboros letter may still wait in this thread's Codex queue; it holds this thread until the "
-        "rollout proves the letter was taken or outbox cleanup removes its record. A terminal record becomes "
-        "eligible for cleanup 30 days after its last change; cleanup does not cancel the letter in Codex")
+_PEER_SERVER, _PEER_TOOL = "ouroboros_peer_inbox", "read_letter"  # codex_receiver
 NUL_LETTER = "a Codex letter cannot contain a NUL character; nothing queued"
+_INBOX_HINT = ("No letter was sent or queued. This turn needs a live watcher and a signal from the trusted "
+               "local Codex receiver. Check that both hooks and read_letter are available in this turn. "
+               "Report the undelivered correction now.")
+PEER_RECEIVER_PLATFORM = ("the peer receiver is not supported on this platform, so a running Codex turn cannot "
+                          "take a current-turn letter here; nothing was sent or queued")
+
+
+def held_detail(record: dict, mine: bool) -> str:
+    reason = {
+        "offer": ("an earlier Ouroboros letter is still offered to its original Codex turn, not queued. "
+                  "Only an explicitly deferred letter known to differ can pass this offer"),
+        "queued": ("an earlier Ouroboros letter has a Codex queue receipt but no confirmed take. "
+                   "Only a different exact-turn correction can pass it; cleanup does not cancel the queued letter"),
+        "queued_body_unknown": ("an earlier Codex queue receipt has no comparable body digest and no confirmed take. "
+                                "It cannot be treated as a different correction; cleanup does not cancel it"),
+    }.get(record.get("hold_kind"), "an earlier Ouroboros letter is still being sent or its handoff is unconfirmed. "
+                                  "Do not resend it or switch transports")
+    return c.held_detail(record, mine, reason + ". Ended records become eligible for cleanup after 30 days")
 
 
 def codex_home() -> pathlib.Path:
@@ -93,15 +118,6 @@ _WRAPPER = ("on Windows a multi-line letter needs the native codex.exe; this Cod
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _RECEIPT = re.compile(r"^Queued message (\S+) for thread ([0-9a-f-]{36})\.", re.M)
 _FULL_UUID_REQUIRED = "a Codex thread is addressed by its full UUID only"
-
-
-def current_turn_refusal(session_id: str) -> tuple[str, str]:
-    """Decline immediate delivery without looking up this thread or trying another route."""
-    if not _UUID.fullmatch(session_id):
-        return c.SESSION_NOT_FOUND, _FULL_UUID_REQUIRED
-    return c.CURRENT_TURN_UNAVAILABLE, (
-        f"The message did not reach Codex thread {session_id}: this version can only queue. Nothing was sent or queued. "
-        "Tell the person now which chat and correction were missed. Do not retry via the queue.")
 
 
 def _state_db() -> Optional[pathlib.Path]:
@@ -181,12 +197,19 @@ def discover(*, include_closed: bool = False, keep: Optional[Callable[[dict], bo
             conn.close()
     out = [{"program": PROGRAM, "session_id": t["id"], "title": c.redact(t["name"] or t["title"], 200),
             "workspace_path": str(t["cwd"] or ""), "live": None,
-            "send_capable": sends and not t["archived"] and bool(_UUID.fullmatch(str(t["id"]))),
-            "transport": "codex_queue", "delivery": "next_turn",
+            "send_capable": False if t["archived"] else None,
+            "next_turn_capable": sends and not t["archived"] and bool(_UUID.fullmatch(str(t["id"]))),
+            **({"transport": "codex_queue", "delivery": c.NEXT_TURN} if sends else {}),
             "state": "archived" if t["archived"] else "unknown", "last_active_at": _iso(t["updated_at_ms"]),
             "preview": c.redact(t["preview"], 200), "_pos": p["_pos"]}
            for p in page if (t := rows.get(p["session_id"]))]
-    return {"installed": bool(exe), "bridge_status": ("ready" if sends else "read_only") if exe else "not_installed",
+    # A readable Codex profile may belong to Desktop even without a native CLI on PATH. Its existence
+    # does not prove a current turn or a ready receiver; neither is probed here.
+    status = "next_turn_available" if sends else "unknown" if db else "read_only" if exe else "not_installed"
+    return {"installed": True if exe else None if db else False, "bridge_status": status,
+            "now_note": "Immediate delivery needs the trusted local receiver in a running turn. "
+                        "This listing cannot verify eligibility. Only an explicitly deferred next_turn uses "
+                        "the native CLI queue, including for an idle thread.",
             **({"error": _WRAPPER} if exe and not sends else {}), "sessions": out, "next": resume,
             **({"scanned": c.SCAN_ROWS} if stopped else {})}
 
@@ -306,52 +329,137 @@ def read(session_id: str, last_n: int, before: Optional[int] = None) -> dict:
     return {"state": state, **shown}
 
 
-def target(session_id: str) -> tuple[Optional[dict], str, str]:
-    """``(row, refusal, detail)``: the exact thread by its full UUID from Codex's own store, else a typed refusal
-    before any queue effect (a name is never an address: ``codex queue`` would also accept an exact name). The row
-    carries the state and watermark from the same bounded prefix. A last turn observed interrupted is refused
-    as a precaution: the rollout cannot say whether the person's Codex will run another queued letter."""
-    exe = binary()
-    if not exe:
-        return None, c.ADAPTER_NOT_CONNECTED, "the codex CLI is not on PATH"
-    if shell_wrapper(exe):
-        return None, c.UNSUPPORTED, _WRAPPER
+def target(session_id: str, *, for_live: bool = False) -> tuple[Optional[dict], str, str]:
+    """Bind the full UUID to a stored thread (never a name). Queueing requires a usable CLI and refuses a last
+    observed interruption. Live target selection reads stronger rollout evidence without using the CLI."""
+    if not for_live:
+        exe = binary()
+        if not exe:
+            return None, c.ADAPTER_NOT_CONNECTED, "the codex CLI is not on PATH"
+        if shell_wrapper(exe):
+            return None, c.UNSUPPORTED, _WRAPPER
     if not _UUID.fullmatch(session_id):
         return None, c.SESSION_NOT_FOUND, _FULL_UUID_REQUIRED
-    row = c.first(threads(session_id=session_id, include_closed=True, limit=1, include_exec=True))
+    try:
+        row = c.first(threads(session_id=session_id, include_closed=True, limit=1, include_exec=True,
+                              report_errors=for_live))
+    except (OSError, sqlite3.Error):
+        return None, c.CURRENT_TURN_UNAVAILABLE, "The stored Codex thread could not be verified; nothing was sent."
     if not row or row["id"] != session_id:
         return None, c.SESSION_NOT_FOUND, ""
     if row["archived"]:
         return None, c.SESSION_CLOSED, "the thread is archived"
     if row["source"] in _SKIPPED_SOURCES:
         return None, c.SESSION_CLOSED, "a finished `codex exec` run takes no further turns"
-    observed, mark = _snapshot(row)
-    if observed == "held":
+    observed, mark = _snapshot(row, for_live=for_live)
+    if for_live and not mark.get("file"):
+        return None, c.CURRENT_TURN_UNAVAILABLE, "The Codex rollout could not be verified; nothing was sent."
+    if not for_live and observed == "held":
         return None, c.HELD_BY_RECIPIENT, ("the thread's last observed turn was interrupted and its queue may wait "
                                            "for the person to go on there; nothing was queued")
     return {**row, "observed": observed, "watermark": mark}, "", ""
 
 
-def _snapshot(row: dict) -> tuple[str, dict]:
-    """Observe state and cursor from one bounded tail. Leave a torn append for the watcher without rewinding
-    before that tail if no complete line ends there."""
+def live_target(row: dict) -> tuple[Optional[dict], str, str]:
+    """Require positive evidence of the exact running turn before reserving an offer."""
+    mark = row["watermark"]
+    if row["observed"] == "busy" and (turn := mark.get("live_turn_id")):
+        return {**row, "steer_turn_id": turn, "watermark": {**mark, "steer_turn_id": turn,
+                                                          "codex_source": row["source"]}}, "", ""
+    reason = {"idle": "No turn is running in this thread. Immediate start is unavailable.",
+              "held": "Codex last recorded this thread interrupted."}
+    return None, c.CURRENT_TURN_UNAVAILABLE, (
+        f"{reason.get(row['observed'], 'The current turn could not be verified.')} No letter was sent or queued.")
+
+
+def active_offer_turn(record: dict) -> Optional[bool]:
+    """Whether the selected thread and turn still match; unreadable or torn is not evidence it ended."""
+    before = record["pre_send_watermark"]
+    current, refusal, _ = target(record["session_id"], for_live=True)
+    if not current:
+        return False if refusal in (c.SESSION_NOT_FOUND, c.SESSION_CLOSED) else None
+    if (current["rollout_path"] != before.get("path") or current["source"] != before.get("codex_source")
+            or str(current["cwd"] or "") != record.get("workspace_path")):
+        return False
+    latest = current["watermark"]
+    if latest["offset"] < before["offset"] or latest["file"][:2] != before["file"][:2]:
+        return False
+    if current["observed"] == "unknown":
+        return None
+    if current["observed"] != "busy" or latest.get("live_turn_id") != before.get("steer_turn_id"):
+        return False
+    try:
+        with open(before["path"], "rb") as handle:
+            return (os.fstat(handle.fileno()).st_size >= latest["offset"]
+                    and _witness(handle, before["offset"]) == before["file"]
+                    and _witness(handle, latest["offset"]) == latest["file"])
+    except OSError:
+        return None
+
+
+def _snapshot(row: dict, *, for_live: bool = False) -> tuple[str, dict]:
+    """Observe state, cursor and any intact lifecycle boundary from one bounded tail. A deferred send may proceed
+    without strong evidence, but only strong evidence can exempt a settled offer from its hold.
+    Leave a torn append for the watcher without rewinding before the sampled window."""
     mark = {"path": row.get("rollout_path") or "", "thread": str(row.get("id") or ""), "offset": 0}
     try:
         with open(mark["path"], "rb") as handle:
-            size = os.fstat(handle.fileno()).st_size
-            start = max(0, size - c.TAIL_BYTES)
-            base = max(0, start - 1)
-            handle.seek(base)
-            tail = handle.read(size - base)
-            end = tail.rfind(b"\n") + 1
-            cursor = base + end if end else start  # _read_on skips a suffix if this is inside a record
-            # At a nonzero start, omit the preceding byte and any first line that starts outside the window.
-            head = (1 if tail.startswith(b"\n") else tail.find(b"\n") + 1) if start else 0
-            rows, _ = c.jsonl_lines(tail[head:end], 0, len(tail) + 1)
+            info = os.fstat(handle.fileno())
+            size = info.st_size
+            window = _WINDOW if for_live else c.TAIL_BYTES
+            rows, start = c.jsonl_window_on(handle, size, window)
+            if size:
+                handle.seek(size - 1)
+            complete = not size or handle.read(1) == b"\n"
+            cursor = size if complete else rows[-1][c.OFFSET] if rows else start
             mark.update(offset=cursor, file=_witness(handle, cursor))
-    except OSError:  # no proved position: never skip a possible abort on a second, later read
+            now = os.stat(mark["path"])
+            if complete and (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) == (
+                    info.st_dev, info.st_ino, size, info.st_mtime_ns):
+                state, turn, boundary = _live_turn(rows, mark["thread"], clipped=start > 0)
+                mark["live_turn_id"] = turn
+                if boundary is not None and state in ("busy", "idle"):
+                    mark.update(lifecycle=state, boundary_offset=boundary, codex_source=row.get("source"))
+                # Explicit deferral keeps the queue's original observation and abort handling. Only the
+                # hold exception uses the stronger, identity-bound evidence on that route.
+                if for_live:
+                    return state, mark
+            elif for_live:
+                return "unknown", mark
+    except (OSError, ValueError):  # no proved position: never skip a possible abort on a second, later read
         return "unknown", mark
     return state_of(rows), mark
+
+
+def _live_turn(rows: list[dict], thread: str, *, clipped: bool) -> tuple[str, str, Optional[int]]:
+    """Last intact lifecycle boundary. A long clipped turn may still be addressed by native thread+turn
+    evidence, but such activity is not a witnessed lifecycle boundary for releasing another offer."""
+    unknown = ("unknown", "", None)
+    activity, exact, pending_input = "", False, False
+    for row in reversed(rows):
+        step = _step(row)
+        if step[0] == "gap":
+            return unknown
+        if step[0] in ("task_started", *_ENDS):
+            kind, turn, _, where = step
+            if not turn or where not in ("", thread) or activity and activity != turn:
+                return unknown
+            offset = row.get(c.OFFSET)
+            if kind == "task_started":
+                return "busy", turn, offset
+            if kind == "turn_aborted":
+                return "held", turn, offset
+            return unknown if pending_input else ("idle", turn, offset)
+        payload = _payload(row)
+        pending_input |= row["type"] == "turn_context" or step[0] == "input" and step[1] != "context"
+        if row["type"] == "turn_context" or row["type"] == "event_msg" and payload.get("type") in (
+                "item_started", "item_completed", "user_message"):
+            turn, where = _id(payload, "turn_id"), _id(payload, "thread_id")
+            if None in (turn, where) or where not in ("", thread) or turn and activity and turn != activity:
+                return unknown
+            activity = turn or activity
+            exact |= bool(turn and where == thread)
+    return ("busy", activity, None) if clipped and exact else unknown
 
 
 def _witness(handle: Any, offset: int) -> list:
@@ -392,25 +500,29 @@ def _read_on(path: pathlib.Path, offset: int, witness: Any, *,
         return rows, ahead, _witness(handle, ahead), False
 
 
-def send(row: dict, text: str, *, run=c.run, delivery: str = "now") -> tuple[str, str]:
+def send(row: dict, text: str, *, run=c.run, delivery: str = c.SEND_NOW) -> tuple[str, str]:
     """One explicit ``codex queue`` for the thread ``target`` returned. ``queued_next_turn`` only on Codex's own
     receipt naming this thread; a command that ran without one is ``sent_unconfirmed`` (it may be queued: watched,
     never resent, never another route); one that never started is ``failed``."""
-    if not isinstance(delivery, str) or delivery not in ("now", "next_turn"):
+    if not isinstance(delivery, str) or delivery not in (c.SEND_NOW, c.NEXT_TURN):
         return c.FAILED, "delivery must be 'now' or 'next_turn'; nothing was sent"
     thread = str(row.get("id") or "")
-    if delivery == "now":
-        return current_turn_refusal(thread)
+    if not _UUID.fullmatch(thread):
+        return c.SESSION_NOT_FOUND, _FULL_UUID_REQUIRED
+    if delivery == c.SEND_NOW:
+        return c.CURRENT_TURN_UNAVAILABLE, (
+            f"The CLI cannot redirect Codex thread {thread}. Nothing was sent or queued. Do not retry via the queue.")
     if "\x00" in text:
         return c.FAILED, NUL_LETTER
-    if not _UUID.fullmatch(thread) or text.startswith("-"):
-        return c.FAILED, "not a full thread UUID or a signed letter; nothing queued"
+    if text.startswith("-"):
+        return c.FAILED, "not a signed letter; nothing queued"
     exe = binary()
     if not exe or shell_wrapper(exe):
         return c.UNSUPPORTED, _WRAPPER if exe else "the codex CLI is not on PATH; nothing queued"
     argv = [exe, "queue", "--thread", thread, "--message", text]
+    cwd, env = str(c.operator_home()), _env()
     try:
-        done = run(argv, timeout=QUEUE_TIMEOUT_SEC, cwd=str(c.operator_home()), env=_env())
+        done = run(argv, timeout=QUEUE_TIMEOUT_SEC, cwd=cwd, env=env)
     except subprocess.TimeoutExpired:
         return c.SENT_UNCONFIRMED, "codex queue timed out; the message may be queued; not resent"
     except OSError as exc:
@@ -425,7 +537,7 @@ def send(row: dict, text: str, *, run=c.run, delivery: str = "now") -> tuple[str
                                 "the outcome is uncertain, not resent")
 
 
-def deliver(row: dict, text: str, *, delivery: str = "now") -> dict:
+def deliver(row: dict, text: str, *, delivery: str = c.SEND_NOW) -> dict:
     """``send`` as a letter's record keeps it: status, detail and the id Codex gave the queued message."""
     status, detail = send(row, text, delivery=delivery)
     queued = receipt_id(detail) if status == c.QUEUED_NEXT_TURN else ""
@@ -505,9 +617,39 @@ def _step(row: dict) -> tuple:
 
 def _clean(turn: dict) -> bool:
     """Nothing yet tells against the turn being on our letter alone: no one else's input or unreadable record, no
-    second input, and (when Codex says what started it) started from its queue."""
-    return not turn.get("dirty") and turn.get("trigger") in (None, "queue") and len(turn.get("items") or []) <= 1 \
-        and int(turn.get("events") or 0) <= 1
+    second input, and (when Codex says what started it) started from its queue. An earlier reader's pending mark
+    cannot prove it checked the prefix for the peer mailbox."""
+    return (turn.get("peer_checked") is True and not turn.get("dirty") and turn.get("trigger") in (None, "queue")
+            and len(turn.get("items") or []) <= 1 and int(turn.get("events") or 0) <= 1)
+
+
+def _peer_read(row: dict, thread: str, turn: str) -> bool:
+    """A native record of our receiver call can taint the turn without proving a take. Do not inspect its text.
+
+    openai/codex rust-v0.178.0: rollout/policy.rs persists legacy MCP end events or paginated completed items;
+    it retains raw FunctionCall items too (including before any result). Native start events aren't required.
+    The usual MCP output has only call_id, so its call is the evidence, not a name guessed from its output."""
+    payload = _payload(row)
+    kind = payload.get("type")
+    if row["type"] == "response_item" and kind in ("function_call", "function_call_output"):
+        name, namespace = payload.get("name"), payload.get("namespace")
+        if not ((name == _PEER_TOOL and namespace in (_PEER_SERVER, f"mcp__{_PEER_SERVER}"))
+                or (name == f"mcp__{_PEER_SERVER}__{_PEER_TOOL}" and namespace in (None, ""))):
+            return False
+        # Explicit native placement, when present; otherwise the call is scoped by its rollout position.
+        return _id(payload.get(_META), "turn_id") in ("", None, turn)
+    if row["type"] != "event_msg":
+        return False
+    if kind in ("mcp_tool_call_begin", "mcp_tool_call_end"):
+        tool = payload.get("invocation")
+    elif kind in ("item_started", "item_completed"):
+        tool = payload.get("item")
+        if not isinstance(tool, dict) or tool.get("type") != "McpToolCall":
+            return False
+    else:
+        return False
+    return (isinstance(tool, dict) and tool.get("server") == _PEER_SERVER and tool.get("tool") == _PEER_TOOL
+            and _id(payload, "thread_id") in ("", None, thread) and _id(payload, "turn_id") in ("", None, turn))
 
 
 def _take_turn(step: tuple, thread: str, opened: Optional[dict]) -> Optional[dict]:
@@ -545,7 +687,7 @@ def progress(mark: dict, corr_id: str, session_id: str = "") -> tuple[str, Optio
     input) and started from Codex's queue when the turn says what started it. Its context rows are not input. Each
     read first checks that the rollout is still the file read before (``_read_on``). Anyone else's input, an image,
     a second id, an id naming another thread or turn (a start, input or end that names its thread names this one),
-    a turn the person started, an unreadable or misshapen record,
+    a turn the person started, a possible peer mailbox input, an unreadable or misshapen record,
     a replaced or rewritten file, a turn that never ended as itself, or our letter taken where no turn's start was
     seen: ``ambiguous``, never that turn's final. An aborted turn, or one that ended without words, is
     ``interrupted`` for good. A mark an earlier version left after seeing our letter (``seen``) cannot show which
@@ -554,6 +696,9 @@ def progress(mark: dict, corr_id: str, session_id: str = "") -> tuple[str, Optio
     ``user_message`` event, under no id naming another thread or turn, read on in the same file; a mirrored user row
     is none. A read that has decided is still looked through for that record. Earlier input can be checked by
     ``reconcile_queue``; this reader never looks back for a reply."""
+    if mark.get("steer_turn_id"):
+        # The queue's sole-input/rollout proof does not apply to preexisting turns, even after a lost ACK.
+        return "steered" if mark.get("took") is True else "unconfirmed", None, mark
     if "thread" not in mark and mark.get("path"):
         mark = {**mark, "thread": session_id, "legacy": True}
     if mark.get("closed"):  # the turn on our letter ended without an answer: nothing later is attributed
@@ -572,6 +717,24 @@ def progress(mark: dict, corr_id: str, session_id: str = "") -> tuple[str, Optio
     return _advance(mark, rows, offset, witness, cut)
 
 
+def reply_progress(record: dict, outbox: Outbox) -> tuple[str, Optional[str], dict]:
+    """Apply the sole-input proof to both native messages and our cooperative tool-result inputs."""
+    mark = record.get("pre_send_watermark") or {}
+    state, reply, observed = progress(mark, record["corr_id"], record["session_id"])
+    if state != "replied":
+        return state, reply, observed
+    if mark.get("steer_turn_id"):
+        return "ambiguous", None, observed  # the queued-letter proof cannot assert a separate reply here
+    if (turn := observed.get("answered")) and (blocked := outbox.codex_reply_conflict(record, turn)):
+        if blocked == "attribution_pending" and not expired(record):
+            # Keep the position before the final, so a later positive non-delivery can clear the conflict.
+            if observed.get("took"):
+                mark = {**mark, "took": True}
+            return blocked, None, mark
+        return "ambiguous" if blocked == "attribution_pending" else blocked, None, observed
+    return state, reply, observed
+
+
 def _advance(mark: dict, rows: list[dict], offset: int, witness: Any, cut: bool) -> tuple[str, Optional[str], dict]:
     """Track an input being taken separately from whether the whole turn can answer it."""
     thread = str(mark.get("thread") or "")
@@ -585,7 +748,8 @@ def _advance(mark: dict, rows: list[dict], offset: int, witness: Any, cut: bool)
     for row in rows:
         step = _step(row)
         take_turn = _take_turn(step, thread, take_turn)
-        took = took or not rolled and _seen_take(step, mark, take_turn)
+        if not took and not rolled:
+            took = _seen_take(step, mark, take_turn)
         if known is not None:  # decided: the rest of this read only for Codex's record that it took our letter
             continue
         if step[0] == "gap":  # an unreadable or misshapen record could be anyone's input, or a turn's start or end
@@ -598,7 +762,7 @@ def _advance(mark: dict, rows: list[dict], offset: int, witness: Any, cut: bool)
                 known = ("ambiguous", None, {})
                 continue
             began = step[2].get("turn_attribution") if isinstance(step[2].get("turn_attribution"), dict) else {}
-            turn, held = {"id": step[1], "trigger": began.get("turn_trigger")}, False
+            turn, held = {"id": step[1], "trigger": began.get("turn_trigger"), "peer_checked": True}, False
             if thread and step[3] and step[3] != thread:  # a turn another thread started: nothing in it is ours
                 turn.update(foreign=True, dirty=True)
         elif step[0] in _ENDS:
@@ -642,6 +806,8 @@ def _advance(mark: dict, rows: list[dict], offset: int, witness: Any, cut: bool)
                 turn["ours"] = True
             if turn.get("ours") and not _clean(turn):
                 known = ("ambiguous", None, {})
+        elif step[0] == "" and turn is not None and _peer_read(row, thread, turn["id"]):
+            turn["dirty"] = True  # even an unresolved call breaks the sole-input proof; never sets took
     state, reply, more = known or (
         "running" if turn is not None and turn.get("ours") and took else "queued_held" if held else "queued", None, {})
     return state, reply, {**mark, "offset": offset, "file": witness, "turn": turn, "take_turn": take_turn,
@@ -653,7 +819,7 @@ def _look_for_take(source: dict, saved: Optional[dict], thread: str, budget: int
     """Resolve only consumption, not attribution. Legacy readers could pass the take, so search backward from
     their cursor as well as forward. A current watcher already checks for takes through its witnessed cursor;
     skip only that covered prefix, carrying its open turn. Keep the legacy backward boundary and the CAS basis."""
-    if not (source.get("path") and source.get("letter_sha256")) or source.get("rolled"):
+    if not (source.get("path") and source.get("letter_sha256")) or source.get("rolled") or source.get("steer_turn_id"):
         return saved, 0
     start = int(source.get("offset") or 0)
     legacy = "thread" not in source or source.get("legacy")
@@ -710,12 +876,14 @@ def observe_take(record: dict) -> bool:
     return (mark or {}).get("took") is True
 
 
-def reconcile_queue(outbox: Any, session_id: str) -> None:
-    """On a send only, advance observations of earlier letters. No rollout I/O inside ``Outbox.begin``'s write
-    lock. It checks the current holder again, including a send that may have begun since this look. Only the
-    separate queue cursor is written: the active reader alone owns its reply cursor and retention."""
+def reconcile_queue(outbox: Any, session_id: str, *, steer_body_sha256: Optional[str] = None) -> None:
+    """On a send only, advance observations of native queue takes, not unclaimed offers. No rollout I/O inside
+    ``Outbox.begin``'s write lock. It checks the current holder again, including a send that began since this look.
+    Only the separate queue cursor is written: the active reader alone owns its reply cursor and retention.
+    An exact-turn correction can skip a proven queue receipt for a different body; the outbox owns that selection."""
     budget = _LOOKS
-    for record in outbox.queue_holders(session_id, budget):
+    selection = {} if steer_body_sha256 is None else {"steer_body_sha256": steer_body_sha256}
+    for record in outbox.queue_holders(session_id, budget, **selection):
         if not budget or record["state"] == PENDING_SEND:
             break
         prior = record["queue_observation"]
