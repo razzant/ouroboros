@@ -184,9 +184,26 @@ def _executor_retention(record, pid):
         str(record["container_name"]), str(record["backend_pid"])), "pending")
 
 
+def _leftover_retention(entry, pid, owner, watch):
+    """A LOCAL executor entry whose own record file is absent (``owned_shutdown._record_gone``): the executor unlinks
+    that file before the entry leaves the set, and the removal may not have landed. The entry's recorded PID then
+    answers as a readable local record's does (provably gone: over, else ``pending``), and a stop its stamp recorded
+    has nothing left to stop by. ``None``: not that case, its record answers. A file that exists and cannot be read
+    stays unreadable, and so does a Docker-backed entry: no host PID proves a backend's end."""
+    from ouroboros.owned_shutdown import _record_gone
+
+    if (entry.get("kind") not in {"foreground", "service"} or entry.get("executor_type") != "local"
+            or isinstance(entry.get("ledger_entry"), dict) or not entry.get("record_path")):
+        return None
+    if watch is not None:
+        watch(owner, pathlib.Path(entry["record_path"]))  # before the probe, like every carrier a proof reads
+    return _executor_retention(entry, pid) if _record_gone(entry) else None
+
+
 def retained_processes(drive_root, custody, *, matches, watch=None, checkpoint=lambda: None, read_spared_roots=None):
     """Read-only retirement facts ``(owner, pid, live|pending|unreadable)``. Absence of a ledger
-    copy or a launch marker does not undo an executor, a legacy row or a pending stop. This
+    copy or a launch marker does not undo an executor, a legacy row or a pending stop; an executor
+    entry whose own record file is gone answers by what it still names (``_leftover_retention``). This
     selection is for folder retention only; it grants neither stop scope nor signal authority."""
     from ouroboros import workspace_executor as executor
     from ouroboros.process_census import read_identities
@@ -210,6 +227,10 @@ def retained_processes(drive_root, custody, *, matches, watch=None, checkpoint=l
         record_id = entry.get("record_id")
         if record_id in custody.damaged:
             found.append((owner, pid, "unreadable"))
+        if (leftover := _leftover_retention(entry, pid, owner, watch)) is not None:
+            if leftover:
+                found.append((owner, pid, leftover))
+            continue
         if entry.get("unconfirmed_since"):
             found.append((owner, pid, "pending"))
         ledger = entry.get("ledger_entry")
