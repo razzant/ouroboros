@@ -29,6 +29,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import ouroboros.server_auth as server_auth
+from tests._starlette_forms import _BOUNDARY, _form, backport_bindings
 
 
 async def _ok(_: Request) -> JSONResponse:
@@ -133,6 +134,29 @@ def test_network_auth_gate_accepts_header_and_login_cookie(monkeypatch):
         cookie_resp = client.get("/")
         assert cookie_resp.status_code == 200
         assert cookie_resp.json() == {"ok": True}
+
+
+def test_a_multipart_sign_in_and_sign_out_read_their_fields(monkeypatch):
+    """A selected sign-in page may post FormData, which arrives as multipart/form-data (the builtin form posts
+    urlencoded): the password and ``next`` read the same, so a wrong password is refused and the right one signs in
+    until a multipart sign-out. The form parsers are as ``server.py`` leaves them."""
+    from ouroboros import starlette_backport
+
+    for owner, name in backport_bindings():
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    starlette_backport.enable()
+    form = {"content-type": f"multipart/form-data; boundary={_BOUNDARY}"}
+    with _make_client(monkeypatch) as client:
+        wrong, right = [client.post("/auth/login", headers=form, follow_redirects=False,
+                                    content=_form(("password", None, word), ("next", None, b"/api/secret")))
+                        for word in (b"wrong", b"secret")]
+        signed_in = client.get("/api/secret")
+        out = client.post("/auth/logout", headers=form, content=_form(("next", None, b"/api/secret")),
+                          follow_redirects=False)
+        after = client.get("/api/secret")
+    assert wrong.status_code == 401 and "Invalid password." in wrong.text
+    assert (right.status_code, right.headers["location"], signed_in.json()) == (303, "/api/secret", {"ok": True})
+    assert (out.status_code, out.headers["location"], after.status_code) == (303, "/api/secret", 401)
 
 
 def test_login_next_url_is_escaped(monkeypatch):

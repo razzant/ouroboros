@@ -10,9 +10,10 @@ untouched:
 - GHSA-r9ph-x68w-rx5r (Kludex/starlette#3830, in 1.11.1): terminate path and host patterns with
   ``\\Z`` to require a match through the end of the input.
 
-A route compiles its pattern when it is constructed, so each process enables this before it builds an
-app: ``server.py``, the peer door, the Host Service and an extension's route child. This module retires
-with the Python 3.10 pin.
+:func:`enable` first applies ``multipart_backport``, python-multipart 0.0.32's own upstream fixes, when that
+version is loaded, whatever the Starlette version. A route compiles its pattern when it is constructed, so each
+process enables this before it builds an app: ``server.py``, the peer door, the Host Service and an extension's
+route child. This module retires with the Python 3.10 pin.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import functools
 import re
 
 _PATCHED_VERSION = "1.6.0"
+_MULTIPART_VERSION = "0.0.32"  # multipart_backport binds this version's internals, so it is imported for it alone
 
 
 def _utf8_or_latin1(src: bytes | bytearray, codec: str = "") -> str:
@@ -33,6 +35,12 @@ def _utf8_or_latin1(src: bytes | bytearray, codec: str = "") -> str:
 
 def enable() -> bool:
     """Apply both fixes when Starlette 1.6.0 is loaded; idempotent. True when they are in place."""
+    import python_multipart
+
+    if python_multipart.__version__ == _MULTIPART_VERSION:
+        from ouroboros import multipart_backport
+
+        multipart_backport.enable()
     import starlette
 
     if starlette.__version__ != _PATCHED_VERSION:
