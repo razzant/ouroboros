@@ -104,6 +104,30 @@ def test_provider_test_preserves_the_openrouter_binding_on_wire(install, monkeyp
     assert install.read_bytes() == before
 
 
+def test_coding_glm_test_expires_in_queue_without_sending_then_can_run(install, monkeypatch, tmp_path):
+    import time
+    from ouroboros import model_concurrency as mc
+
+    model = 'zai::glm-5.4'
+    settings = {'ZAI_API_KEY': 'fixture', 'ZAI_PLAN': 'coding', 'OUROBOROS_MODEL_MAX_CONCURRENCY': ''}
+    install.write_text(json.dumps(settings))
+    client, remote = LLMClient(), _Remote([_Completion()])
+    monkeypatch.setattr(client, '_new_remote_client', lambda target: remote)
+    monkeypatch.setattr(mc, '_queue_root', lambda: tmp_path / 'slots')
+    target = client._resolve_remote_target(model, settings=settings)
+    # A finite outer guard so a regression cannot leave the test waiting for its own holders.
+    with mc.model_call_slot(model, route=target), mc.model_call_slot(model, route=target):
+        guard = time.time() + 30
+        with mc.model_call_scope(model, deadline_ts=guard):
+            result = client.probe_provider_readiness(model, settings=settings, timeout=0.25)
+        assert time.time() < guard, 'Test did not supply its own admission deadline'
+        assert result['exception_type'] == 'ModelSlotTimeout' and not result['ok']
+        assert 'not sent' in result['error'] and remote.closed and not remote.calls
+        assert not list((tmp_path / 'slots').glob('*/*.ticket'))
+    assert client.probe_provider_readiness(model, settings=settings)['ok']
+    assert len(remote.calls) == 1 and not list((tmp_path / 'slots').glob('*/*.slot'))
+
+
 def _bypass_accounting(monkeypatch):
     # The v7 split moved the candidate executor out of llm.py: `_execute_candidate`
     # lives in llm_attempt.py and reads `execute_physical_attempt` from THAT module,

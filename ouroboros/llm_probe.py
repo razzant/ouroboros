@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import re
+import time
 from typing import Any, Mapping, Optional
 
 from ouroboros._usage_response import _response_failed
@@ -235,13 +236,16 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
     from ouroboros.qwencloud import qwencloud_test_reason
     from ouroboros._usage_response import provider_answer
     from ouroboros.kimi_code import auth_hint, is_kimi_code, refusal
+    from ouroboros.model_concurrency import ModelSlotTimeout
 
     status, code, error_type = _error_facts(exc)
     credit_codes = BILLING_CREDIT_CODES
     model_codes = {"model_not_found", "unknown_model"}
     kimi_refusal = refusal(status, provider_answer(exc))[0] if is_kimi_code(target) and status in {403, 429} else ""
 
-    if isinstance(exc, ProbeToolTestFailed):
+    if isinstance(exc, ModelSlotTimeout):
+        reason = "Timed out waiting for a model slot. The request was not sent."
+    elif isinstance(exc, ProbeToolTestFailed):
         reason = exc.reason
     elif getattr(exc, "code", "") == "ollama_route_unsettled" and getattr(exc, "probe_reason", None):
         reason = exc.probe_reason
@@ -449,7 +453,8 @@ def probe_provider_readiness(
     provider target; a tool test's result names its requested and applied API, dialect and effort. The owner pressed
     Test and waits for it: its sends are the owner's own action (``model_concurrency.owner_action_calls``), so on their
     own server's engine a background call gives way to it, as to the built-in model's Test."""
-    from ouroboros.model_concurrency import owner_action_calls
+    from ouroboros.llm_routing import default_api_concurrency
+    from ouroboros.model_concurrency import model_call_scope, owner_action_calls
 
     target: dict[str, Any] = {}
     remote_client = None
@@ -555,7 +560,10 @@ def probe_provider_readiness(
                 tested.append(str(payload.get("model") or ""))
                 return physical(payload)
 
-        with owner_action_calls():
+        # A Settings/Setup Test has no task deadline. On an API queued by default, bound its
+        # pre-send wait too: the SDK timeout starts only after admission. Never bypass the queue.
+        deadline = time.time() + timeout if default_api_concurrency(target) else None
+        with owner_action_calls(), model_call_scope(model, deadline_ts=deadline):
             response, candidate = _send_probe(target, candidate, dispatch, sent)
         responses = "input" in candidate
         expected = target["resolved_model"] if is_kimi_code(target) else ""
@@ -607,7 +615,6 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
                                  observed_after: Optional[float] = None, expected_route: Optional[dict] = None) -> dict:
     """Non-generating observation of the selected upstream, never a paid probe."""
     import logging
-    import time
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.utils import utc_now_iso
     from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, provider_for_model
