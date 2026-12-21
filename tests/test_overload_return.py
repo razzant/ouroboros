@@ -237,7 +237,7 @@ def test_owner_choice_during_refused_trial_gets_the_next_send(main_call, monkeyp
 
 @pytest.mark.parametrize("when", ["refused", "lost", "reservation", "saving"])
 def test_model_choice_in_the_spare_walk_precedes_the_next_send(main_call, monkeypatch, clock, when):
-    from ouroboros import loop_output_exhaustion, owner_model
+    from ouroboros import loop_output_exhaustion, owner_model, working_checkpoint
     from ouroboros.owner_mailbox import KIND_OWNER_MODEL, write_owner_message
 
     def switch():
@@ -248,10 +248,12 @@ def test_model_choice_in_the_spare_walk_precedes_the_next_send(main_call, monkey
 
     if when == "saving":
         original_save = loop_output_exhaustion._save
+        frozen = []
 
         def held(call):
             original_save(call)
             if call.active_model == THIRD:
+                frozen.append(working_checkpoint.read_working(main_call[0].drive_root, "task-one", 1)[1])
                 switch()
 
         monkeypatch.setattr(loop_output_exhaustion, "_save", held)
@@ -273,6 +275,17 @@ def test_model_choice_in_the_spare_walk_precedes_the_next_send(main_call, monkey
         assert len(run.models) == 4 and run.source == "provider_outcome_unknown_no_resend"
     else:
         assert run.models[4] == "chosen" and run.text == "selected"
+    if when == "saving":
+        ctx, gateway, owner, events, *_ = main_call
+        tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING, THIRD])
+        tools._ctx.task_attempt = 2
+        saved, = frozen
+        assert saved["route"]["active_model"] == SIBLING and saved["route"]["route_choice"]["overload_trial"]["spent"]
+        saved["_working_handoff"] = {"source_task_id": "task-one", "from_attempt": 1, "boundary": "ready", "cause": "worker_crash"}
+        monkeypatch.setattr("ouroboros.loop._load_working_recovery", lambda *_: saved)
+        start = len(gateway.uploads)
+        text, _, _, _ = _run_sibling_loop(ctx, tools, events)
+        assert text == "selected" and gateway.uploads[start][0]["model"] == "chosen"
 
 
 def test_checkpoint_retains_delay_not_permission_to_override_a_control(clock):
@@ -450,6 +463,22 @@ def test_a_rejected_cut_cannot_supply_the_terminal_answer(main_call, monkeypatch
     assert "rejected partial trial" not in run.text
 
 
+def test_spent_return_with_only_fragments_cannot_finish_on_spare_progress(main_call, monkeypatch, clock):
+    from ouroboros.agent_task_pipeline import _durable_terminal_status
+
+    def spare():
+        row, state = _step(clock, 400)()
+        row["message"]["content"] = "Saved progress"
+        return row, state
+
+    row, state = _cut()
+    row["message"]["content"] = "rejected fragment"
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload(), (row, state)], B: [spare, (row, state)]})
+    assert run.models == [A, B, A, B] and "Saved progress" in run.text and "rejected fragment" not in run.text
+    assert _durable_terminal_status(None, {}, run.usage["execution_status"], existing={}, usage=run.usage) == "failed"
+    assert run.usage.get("terminal_provider_cause") != "provider_outcome_unknown"
+
+
 def test_spare_omissions_travel_with_the_saved_and_restored_schemas(main_call, monkeypatch, clock):
     from ouroboros import loop, working_checkpoint
     from ouroboros.tool_policy import adopt_route_omissions, route_omitted_purposes
@@ -580,6 +609,7 @@ def test_cut_checkpoint_resumes_spare_walk_without_replaying_primary(main_call, 
 def test_pause_before_trial_resumes_from_spare_history(main_call, monkeypatch, clock, after_refusal):
     from ouroboros import budget_pause, loop
     from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.memory_inventory import VIEW_TRACE_KEY
     from ouroboros.model_wait import ModelWaitInterrupted
 
     class Parked(BaseException):
@@ -588,11 +618,24 @@ def test_pause_before_trial_resumes_from_spare_history(main_call, monkeypatch, c
     ctx, gateway, owner, events, *_ = main_call
     held = []
     initial = loop._call_round_model
+    due = loop.request_due_return
+
+    def select(limit, episode):
+        if due(limit, episode):
+            limit.tools._ctx.memory_view_facts = {"view": "spare"}
+            limit.accumulated_usage["_context_test_fit"] = "spare"
+            return True
+        return False
+
+    monkeypatch.setattr(loop, "request_due_return", select)
     entering = budget_pause.enter_owner_pause
     native = result()["message"]["nativeContinuation"]
     native["route"] = {**SIBLING_C, "credentialProfileId": "account-b"}
 
     def pause(call):
+        if call.overload_trial:
+            call.accumulated_usage["_context_test_fit"] = "primary"
+            call.tools._ctx._execution_trace[VIEW_TRACE_KEY] = {"view": "primary"}
         if (call.output_recovery_fallback if after_refusal else call.overload_trial):
             monkeypatch.setattr(loop, "_call_round_model", initial)
             held.append(call.tools._ctx)
@@ -628,6 +671,7 @@ def test_pause_before_trial_resumes_from_spare_history(main_call, monkeypatch, c
         budget_pause.end_dispatch_fence("task-one")
     saved = json.loads(read_actor_source_bytes(ctx.drive_root, "task-one", paused["source_ref"]))
     assert saved["route"]["active_model"] == SIBLING and "_return_claim" not in saved["usage"]
+    assert saved["usage"]["_context_test_fit"] == "spare" and saved["trace"][VIEW_TRACE_KEY] == {"view": "spare"}
     assert ("overload_trial" if after_refusal else "overload_return") in saved["route"]["route_choice"]
     fresh = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
     fresh._ctx.task_id = "task-one"
@@ -687,15 +731,20 @@ def test_spare_dispatch_uses_the_checked_binding_even_when_settings_move(main_ca
             monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-a"]}))
 
     monkeypatch.setattr(recovery._StepAttempts, "__init__", move)
+    before_reply = []
+
+    def next_reply():
+        before_reply.extend(e["lead"] for e in main_call[3].queue if e.get("type") == "work_lead")
+        return _says("stayed")
+
     def script(tools):
         tools._ctx.event_queue = main_call[3]
-        return {A: [_overload(), _step(clock, 400), _overload(), _says("stayed")]}
+        return {A: [_overload(), _step(clock, 400), _overload(), _step(clock, 401), next_reply]}
 
     run = _scripted_round(main_call, monkeypatch, [MODEL], script, accounts=("account-b",))
-    assert run.sent == [(A, "account-a"), (A, "account-b")] * 2 and run.text == "stayed"
-    assert run.usage["accepted_routes"][-1]["to_binding"] == (MODEL, False, "account-b")
-    leads = [e["lead"] for e in main_call[3].queue if e.get("type") == "work_lead"]
-    assert leads[-1]["basis"] == "fallback"
+    assert run.sent == [(A, "account-a"), (A, "account-b")] * 2 + [(A, "account-a")] and run.text == "stayed"
+    assert run.usage["accepted_routes"][-2]["to_binding"] == (MODEL, False, "account-b")
+    assert before_reply[-1]["basis"] == "fallback"
 
 
 def test_spent_primary_stays_excluded_after_in_flight_pin_change(main_call, monkeypatch, clock):
@@ -737,6 +786,34 @@ def test_trial_claim_is_durable_before_the_engine_receives_it(main_call, monkeyp
     assert restored["_pending_transport_outcome"]["physical_attempt_id"] == frozen[0]["usage"]["_return_claim"]["attempt_id"]
     monkeypatch.setattr("ouroboros.transport_custody.reservation_released", lambda record, task: task == "task-one")
     assert not observation.return_interrupted(frozen[0]["usage"], {})
+
+
+def test_ready_spare_round_cannot_become_a_return_after_restart(main_call, monkeypatch, clock):
+    from ouroboros import working_checkpoint
+
+    ctx, gateway, owner, events, *_ = main_call
+    frozen = []
+
+    def in_flight():
+        frozen.append(working_checkpoint.read_working(ctx.drive_root, "task-one", 1)[1])
+        return _says("original")
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {
+        A: [_overload(), _step(clock, 402), _says("home")],
+        B: [_step(clock, 100), in_flight, _step(clock, 401), _says("missed")]})
+    assert run.models == [A, B, B] and clock[0] == 100
+    saved, = frozen
+    assert saved["working"]["boundary"] == "ready" and saved["round_idx"] == 2
+    saved["_working_handoff"] = {"source_task_id": "task-one", "from_attempt": 1, "boundary": "ready", "cause": "worker_crash"}
+    tools = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    tools._ctx.task_attempt = 2
+    monkeypatch.setattr("ouroboros.loop._load_working_recovery", lambda *_: saved)
+    clock[0] = 400
+    text, usage, _, _ = _run_sibling_loop(ctx, tools, events)
+    assert [payload["model"] for payload, _ in gateway.uploads[3:]] == [B, A, A]
+    assert text == "home" and "tool-401" in str(gateway.uploads[4][0]["messages"])
+    returned, = usage["primary_return_results"]
+    assert returned["status"] == "accepted_response" and returned["retry_after_until_ts"] == 1800000337
 
 
 def test_proved_release_rebuilds_trial_without_losing_spare_replay(main_call, monkeypatch, clock):
@@ -804,10 +881,14 @@ def test_saved_refusal_does_not_invent_an_empty_reply(monkeypatch):
     assert "return to the primary" in text and "length-limited" not in text and usage["reason_code"] == "deadline"
 
 
-def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, monkeypatch, clock):
+@pytest.mark.parametrize("limit", [True, False])
+def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, monkeypatch, clock, limit):
     def partial():
         clock[0] = 400
         row, state = _cut()
+        if not limit:
+            row["problem"]["context"] = {}
+            row["message"]["content"] = "incomplete replacement"
         row["message"]["tool_calls"] = [{"id": "replacement", "type": "function", "function": {
             "name": "switch_model", "arguments": '{"primary":"return"}'}}]
         return row, state
@@ -816,6 +897,7 @@ def test_replacement_spare_needs_a_whole_reply_before_the_due_trial(main_call, m
         A: [_overload(), _says("home")], B: [_step(clock, 100), _BAD], C: [partial, _step(clock, 401)]})
     # The returning author's first final still goes through the ordinary handover check.
     assert run.models == [A, B, B, C, C, A, A] and "NOT STARTED" in str(run.uploads[4][0]["messages"])
+    assert "incomplete replacement" not in str(run.uploads[4][0]["messages"])
     returned, = run.usage["primary_return_results"]
     assert returned["status"] == "accepted_response" and returned["reason"] == "overload_return"
 

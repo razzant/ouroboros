@@ -81,7 +81,8 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
     home = accepted_primary or kept_route_binding(primary["model"], bool(primary.get("use_local")), primary["role"]) or (
         primary["model"], bool(primary.get("use_local")), None)
-    acting = accepted_primary or accepted_spare or route_binding(model, local, role, overrides=overrides)
+    held_spare = (getattr(ctx, "route_choice", None) or {}).get("accepted_spare")
+    acting = accepted_primary or accepted_spare or (tuple(held_spare) if held_spare else route_binding(model, local, role, overrides=overrides))
     basis = primary_basis(ctx)
     departed = acting != home
     fact = {"model": model, "use_local": local, "basis": basis}
@@ -207,7 +208,7 @@ class ReturnSource:
     def checkpoint(self, ctx, trace, usage):
         # Select the plan before continuation_state captures its held notes, maps, lease and start.
         saved, trace = copy.copy(ctx), dict(trace)
-        self.restore(saved, trace, usage)
+        self.restore(saved, trace, usage, spent=bool(self.trial.get("spent")))
         saved.messages = self.rows
         return saved, self.rows, trace, self.schemas
 
@@ -262,7 +263,9 @@ def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choi
     ctx._lead_role = role
     ctx._lead_cause = fallback_cause(failure)
     accepted = getattr(ctx, "_accepted_route_binding", None) if trial.get("spent") and answer else None
-    publish_lead(ctx, role=role, accepted_spare=accepted)
+    if accepted:
+        adopted["accepted_spare"] = list(accepted)  # a live slot edit can change the next send, not the last reply
+    publish_lead(ctx, role=role)
 
 
 def requested_return(ctx: Any) -> None:
@@ -273,6 +276,8 @@ def requested_return(ctx: Any) -> None:
 
 
 def accepted_return(ctx: Any, model: str, use_local: bool, role: str, binding: tuple, *, requested=None) -> None:
+    if (getattr(ctx, "route_choice", None) or {}).pop("accepted_spare", None):
+        publish_lead(ctx, model=model, use_local=use_local, role=role, accepted_spare=binding)
     primary = getattr(ctx, "primary_route", None) or {}
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
     if (getattr(ctx, "_lead_return_from", None) and primary.get("model")

@@ -883,7 +883,8 @@ def request_due_return(limit, transport_wait) -> bool:
             or pending["spare"] != list(_prepared_binding(owner, limit.active_model, limit.active_use_local, role, waiter))):
         choice.pop("overload_return")
         return False
-    if (pending.get("awaiting_answer") or time.time() < pending["until"] or transport_wait is not None or round_sent_before(usage, limit.round_idx)
+    if (pending.get("spare_round") == limit.round_idx or pending.get("awaiting_answer") or time.time() < pending["until"]
+            or transport_wait is not None or round_sent_before(usage, limit.round_idx)
             or not usage.keys().isdisjoint((TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, LEGACY_RESUME_SEND_KEY,
                                            "_pending_transport_outcome", *RECORD_KEYS))
             or getattr(owner, "_late_report_ref", None)):
@@ -1014,7 +1015,7 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
         status = ("no_accepted_response" if not accepted else "accepted_response"
                   if tuple(binding) == tuple(request["requested_binding"]) else "answered_by_other_route")
         outcome = {**request, "at": utc_now_iso(), "status": status}
-        if not withheld:
+        if not withheld and not (target and not accepted and not ctx.accumulated_usage.get("_return_claim")):
             outcome.update(actual_binding=binding, model_route=observed)
         ctx.accumulated_usage.setdefault("primary_return_results", []).append(outcome)
         if isinstance(getattr(owner, "_execution_trace", None), dict):

@@ -951,6 +951,8 @@ def _ordinary_call(limit, plan, mode, preferred, episode):
         except BaseException:
             _restore_spare(limit, None)
             raise
+    elif pending := (ctx.route_choice or {}).get("overload_return"):
+        pending["spare_round"] = limit.round_idx  # exact Pause keeps this choice, not the monotonic send clock
     trial = bool((ctx.route_choice or {}).get("overload_trial"))
     call = _RoundModelCallContext(
         llm=limit.llm, messages=limit.messages, tools=limit.tools, context_fit_plan=plan,
@@ -1199,6 +1201,10 @@ def run_llm_loop(
                 # Fallbacks and an owner-wait resend are author calls too, receipted in their own window.
                 # Their physical sender retains any late answer after this wait leaves.
                 with round_window(), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
+                    if ((ctx.route_choice or {}).get("overload_trial") or {}).get("spent"):
+                        from ouroboros.lead_fact import ReturnSource
+
+                        limit_ctx.return_source = ReturnSource(limit_ctx, context_fit_plan, active_context_mode)
                     (msg, active_model, active_use_local, context_fit_plan, active_context_mode,
                      transport_wait) = _recover_failed_round(
                         limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan,

@@ -903,7 +903,7 @@ def _dispatch_round_model(
                 use_local=ctx.active_use_local,
                 deadline_ts=_loop()._task_deadline_epoch(ctx.tools),
                 transport_reserve_sec=task_pacing.get_finalization_grace_sec(),
-                attempt_cap=attempt_cap, first_attempt=first_attempt, return_call=ctx if output_recovery.returning(ctx) else None,
+                attempt_cap=attempt_cap, first_attempt=first_attempt, return_call=output_recovery.return_context(ctx),
                 owner_input_check=(lambda: sorted(_pending_owner_input_kinds(ctx.tools._ctx, ids=True))) if attempt_cap is None else None,
                 allow_server_web_search=_loop()._server_web_allowed_by_task(ctx.tools._ctx),
                 physical_context=(with_attempt_prefix(_physical_context_for_fit(disposition, plan), ctx.accumulated_usage) if disposition is not None else None),

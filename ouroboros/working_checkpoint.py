@@ -142,14 +142,20 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
     view, rows, schemas = ctx, limit_ctx.messages, limit_ctx.tool_schemas
     trace = limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {}
     carried = {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE}
-    if model_call is None and usage.get("_return_claim") and (spare := getattr(limit_ctx, "return_source", None)):
+    spare = getattr(limit_ctx, "return_source", None)
+    if spare and (usage.get("_return_claim") or getattr(model_call, "fallback_source", None)):
         view, rows, trace, schemas = spare.checkpoint(ctx, trace, carried)
     state = continuation_state(view, rows, trace, carried, int(limit_ctx.round_idx), list(schemas or []),
                                set(limit_ctx.owner_msg_seen or ()))
-    if model_call is not None:
+    if model_call is not None and not spare:
         from ouroboros.lead_fact import checkpoint_projection
 
         checkpoint_projection(state, ctx, model_call)
+    # A ready point can outlive a dispatch on the spare. Reserve that round in the saved
+    # choice only; a primary claim replaces this snapshot and has its own release proof.
+    choice = state["route"].get("route_choice") or {}
+    if boundary == "ready" and not usage.get("_return_claim") and (pending := choice.get("overload_return")):
+        state["route"]["route_choice"] = {**choice, "overload_return": {**pending, "spare_round": state["round_idx"]}}
     if resumed_from is not None:  # before rebind on either Resume boundary; the plan is still the new worker's
         from ouroboros.context_fit import carried_start
 

@@ -1145,12 +1145,14 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
     return usage.pop(LATER_OUTPUT_LIMIT_USAGE_KEY, "")
 
 
-def _rejected_return_cut(usage, msg, later_output_limit) -> bool:
+def _rejected_return_cut(call, usage, msg, later_output_limit) -> bool:
     """Stamp this response before persistence, independently of any later model choice."""
-    from ouroboros.loop_output_exhaustion import return_cut
+    from ouroboros.loop_output_exhaustion import return_cut, returning
 
-    return (usage_reply_usability(usage, msg) == "unusable"
-            or bool(return_cut(response_finish_reason(usage, msg)[1], later_output_limit, msg)))
+    finish = response_finish_reason(usage, msg)[1]
+    if not returning(call):  # before the trial, ordinary length cuts still use the ordinary recovery path
+        return finish == "incomplete"
+    return usage_reply_usability(usage, msg) == "unusable" or bool(return_cut(finish, later_output_limit, msg))
 
 
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:
@@ -1451,7 +1453,7 @@ def call_llm_with_retry(
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)
             add_usage(accumulated_usage, usage)
             fold_retrieval_usage(accumulated_usage, usage)
-            rejected = return_call is not None and _rejected_return_cut(usage, msg, later_output_limit)
+            rejected = return_call is not None and _rejected_return_cut(return_call, usage, msg, later_output_limit)
             response_ref = record_main_response(
                 drive_root, task_id=task_id, llm_call_id=llm_call_id,
                 rejected_cut=rejected,

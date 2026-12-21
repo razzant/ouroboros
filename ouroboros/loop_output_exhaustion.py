@@ -113,7 +113,8 @@ def reply_cut(finish: Any, later: Any, msg: Mapping[str, Any]) -> str:
 
 def _reply_cut(tool_ctx: Any, msg: dict) -> str:
     facts = getattr(tool_ctx, "_round_response_facts", None) or {}
-    return reply_cut(_finish(tool_ctx), facts.get("later_output_limit"), msg)
+    classify = return_cut if (getattr(tool_ctx, "route_choice", None) or {}).get("overload_return") else reply_cut
+    return classify(_finish(tool_ctx), facts.get("later_output_limit"), msg)
 
 
 def unfinished_finish(tool_ctx: Any, msg: dict) -> str:
@@ -258,6 +259,9 @@ def admit_calls(tool_ctx: Any, msg: dict, drive_logs: Any) -> tuple:
     from ouroboros.anthropic_native_custody import custody_private_key
     from ouroboros.utils import append_jsonl, utc_now_iso
     calls = msg.get("tool_calls")
+    if _finish(tool_ctx) == "incomplete" and (getattr(tool_ctx, "route_choice", None) or {}).get("overload_return"):
+        # Keep whole call ids for NOT STARTED, never the incomplete prose as a salvageable draft.
+        return {**msg, "content": ""}, []
     if not calls:
         return msg, []
     if _cut_call_finish(tool_ctx, msg):
@@ -542,6 +546,8 @@ class _StepAttempts:
             self.record["tried"].append(self.target)
         self.attempt, self.ended = reservation.attempt_id, ""
         self.record.update(pending=self.step, attempt_id=reservation.attempt_id)
+        if self.record.get("return_walk"):
+            self.record.update(ledger_root=str(reservation.drive_root), task_id=self.ctx.task_id, prior_send=self.sent)
         _save(self.ctx)  # every send of this step is saved pending before dispatch, replacements included
         if self.record.get("return_walk"):
             _check_return_choice(self.ctx)  # the save may itself have waited; a release refunds this claim
@@ -637,6 +643,18 @@ def returning(ctx):
     return (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial")
 
 
+def return_context(ctx):
+    """The response writer runs before adoption, including on the very first spare."""
+    if returning(ctx) or (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_return"):
+        return ctx
+    if (getattr(ctx, "fallback_entry_failure", None) or {}).get("overload_role"):
+        from ouroboros.primary_route_observation import _overload_enabled
+
+        if _overload_enabled(ctx.tools._ctx):
+            return ctx
+    return None
+
+
 def trial_result(ctx, result):
     """No cut tool batch or prose transfers authorship during a return, including the walk if refused."""
     msg, cost = result
@@ -679,6 +697,14 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
     """Wrap the ordinary call; preserve transport, unknown and control ownership."""
     usage = ctx.accumulated_usage
     recovery = usage.get(KEY) or {}
+    if recovery.get("return_walk") and recovery.get("pending") and recovery.get("ledger_root"):
+        from ouroboros.transport_custody import reservation_released
+
+        # A control can land during the write-ahead save. Only the exact release refunds that step.
+        if reservation_released(recovery, recovery["task_id"]):
+            recovery.pop("pending")
+            if not recovery["prior_send"]:
+                recovery["tried"].pop()
     if recovery.get("return_walk") and not recovery.get("pending"):
         # A model act replaces the choice; newer words update the owed walk, including the candidate's claim.
         if (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial"):
