@@ -22,7 +22,7 @@ import pytest
 
 from ouroboros import win_hosting, win_hosting_consent, win_hosting_keys, win_hosting_passkeys
 from ouroboros.gateway import win_hosting as routes
-from tests.test_win_hosting_api import KEYS, PREFIX, _client, _view, host  # noqa: F401 - the host fixture
+from tests.test_win_hosting_api import KEYS, PREFIX, _client, _seed_user_keys, _view, host  # noqa: F401 - the host fixture
 
 pytest.importorskip("fido2.server", reason="python-fido2 is a dependency on Python 3.11 or later")
 
@@ -144,10 +144,8 @@ def test_two_managed_keys_one_removed_with_a_passkey_the_other_and_earlier_lines
     names only the key that stays. The two keys are added here through ``_OwnerClient``, which stands for pressing
     in the desktop app on the PC; adding them from the browser is the next test."""
     client = _client(remote.root)
-    keys_file = remote.root / "profile" / ".ssh" / "authorized_keys"
-    keys_file.parent.mkdir(parents=True)
     earlier = f"# kept by hand\r\n{KEYS[2]} someone-else\n".encode("ascii")
-    keys_file.write_bytes(earlier)
+    keys_file = _seed_user_keys(remote, earlier)
     for line in KEYS[:2]:
         assert client.post(f"{PREFIX}/authorize-key", json={"key": line}).status_code == 200
     managed = client.get(f"{PREFIX}/status").json()["managed_keys"]
@@ -192,11 +190,9 @@ def test_removing_a_key_takes_out_only_the_line_ouroboros_added_and_says_only_th
     count them (the same edit the removal makes) and promise nothing about sign-ins. A count that changes between
     the preview and the press makes that approval stale; a file that cannot be kept is refused, never written."""
     client = _client(remote.root)
-    keys_file = remote.root / "profile" / ".ssh" / "authorized_keys"
-    keys_file.parent.mkdir(parents=True)
     kind, blob = KEYS[0].split()[:2]
     earlier = f'from="10.0.0.0/8" {kind} {blob} by-hand\r\n'.encode("ascii")
-    keys_file.write_bytes(earlier)
+    keys_file = _seed_user_keys(remote, earlier)
     assert client.post(f"{PREFIX}/authorize-key", json={"key": KEYS[1]}).status_code == 200
     assert client.post(f"{PREFIX}/authorize-key", json={"key": f"{kind} {blob} ouroboros"}).status_code == 200
     ours = f"{KEYS[1]}\r\n".encode("ascii")
@@ -484,10 +480,8 @@ def test_keys_added_and_one_removed_entirely_from_the_browser_with_passkeys(remo
     listed = browser.post(f"{PREFIX}/passkeys/add", json={"pending": pending, "approval": added["preview_id"]})
     assert listed.status_code == 200 and len(listed.json()["passkeys"]) == 2
 
-    keys_file = remote.root / "profile" / ".ssh" / "authorized_keys"
-    keys_file.parent.mkdir(parents=True)
     earlier = f"# kept by hand\r\n{KEYS[2]} someone-else\n".encode("ascii")
-    keys_file.write_bytes(earlier)
+    keys_file = _seed_user_keys(remote, earlier)
     for line in KEYS[:2]:  # each with the counterless passkey: 0, then 0 again
         preview = browser.post(f"{PREFIX}/preview", json={"operation": "authorize_key", "key": line}).json()
         assert preview["remote"] is True and preview["elevated"] is False

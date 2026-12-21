@@ -148,6 +148,25 @@ test('a row that changes wakes at once and sleeps again once it held still', () 
         'its own mark is no change of the row');
 });
 
+test('the first laid-out batch takes the actual width, even before the scrollbar resize is reported', () => {
+    const s = stand(), placed = [];
+    const sleep = createRowSleep({ feed: s.feed, win: s.win, onRestyle: () => placed.push(s.laid()) });
+    s.show(780);
+    s.added(s.element(), s.element());
+    s.feed.clientWidth = 774; // gutter reserved during layout; no ResizeObserver delivery yet
+    s.run(2);
+    assert.deepEqual(s.laid(), [true, true]);
+    sleep.suspend();
+    sleep.resume();
+    s.show(774);
+    assert.deepEqual(placed, []);
+    assert.deepEqual(s.laid(), [true, true], 'no width change since the measurement');
+    s.added(s.element());
+    s.feed.clientWidth = 710;
+    s.run(2);
+    assert.deepEqual(placed, [[false, false, false]], 'a later unreported width change wakes the measured rows');
+});
+
 test('a new width wakes every row; they sleep again once the width held and the reading owner\'s mark is gone', () => {
     const s = stand();
     s.feed.append(s.element(), s.element(), s.element());
@@ -324,7 +343,8 @@ test('a sleeping row moved with nothing in it changed wakes at once, and sleeps 
 
 test('without observers the module is inert, and a write may still ask it to settle', () => {
     const sleep = createRowSleep({ feed: {}, win: { requestAnimationFrame: () => 0 } });
-    assert.doesNotThrow(() => { sleep.flush(); sleep.destroy(); }, 'a page without MutationObserver keeps working');
+    assert.doesNotThrow(() => { sleep.flush(); sleep.suspend(); sleep.resume(); sleep.destroy(); },
+        'a page without MutationObserver keeps working');
     const s = stand();
     delete s.win.IntersectionObserver;
     s.feed.append(s.element());
@@ -471,4 +491,65 @@ test('a caret read wakes its own row, which can sleep again even without another
     sleep.wake(line);
     assert.deepEqual(s.laid(), [true], 'an owner that left cannot change the row');
     assert.equal(s.frames.length, 0);
+});
+
+test('a room away keeps its rows asleep and reads, writes or asks for nothing; back, only what changed meanwhile wakes', () => {
+    const s = stand();
+    const kept = s.element(), written = s.element(), text = s.element('p');
+    written.append(text);
+    s.feed.append(kept, written);
+    const placed = [];
+    const sleep = createRowSleep({ feed: s.feed, win: s.win, onRestyle: () => placed.push(s.laid()) });
+    s.show(390);
+    s.run(2);
+    assert.deepEqual(s.laid(), [true, true]);
+    sleep.suspend();
+    assert.equal(s.observers.near.watched.size, 0, 'its observers of place and width stop');
+    assert.equal(s.observers.size.connected, false);
+    s.changed(text);  // written while away
+    const late = s.element(), brief = s.element();
+    s.added(late, brief);
+    brief.remove();  // put in and taken out again while away
+    sleep.flush();
+    sleep.wake(text);
+    s.run(5);
+    assert.deepEqual(s.laid(), [true, true, false], 'nothing is woken or marked while away');
+    assert.equal(s.frames.length, 0, 'and no frame is asked for');
+    sleep.resume();
+    assert.deepEqual(s.laid(), [true, false, false], 'back, the row written meanwhile wakes before anything lays it out');
+    assert.deepEqual([...s.observers.near.watched], [kept, written, late], 'the rows there are watched afresh');
+    assert.equal(s.observers.size.connected, true);
+    s.show(390);  // the same width: nothing more wakes
+    s.run(2);
+    assert.deepEqual(s.laid(), [true, false, true], 'the row put in meanwhile sleeps once reported, like any new row');
+    s.run(30);
+    assert.deepEqual(s.laid(), [true, true, true], 'the written row once it held still');
+    assert.deepEqual(placed, [], 'no restyle: the reading owner places its passage on its own return');
+    sleep.suspend();
+    sleep.destroy();
+    sleep.resume();
+    assert.equal(s.observers.size.connected || s.observers.near.watched.size > 0, false, 'destroyed away, it stays gone');
+});
+
+test('a restyle heard while away wakes every row on return; a new width wakes them once the feed reports it', () => {
+    const s = stand();
+    s.feed.append(s.element(), s.element());
+    const placed = [];
+    const sleep = createRowSleep({ feed: s.feed, win: s.win, onRestyle: () => placed.push(s.laid()) });
+    s.show(390);
+    s.run(2);
+    sleep.suspend();
+    s.observers.root.callback([{ target: s.doc.documentElement, attributeName: 'data-theme' }]);
+    s.fonts.get('loadingdone')();
+    assert.deepEqual(s.laid(), [true, true], 'away, a restyle only waits');
+    assert.deepEqual(placed, []);
+    sleep.resume();
+    assert.deepEqual(s.laid(), [false, false], 'back, every row wakes before anything lays it out');
+    s.show(390);
+    s.run(2);
+    assert.deepEqual(s.laid(), [true, true]);
+    sleep.suspend();
+    sleep.resume();
+    s.show(360);  // the window changed while the room was away
+    assert.deepEqual(placed, [[false, false]], 'the new width wakes every row and the reading owner places the passage');
 });

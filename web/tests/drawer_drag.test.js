@@ -52,13 +52,14 @@ function world({ open = false, stack = true, coarse = true, enabled = DRAWER_DRA
     const sidebar = withStyle(fakeEl('sidebar'));
     const scrim = withStyle(fakeEl('scrim'));
     const room = fakeEl('room'); room.parentElement = doc.body;
-    const state = { open, set: [], grabs: 0, snaps: [], order: [] };
+    const state = { open, set: [], holds: [], snaps: [], order: [], events: [] };
     const flags = { field: new Set(), sideways: new Set(), blocked: false, selection: false };
     const env = { stack, coarse, layoutHandlers: new Set() };
     const dispose = bindDrawerDrag({
         sidebar, scrim, isOpen: () => state.open,
-        setOpen: (v) => { state.set.push(v); state.order.push(`set:${v}`); state.open = v; scrim.hidden = !v; },
-        isStack: () => env.stack, isCoarse: () => env.coarse, onGrab: () => { state.grabs += 1; }, onSnap: (v) => { state.snaps.push(v); state.order.push(`snap:${v}`); }, win, doc, enabled,
+        setOpen: (v) => { state.set.push(v); state.order.push(`set:${v}`); state.events.push(`set:${v}`); state.open = v; scrim.hidden = !v; },
+        isStack: () => env.stack, isCoarse: () => env.coarse, onSnap: (v) => { state.snaps.push(v); state.order.push(`snap:${v}`); }, win, doc, enabled,
+        onHold: (held) => { state.holds.push(held); state.events.push(`hold:${held}`); },
         onLayout: (fn) => { env.layoutHandlers.add(fn); return () => env.layoutHandlers.delete(fn); },
         isField: (el) => flags.field.has(el), isSideways: (el) => flags.sideways.has(el),
         ...(blockers ? {} : { isBlocked: () => flags.blocked }), hasSelection: () => flags.selection,
@@ -233,15 +234,62 @@ test('the element the touch started on carries it through a re-render that remov
     assert.equal(row.own.map.get('touchmove')?.[0]?.options?.passive, false, 'its own move listener can cancel too');
     w.touch('touchmove', { x: 112, y: 300 });
     assert.equal(w.dragging(), true);
-    assert.equal(w.state.grabs, 1, 'the drag tells the scrim\'s owner it took the scrim');
+    assert.deepEqual(w.state.holds, [true], 'the drag tells the shell a finger holds the drawer');
     row.attached = false;  // a live card re-rendered: its moves reach only the old element, never the document
     const moved = w.touch('touchmove', { x: 112 + 160, y: 300 });
     assert.equal(w.progress(), 0.5, 'the drawer still follows');
     assert.equal(moved.prevented, true);
     w.touch('touchend', { x: 112 + 200, y: 300 });
     assert.deepEqual(w.state.set, [true], 'and the release commits');
+    assert.deepEqual(w.state.holds, [true, false], 'and lets go of the drawer');
     assert.equal(row.own.count(), 0, 'its listeners go with the gesture');
     w.dispose();
+});
+
+// The room a finger pushes aside is covered from the moment the drag takes hold until its release or restore has
+// started the settle (shell_motion.js `hold`): one hold and one let-go per drag, the let-go after a commit, so the
+// navigation's own sync still sees the finger; a tap or a scroll holds nothing.
+test('a finger holds the drawer once per drag and lets go on every ending, after the commit', () => {
+    const drag = (w, to, { up = 'touchend', dt = 16 } = {}) => {
+        w.touch('touchstart', { x: 100, y: 300 });
+        w.touch('touchmove', { x: 112, y: 300 });
+        w.touch('touchmove', { x: to, y: 300, dt });
+        if (up) w.touch(up, { x: to, y: 300, dt });
+    };
+    const ending = (name, act, { open = false } = {}) => {
+        const w = world({ open });
+        if (open) w.scrim.hidden = false;
+        act(w);
+        w.dispose();  // after an ending it lets go of nothing more; mid-drag it is the ending
+        return [name, w.state.events.slice()];
+    };
+    const endings = [
+        ending('a tap', (w) => { w.touch('touchstart', { x: 100, y: 300 }); w.touch('touchend', { x: 100, y: 300 }); }),
+        ending('a scroll', (w) => { w.touch('touchstart', { x: 100, y: 300 }); w.touch('touchmove', { x: 102, y: 340 }); w.touch('touchend', { x: 102, y: 340 }); }),
+        ending('a commit', (w) => drag(w, 112 + 250)),
+        ending('a spring back', (w) => drag(w, 112 + 60, { dt: 200 })),
+        ending('the system taking it', (w) => drag(w, 112 + 60, { up: 'touchcancel', dt: 200 })),
+        ending('a second finger', (w) => { drag(w, 200, { up: null }); w.touch('touchstart', { x: 200, y: 400, id: 2, target: w.room }); }),
+        ending('a new width', (w) => { drag(w, 200, { up: null }); w.win.innerWidth = 844; w.win.listeners.fire('resize', {}); }),
+        ending('the binding disposed', (w) => drag(w, 200, { up: null })),
+        ending('a close', (w) => {
+            w.touch('touchstart', { x: 300, y: 300, target: w.sidebar });
+            w.touch('touchmove', { x: 288, y: 300 });
+            w.touch('touchmove', { x: 120, y: 300 });
+            w.touch('touchend', { x: 120, y: 300 });
+        }, { open: true }),
+    ];
+    assert.deepEqual(Object.fromEntries(endings), {
+        'a tap': [],
+        'a scroll': [],
+        'a commit': ['hold:true', 'set:true', 'hold:false'],
+        'a spring back': ['hold:true', 'hold:false'],
+        'the system taking it': ['hold:true', 'hold:false'],
+        'a second finger': ['hold:true', 'hold:false'],
+        'a new width': ['hold:true', 'hold:false'],
+        'the binding disposed': ['hold:true', 'hold:false'],
+        'a close': ['hold:true', 'set:false', 'hold:false'],
+    });
 });
 
 test('a slow release commits past half (open) or 30% (close); a fast one commits after 24px; else it springs back', () => {
