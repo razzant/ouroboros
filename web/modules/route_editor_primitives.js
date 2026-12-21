@@ -10,7 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
-import { isKimiCodeRow, kimiCodeSource, kimiEffortRules, kimiRowPlan } from './kimi_code_preset.js';
+import { KIMI, isKimiCodeRow, kimiCodeSource, kimiEffortRules, kimiRowPlan } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
 export const ROUTE_KIND_AGENT_SESSION = 'agent_session';
@@ -249,13 +249,12 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
             ...kimiKey(row, providerProfiles, `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}`) }))]);
 }
 
-// A Kimi key (kimi_code_preset.js) names its plan and, from the setup contract, carries its effort rules; its label ends
-// with what pays (`membership key`, `pay as you go`), so every picker and summary says it whatever the key is called.
-// `bareLabel` is that label without it (apiBareLabel), for the model list, whose facts say what pays on their own. Any
-// other key's entry is its label alone.
+// A Kimi key carries its plan and the setup contract's effort rules. `label` ends with what pays; `bareLabel` leaves
+// that fact to the model list. `choiceLabel` leads with the plan so the compact Source control can clip the name last.
 function kimiKey(row, providerProfiles, label) {
     const plan = kimiRowPlan(row), effort = plan && kimiEffortRules(providerProfiles, plan.profile);
-    return plan ? { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label } : { label };
+    return plan ? { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label,
+        choiceLabel: `${KIMI.title} ${plan.plan} · ${row.label || row.name}` } : { label };
 }
 
 /** The document's own `OUROBOROS_CONNECTIONS` rows, saved as a list or its JSON text; [] for anything else. A QwenCloud
@@ -1015,13 +1014,13 @@ export function routeChoiceGroups({
     // One entry per enabled connection that holds its key. A saved choice that
     // cannot send stays selectable and says why, so a save cannot silently
     // rewrite the assignment to another listed source.
+    const apiLabel = (id, fallback) => (connections || []).find((entry) => entry?.id === id)?.choiceLabel
+        || fallback || apiProviderLabel(id, providerProfiles, connections);
     const apiValues = (providers || []).filter((provider) => provider && provider.id)
-        .map((provider) => ({ value: `${API_CHOICE_PREFIX}${provider.id}`,
-            label: provider.label || apiProviderLabel(provider.id, providerProfiles, connections) }));
+        .map((provider) => ({ value: `${API_CHOICE_PREFIX}${provider.id}`, label: apiLabel(provider.id, provider.label) }));
     const savedApi = savedChoice.startsWith(API_CHOICE_PREFIX) ? savedChoice.slice(API_CHOICE_PREFIX.length) : '';
     if (savedApi && !apiValues.some((option) => option.value === savedChoice)) {
-        apiValues.push({ value: savedChoice, label: `${apiProviderLabel(savedApi, providerProfiles, connections)}`
-            + ` (${unavailableConnectionState(savedApi, connections)})` });
+        apiValues.push({ value: savedChoice, label: `${apiLabel(savedApi)} (${unavailableConnectionState(savedApi, connections)})` });
     }
     apiValues.push({ value: '', disabled: true, label: 'Add a key in Accounts for more' });
     const remoteGroup = includeSubscriptions ? remoteChoiceGroup(remoteEngines, savedChoice) : null;

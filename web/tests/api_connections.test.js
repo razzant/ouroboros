@@ -94,6 +94,36 @@ test('a saved key that cannot send stays selectable, says why, and is never repl
     assert.equal(sourceFromChoice('api:openrouter@claude-credits'), 'openrouter@claude-credits');
 });
 
+test('compact Source choices put the Kimi plan before the intact key name in Agents and Models', () => {
+    const label = 'Research · Pay as you go & Membership (off) · a very long team name';
+    const kind = 'openai-compatible';
+    const rows = [
+        { kind, name: 'personal', label, profile: 'kimi-code', base_url: 'https://api.kimi.ai/coding/v1', api_key: 'k' },
+        { kind, name: 'metered', label, profile: 'kimi-payg', base_url: 'https://api.moonshot.ai/v1', api_key: 'k' },
+        { kind, name: 'plain', label, base_url: 'https://api.moonshot.ai/v1' },
+    ];
+    const ids = rows.map((row) => `${row.kind}@${row.name}`);
+    const expected = [
+        { value: `api:${ids[0]}`, label: `Kimi Membership · ${label}` },
+        { value: `api:${ids[1]}`, label: `Kimi Pay as you go · ${label}` },
+        { value: `api:${ids[2]}`, label: `OpenAI-compatible endpoint · ${label}` },
+    ];
+    const args = (doc) => ({ providers: configuredApiProviders(doc), connections: apiConnections(doc) });
+    const draft = { OUROBOROS_CONNECTIONS: rows };
+    const saved = { ...draft, _meta: { connections: rows.map((row) => entry(row.kind, row.name, row)) } };
+    for (const doc of [draft, saved]) {
+        assert.deepEqual(apiGroup(routeChoiceGroups(args(doc))).slice(0, -1), expected);
+        assert.deepEqual(apiGroup(modelSourceGroups(args(doc))).slice(0, -1), expected);
+        assert.equal(apiProviderLabel(ids[0], {}, args(doc).connections), `OpenAI-compatible endpoint · ${label} · membership key`);
+        assert.equal(apiProviderLabel(ids[1], {}, args(doc).connections), `OpenAI-compatible endpoint · ${label} · pay as you go`);
+    }
+    const off = args({ ...saved, OUROBOROS_CONNECTIONS: [rows[0], { ...rows[1], enabled: false }, rows[2]] });
+    assert.ok(!apiGroup(routeChoiceGroups(off)).some((option) => option.value === expected[1].value));
+    const held = { ...expected[1], label: `${expected[1].label} (off)` };
+    assert.deepEqual(apiGroup(routeChoiceGroups({ ...off, currentChoice: held.value })).find((option) => option.value === held.value), held);
+    assert.deepEqual(apiGroup(modelSourceGroups({ ...off, current: ids[1] })).find((option) => option.value === held.value), held);
+});
+
 test('an added key round-trips through the editor-authored spelling `kind@name::model`', () => {
     const value = 'openrouter@claude-credits::anthropic/claude-opus-5.5';
     assert.deepEqual(parseModelSource(value), { source: 'openrouter@claude-credits', model: 'anthropic/claude-opus-5.5' });
