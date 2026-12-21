@@ -2112,8 +2112,8 @@ Unavailable canonical refresh retains text, references and drafts but disables a
 latest line (two lines, cut on a word), the meta line (tool calls · money ·
 updated), one action row: the Project reference, then `[Resume] [Stop…]`
 with one primary (owner 26.10, B); Reply is the row menu’s. Timeline, Reviews and children live
-in the room; the summary is reading content, not a disclosure. The room’s census supplies
-last line, tool calls and `in background` for detached work; missing facts change nothing.
+in the room; the portal summary has no disclosure. Its line, tool calls and `in background`
+come from the work census. The last reported count stays through a retry until replaced.
 At the end, show the closing sentence unless it repeats the title; a held cause
 wins, else nothing. The chip reads typed final outcome
 or durable detail. An undurable Main receipt keeps
@@ -2820,8 +2820,8 @@ on replay. Retry drops the old estimate but keeps observed calls. Identify
 lower bounds on both faces; explain gaps and partial sources in Details.
 Invocation IDs join start, wait and settlement. Exclude unstarted calls. Keep
 unidentified legacy observations separate even with matching names and arguments.
-Host metrics fill gaps field by field. Bounded reads state coverage; history and
-reconnect fold later settlements. Missing evidence never proves success.
+Host metrics fill absent counts field by field. Bounded reads state coverage;
+history and reconnect fold later settlements. Missing evidence never proves success.
 The row and compact line retire a counted wait error on success of the exact
 invocation named in the attempt's `wait_ended_invocation_ids` (inherited calls
 too; `[]` names none). With a complete journal matching the count, all settled,

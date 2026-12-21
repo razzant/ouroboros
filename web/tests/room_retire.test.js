@@ -59,20 +59,30 @@ test('back, a room takes the last census at once with its original dispatch orde
     assert.deepEqual(hydrated, [[census, 0, 37]]);
 });
 
-test('one gap writes existing cards together and reaches cold active cards only during its recovery', () => {
+test('a delivery gap marks pre-gap and live cards, not cards born from post-gap reads', () => {
     const ws = { replayingGap: false }, cards = new Map([['a', 'a'], ['b', 'b']]);
-    let owed = true, writes = 0;
+    let writes = 0;
     const notes = [];
     const gaps = roomToolGaps(ws, cards, (card, order) => notes.push([card, order]) > 0,
-        mutate => { writes++; mutate(); }, () => owed);
+        mutate => { writes++; mutate(); });
     gaps.open(false);
-    gaps.open(true);
+    gaps.mark();  // losses known before retained frames paint
+    ws.replayingGap = true;
+    gaps.open(true);  // replay's open does not stamp it again
+    const order = notes[0][1];
     gaps.created('cold terminal', { stamp: { attempt: 1 } });
-    gaps.created('cold active', null);
-    owed = false;
+    gaps.created('from replay', null);
+    ws.replayingGap = false;
+    gaps.created('from covering response', null, order + 1);
+    gaps.covered(order - 1);  // a late response cannot close this episode
+    assert.equal(gaps.recovering(), true);
+    gaps.created('from late pre-gap response', null, order - 1);
+    gaps.created('live while retrying', null);
+    gaps.covered(order + 1);
+    assert.equal(gaps.recovering(), false);
     gaps.created('after recovery', null);
     assert.equal(writes, 1);
-    assert.deepEqual(notes.map(([card]) => card), ['a', 'b', 'cold active']);
+    assert.deepEqual(notes.map(([card]) => card), ['a', 'b', 'from replay', 'from late pre-gap response', 'live while retrying']);
     assert.equal(new Set(notes.map(([, order]) => order)).size, 1);
 });
 

@@ -236,7 +236,7 @@ const degradedWindow = (data = {}) => cutWindow(data)
     || Boolean(data.window?.truncated_by?.some?.(cause => String(cause).endsWith('_source_unavailable')));
 
 /** The transport owns the occurrence of a gap; the card owns what that means for its count. */
-export function roomToolGaps(ws, cards, note, write, owed) {
+export function roomToolGaps(ws, cards, note, write) {
     let order;
     const mark = () => {
         order = nextRevisionOrder();
@@ -246,10 +246,12 @@ export function roomToolGaps(ws, cards, note, write, owed) {
             return changed;
         });
     };
-    const recovering = () => ws.replayingGap || owed();
-    return { mark, recovering,
+    return { mark, recovering: () => Boolean(order),
         open(deliveryGap) { if (deliveryGap && !ws.replayingGap) mark(); },
-        created(card, terminal) { if (order && !terminal && recovering()) note(card, order); },
+        // Existing cards keep their own debt. A cold card drawn from post-gap bytes does not inherit it.
+        created(card, terminal, readOrder) { if (order && !terminal && (readOrder ?? 0) <= order) note(card, order); },
+        // The admitted newest page closes this delivery episode for future cards, not their journal proofs.
+        covered(readOrder) { if (readOrder > order) order = undefined; },
     };
 }
 
@@ -403,6 +405,7 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
     // open, separate from ordinary catch-up debt so restoring scroll cannot start a duplicate newest read.
     let missedBeforeOpen = false;
     const unopened = () => !seenSocket && ws.previouslyConnected?.() === false;
+    const missBeforeOpen = () => { if (catchUp.newestRequest) missedBeforeOpen = true; };
     const canRead = () => !closed && connected() && !isHidden();
     // A transport reconnect owns the pager's recovery gate. A same-connection check can share a newer whole read.
     const check = (reason, current) => read({ fromReconnect: reason === 'reconnect', whole: true, reason, current });
@@ -422,10 +425,10 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
         unopened, canRead,
         left(kept) {
             catchUp.cancel(undefined, false, kept);
-            if (unopened() && catchUp.newestRequest) missedBeforeOpen = true;
+            if (unopened()) missBeforeOpen();
         },
         disconnected() {
-            if (unopened()) return false;
+            if (unopened()) { missBeforeOpen(); return false; }
             closed = true;
             catchUp.cancel(undefined, true);
             return true;
@@ -435,8 +438,8 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
             const reconnect = typeof event?.previouslyConnected === 'boolean' ? event.previouslyConnected : !first;
             const reopened = !event?.resumed || closed;
             const reason = reopened || catchUp.reconnectOwed ? 'reconnect' : 'resume';
-            const deliveryGap = (event?.deliveryGap ?? reconnect) || missedBeforeOpen || catchUp.reconnectOwed;
-            const recover = deliveryGap || reconnect || replaying && before > 0;
+            const deliveryGap = (event?.deliveryGap ?? reconnect) || missedBeforeOpen || closed;
+            const recover = deliveryGap || reconnect || catchUp.reconnectOwed || replaying && before > 0;
             closed = missedBeforeOpen = false;
             heardOpen = seenSocket = true;
             // Begin the independent preferences read in this turn; only history waits for the frame batch.

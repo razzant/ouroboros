@@ -603,8 +603,8 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
         return Boolean(el.isConnected);
     };
     // A room away draws nothing (room_retire.js): a timeline that a late read changed meanwhile is owed, and drawn once
-    // on the room's return from what that read kept.
-    const owedAway = new Set();
+    // on return. A retired tool row also owes the card's Notes; a subsequent plain owe keeps that obligation.
+    const owedAway = new Map();
     const retryHeldTimelines = () => {
         for (const [record, lines] of [...heldLines]) {
             const { timelineEl: el } = record;
@@ -635,14 +635,22 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
                 }
             }
         },
-        oweTimeline: (record) => { owedAway.add(record); },
+        oweTimeline: (record, notes) => { if (notes || !owedAway.has(record)) owedAway.set(record, notes); },
         releaseTimeline(record) {
             owedAway.delete(record);
             replayed?.delete(record);
             heldLines.delete(record);
             for (const line of record.timelineEl.children) releaseTimelineLine(line);
         },
-        drawOwedTimelines: () => { const owed = [...owedAway]; owedAway.clear(); owed.forEach((record) => render(record)); retryHeldTimelines(); },
+        drawOwedTimelines: () => {
+            const owed = [...owedAway];
+            owedAway.clear();
+            for (const [record, notes] of owed) {
+                if (notes) withStableViewport(() => { render(record); notes(); });
+                else render(record);
+            }
+            retryHeldTimelines();
+        },
         bindHeldTimelines: (feed, visible) => bindInteractionRelease(feed, () => { if (heldLines.size && visible()) retryHeldTimelines(); }),
         appendTimelineItem: append,
         patchLastTimelineItem: (item, record) => replace(
@@ -1188,11 +1196,12 @@ export function retireToolFoldRow(record, view) {
         retiringRows.delete(row); placeholders.delete(row); finalRows.delete(row);
         const index = record.items.indexOf(row), el = record.timelineEl;
         if (index < 0) return;
-        if (record.alive?.() === false) { record.items.splice(index, 1); return; }
+        record.items.splice(index, 1);
+        // A released card has no paint left; an away room owes the timeline and Notes to its return (chat.js).
+        if (record.alive?.() === false || record.oweToolRetirement?.()) return;
         const node = Array.from(el?.children || []).find(child => child.dataset?.liveLineKey === String(row.lineKey || ''));
         const doc = el?.ownerDocument, active = doc?.activeElement;
         const focused = node?.contains(active);
-        record.items.splice(index, 1);
         // A writer outside a frame (chat.js `write`).
         (record.write || (write => write()))(() => { record.paintTimeline?.(record); record.paintNotes?.(); });
         if (!focused || doc.hasFocus?.() === false || (doc.activeElement !== active && doc.activeElement !== doc.body)) return;

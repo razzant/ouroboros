@@ -6,8 +6,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyToolObservation, noteToolHostMetrics, toolEvidenceView } from '../modules/tool_evidence.js';
 import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
-import { resayLiveCard, retireToolFoldRow, upsertToolFoldRow } from '../modules/chat_render_batch.js';
+import { createLiveCardTimelineRenderer, resayLiveCard, retireToolFoldRow, upsertToolFoldRow } from '../modules/chat_render_batch.js';
+import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { cardMetricFacts, foldCardMetrics, noteCardGap, selectCardAttempt } from '../modules/settled_card.js';
+import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 const TASK = 'turn-r5', TS = '2026-12-21T12:00:00Z';
 const tick = () => new Promise(setImmediate);
@@ -86,11 +88,12 @@ test('a later bounded read covers no call heard live, only its own rows; the rec
     view = toolEvidenceView(record.toolFold);
     assert.deepEqual([view.headline, view.atLeast], ['231 tool calls', false],
         'the attempt\'s recorded total covers it: its last word, the call among those it counts');
-    // A read's own rows, never heard live, are what its aggregate counts (the bounded contract), in either row order.
+    // Either carrier order, when the task's scope agrees with the running scalar. A split read can exceed it (below).
     for (const carrierFirst of [false, true]) {
-        const own = { groupId: TASK };
-        noteToolHostMetrics(own, { calls: 230, readOrder: nextRevisionOrder(), evidence: { observations: settled(200, 30), coverage: bound } });
-        const order = nextRevisionOrder(), rows = [{ calls: 231, readOrder: order }, { readOrder: order, evidence: { observations: settled(1, 230), coverage: bound } }];
+        const own = { groupId: TASK }, matching = matched => ({ ...bound, matched });
+        noteToolHostMetrics(own, { calls: 230, readOrder: nextRevisionOrder(), evidence: { observations: settled(200, 30), coverage: matching(230) } });
+        const order = nextRevisionOrder();
+        const rows = [{ calls: 231, readOrder: order }, { readOrder: order, evidence: { observations: settled(1, 230), coverage: matching(231) } }];
         for (const row of carrierFirst ? rows : rows.reverse()) noteToolHostMetrics(own, row);
         assert.equal(toolEvidenceView(own.toolFold).headline, '231 tool calls', `its own new row counted (${carrierFirst ? 'count' : 'journal'} first)`);
     }
@@ -309,4 +312,167 @@ test('a retiring row says its read in the current language, waits for no read on
     retireToolFoldRow(gone, { displayCount: 0 });
     await tick();
     assert.deepEqual([row(gone), gone.paints], [undefined, before]);
+});
+
+test('R5: the running total of a retry never rests a distinct live start', () => {
+    const make = () => {
+        const record = card(2);
+        progress(record, settled(1), { ...wholeRead, shown: 1, matched: 1 }, nextRevisionOrder(), { task_attempt: 2, tool_calls: 1 });
+        return record;
+    };
+    const phase = record => toolEvidenceView(record.toolFold).phase;
+    const start = record => live(record, 'start', 'c2', { attempt: 2 });
+    const settles = make();
+    start(settles);
+    assert.equal(phase(settles), 'calling', 'was result under an A2 scalar of 1 and an unnumbered replayed settlement');
+    live(settles, 'settle', 'c2', { attempt: 2 });
+    assert.equal(phase(settles), 'result');
+    const waits = make();
+    start(waits);
+    applyToolObservation(waits, { key: `tool:${TASK}:c2`, fact: 'wait_ended', attempt: 2 });
+    assert.equal(phase(waits), 'result', 'its own wait has ended');
+    const covered = make();
+    start(covered);
+    fold(covered, { task_id: TASK, type: 'task_metrics_event', task_attempt: 2, tool_calls: 2 });
+    assert.equal(phase(covered), 'result', 'its own terminal total covers it');
+    const failed = make();
+    start(failed);
+    applyToolObservation(failed, { key: `tool:${TASK}:c3`, tool: 'read_file', fact: 'settled', status: 'error', attempt: 2 });
+    assert.equal(phase(failed), 'warn', 'a warning leads');
+    const older = make();
+    live(older, 'start', 'c0', { attempt: 1 });
+    assert.equal(older.toolFold.calls.get(`tool:${TASK}:c0`).status, 'unknown');
+    start(older);
+    selectCardAttempt(older, 3, nextRevisionOrder());
+    assert.equal(phase(older), 'result', 'a newer attempt rests the previously running call');
+});
+
+test('R5: a bounded running read that matched more than its total states a minimum', () => {
+    const read = (matched, extra = {}) => {
+        const record = card();
+        noteToolHostMetrics(record, { calls: 230, readOrder: nextRevisionOrder(),
+            evidence: { observations: settled(200, 30), coverage: { ...wholeRead, shown: 200, matched } }, ...extra });
+        const view = toolEvidenceView(record.toolFold);
+        return [view.headline, view.atLeast];
+    };
+    assert.deepEqual(read(231), ['≥230 tool calls', true], 'was exact 230; matched 231 does not mean 231 executions');
+    assert.deepEqual(read(230), ['230 tool calls', false]);
+    assert.deepEqual(read(231, { stated: true }), ['230 tool calls', false], 'an adequate recorded total counts executions');
+});
+
+test('R5: a running scalar over a short or torn journal stays a minimum after a distinct live call', () => {
+    const short = { ...wholeRead, shown: 2, matched: 2 };
+    for (const coverage of [short, { ...short, gaps: ['torn_archive_line'] }]) {
+        const record = card();
+        noteToolHostMetrics(record, { calls: 3, readOrder: nextRevisionOrder(), evidence: { observations: settled(2), coverage } });
+        live(record, 'start', 'c4');
+        const start = toolEvidenceView(record.toolFold);
+        assert.deepEqual([start.headline, start.phase], ['≥3 tool calls', 'calling'], 'was exact 3 and result');
+        live(record, 'settle', 'c4');
+        const ended = toolEvidenceView(record.toolFold);
+        assert.deepEqual([ended.headline, ended.phase], ['≥3 tool calls', 'result']);
+        noteToolHostMetrics(record, { readOrder: nextRevisionOrder(), evidence: {
+            observations: [...settled(2), ...settled(1, 3)], coverage: wholeRead } });
+        assert.equal(toolEvidenceView(record.toolFold).headline, '≥3 tool calls', 'a journal by itself cannot replace that scalar’s scope');
+        noteToolHostMetrics(record, { calls: 4 });
+        assert.equal(toolEvidenceView(record.toolFold).headline, '4 tool calls');
+    }
+    const known = card();
+    noteToolHostMetrics(known, { calls: 3, readOrder: nextRevisionOrder(), evidence: { observations: settled(3), coverage: wholeRead } });
+    live(known, 'start', 'c4');
+    const view = toolEvidenceView(known.toolFold);
+    assert.deepEqual([view.headline, view.phase], ['4 tool calls', 'calling'], 'c1, c2, c3, then c4');
+});
+
+test('R5: a settled earlier carrier proves the total, while a general terminal stamp cannot', () => {
+    const completed = { task_terminal_status: 'completed', outcome_final: true,
+        tool_errors: 0, routing_tool_calls: 0, completion_tool_calls: 0 };
+    for (const [shape, row] of [['evidence', {}], ['progress', { system_type: '', is_progress: true, role: 'assistant' }]]) {
+        const zero = extra => {
+            const record = card();
+            noteCardGap(record);
+            progress(record, [], { ...globally, shown: 0, matched: 0 }, nextRevisionOrder(), { ...completed, ...row, tool_calls: 0, ...extra });
+            return [record.toolCalls ?? null, record.toolCallsAtLeast ?? null, record.items.length];
+        };
+        assert.deepEqual(zero({}), [0, null, 0], `${shape}: proved zero in Details with no row`);
+        for (const extra of [{ tool_errors: undefined }, { completion_tool_calls: undefined },
+            { task_phase: 'finalizing', outcome_final: false }, { task_attempt: undefined }, { task_terminal_status: 'running' }]) {
+            assert.deepEqual(zero(extra), [null, null, 0], `${shape}: no proof of zero (${JSON.stringify(extra)})`);
+        }
+        const paid = card();
+        progress(paid, settled(2), wholeRead);
+        noteCardGap(paid);
+        progress(paid, settled(3), globally, nextRevisionOrder(), { ...completed, ...row, tool_calls: 3 });
+        assert.deepEqual(said(paid), ['3 tool calls', null], `${shape}: final assistant bubble need not repeat the total`);
+    }
+});
+
+test('R5: a sound same-attempt read pays a gap when a global archive bound leaves all of this task’s calls identified', () => {
+    const afterGap = (observations, coverage, attempt = 1) => {
+        const record = card(attempt);
+        const earlier = { ...wholeRead, shown: 2, matched: 2 };
+        progress(record, settled(2), earlier, nextRevisionOrder(), { task_attempt: attempt });
+        noteCardGap(record);
+        progress(record, observations, coverage, nextRevisionOrder(), { task_attempt: attempt, tool_calls: 3 });
+        return record;
+    };
+    const exact = afterGap(settled(3), globally);
+    assert.deepEqual(said(exact), ['3 tool calls', null]);
+    assert.match(toolEvidenceView(exact.toolFold).fullBody, /^Only recent tool history was read\./);
+    assert.equal(said(afterGap(settled(2), { ...globally, shown: 2 }))[1], 3, 'the task itself is short');
+    assert.equal(said(afterGap(settled(3), { ...globally, gaps: ['torn_archive_line'] }))[1], 3, 'a failed read proves nothing');
+    assert.equal(said(afterGap(settled(3), globally, 2))[1], 3, 'a selected total says nothing about earlier attempts');
+});
+
+test('R5: the stable tool line key scopes its ARIA body to each retained card', t => {
+    const prior = installDom();
+    t.after(() => restoreDom(prior));
+    const item = { lineKey: `tools|${TASK}`, dedupeKey: `tools|${TASK}`, phase: 'result', headline: '2 tool calls',
+        fullHeadline: '2 tool calls', body: '', fullBody: 'read_file ×2', bodyFormat: 'text' };
+    const room = () => ({ groupId: TASK, expandedLineKeys: new Set([item.lineKey]), timelineEl: {} });
+    const ids = record => {
+        const html = buildTimelineItemHtml(item, record);
+        return [html.match(/\saria-controls="([^"]+)"/)[1], html.match(/\sid="([^"]+)"/)[1]];
+    };
+    const main = room(), project = room();
+    const [mainControl, mainBody] = ids(main), [projectControl, projectBody] = ids(project);
+    assert.equal(mainControl, mainBody);
+    assert.equal(projectControl, projectBody);
+    assert.notEqual(mainBody, projectBody, 'the Project control cannot resolve to the retained Main body');
+    assert.deepEqual(ids(main), [mainControl, mainBody], 'a repaint does not change the target');
+});
+
+test('R5: retiring a tool line while away owes Notes with the existing return paint', async () => {
+    const owed = [];
+    const make = away => {
+        const record = { groupId: TASK, items: [], paints: 0, notes: 0 };
+        record.paintTimeline = () => { record.paints++; };
+        record.paintNotes = () => { record.notes++; };
+        record.oweToolRetirement = () => { owed.push(record.items.length); return away; };
+        noteToolHostMetrics(record, { calls: 2 });
+        upsertToolFoldRow(record, toolEvidenceView(record.toolFold), '12:00:00', TS);
+        return record;
+    };
+    const away = make(true);
+    retireToolFoldRow(away, { displayCount: 0 });
+    await tick();
+    assert.deepEqual([away.items.length, away.paints, away.notes, owed], [0, 0, 0, [0]]);
+    const present = make(false);
+    retireToolFoldRow(present, { displayCount: 0 });
+    await tick();
+    assert.deepEqual([present.items.length, present.paints, present.notes], [0, 1, 1]);
+    const renderer = createLiveCardTimelineRenderer({ withStableViewport: fn => fn(), buildTimelineItemHtml: () => '',
+        isReplayActive: () => true });
+    let delivered = 0;
+    const kept = { timelineEl: { children: [] } };
+    renderer.oweTimeline(kept, () => { delivered++; });
+    renderer.oweTimeline(kept);
+    renderer.drawOwedTimelines();
+    renderer.drawOwedTimelines();
+    assert.equal(delivered, 1, 'a plain second owe cannot discard Notes, and a second draw cannot repeat it');
+    const released = { timelineEl: { children: [] } };
+    renderer.oweTimeline(released, () => { delivered++; });
+    renderer.releaseTimeline(released);
+    renderer.drawOwedTimelines();
+    assert.equal(delivered, 1, 'disposing a card drops its pending callback');
 });

@@ -4507,6 +4507,31 @@ test('a reflow before the backward focus scroll keeps the revealed control and r
     }
 });
 
+test('a wheel landing on the old end before its scroll event follows a same-turn reply', t => {
+    for (const [how, expected] of [
+        ['scroll event after reply', [true, 0]], ['scroll read before reply', [true, 0]],
+        ['glide stops short', [false, 400]], ['resize reaches end', [false, 300]],
+        ['navigation reaches end', [false, 300]], ['wheel reversed', [false, 420]],
+    ]) {
+        const { feed, reading, frame, wheel, gap, reply } = endRoom(t);
+        feed.scrollTop -= 200; reading.observe(); frame();
+        wheel(20); frame();
+        feed.scrollTop += 100; reading.observe(); frame();
+        assert.deepEqual([reading.stick, gap()], [false, 100], how);
+        if (how === 'resize reaches end') feed.clientHeight += 100;
+        else if (how === 'wheel reversed') { wheel(-20); feed.scrollTop -= 20; }
+        else if (how !== 'glide stops short') {
+            if (how === 'navigation reaches end') reading.claim();
+            feed.scrollTop += 100;
+            if (how === 'scroll read before reply') { reading.observe(); frame(); }
+        }
+        reply(300);
+        reading.observe(); frame();
+        for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+        assert.deepEqual([reading.stick, gap()], expected, how);
+    }
+});
+
 // A follower's room (followRoom), kept scrollable or made too short to scroll (`short`: everything fits, the end is the
 // start). `reply(by)`: a reply `by` px tall lands below; `step(by)`: the feed's own scroll by `by`, heard on its frame;
 // `touch(type, y, target)`: a finger on `target` (the row read unless given), as the document and the feed hear it.
@@ -4560,6 +4585,31 @@ test('a swipe toward newer from a followed end follows a reply that lands after 
             assert.deepEqual([held, reading.stick, gap()], [[true, 160, []], true, 0],
                 `${short ? 'a short feed' : 'a scrollable one'}, the next 60 px ${sixty}`);
         }
+    }
+});
+
+test('a swipe released before the reply scroll is read follows at rest, unless it turned back or focus took over', t => {
+    for (const [how, expected] of [
+        ['release before frame', [true, 0, [220]]], ['release before scroll event', [true, 0, [220]]],
+        ['release after frame', [true, 0, [220]]], ['reversal', [false, 280, []]], ['focus', [false, 280, []]],
+    ]) {
+        const { feed, reading, frame, gap, writes, reply, touch, last, feedHeard } = swipeRoom(t, false);
+        touch('touchstart', 300); touch('touchmove', 260); frame();
+        reply(300);
+        feed.scrollTop += 80;
+        if (how !== 'release before scroll event') reading.observe();
+        if (how === 'release after frame') frame();
+        assert.deepEqual([gap(), writes], [220, []], `${how}: no write under the finger`);
+        if (how === 'reversal' || how === 'focus') {
+            if (how === 'reversal') touch('touchmove', 320);
+            else feedHeard.get('focusin')({ type: 'focusin', target: last });
+            feed.scrollTop -= 60; reading.observe();
+        }
+        touch('touchend');
+        if (how === 'release before scroll event') reading.observe();
+        for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+        assert.deepEqual([reading.stick, gap(), writes], expected, how);
+        assert.equal(reading.resting, true);
     }
 });
 

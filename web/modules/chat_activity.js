@@ -149,6 +149,16 @@ function markdownPart(item, part, text) {
     parts[part] = { text, html }; timelineMarkdown.set(item, parts);
     return html;
 }
+// Stable line keys repeat when Main keeps a card beside its Project. Scope its disclosure body to this timeline.
+const lineScopes = new WeakMap();
+let lineScopeCount = 0;
+function lineScope(record) {
+    const el = record.timelineEl;
+    if (!el) return '';
+    if (!lineScopes.has(el)) lineScopes.set(el, ++lineScopeCount);
+    return `${lineScopes.get(el)}-`;
+}
+
 export function buildTimelineItemHtml(item, record) {
     if (item.resultArtifacts) return resultFilesItemHtml(item);
     // A delegated observation renders its per-seq projection; one wholly shown by
@@ -180,7 +190,7 @@ export function buildTimelineItemHtml(item, record) {
     const bodyHtml = !displayBody ? '' : plainBody
         ? escapeHtml(displayBody) : markdownPart(item, 'body', displayBody);
     const richTitle = !item.hostProjection && !delegated && (item.phase === 'working' || item.phase === 'thinking');
-    const bodyId = `chat-live-line-body-${String(record.groupId || 'task').replace(/[^A-Za-z0-9_-]/g, '-')}-${String(item.lineKey || '').replace(/[^A-Za-z0-9_-]/g, '-')}`;
+    const bodyId = `chat-live-line-body-${lineScope(record)}${String(record.groupId || 'task').replace(/[^A-Za-z0-9_-]/g, '-')}-${String(item.lineKey || '').replace(/[^A-Za-z0-9_-]/g, '-')}`;
     const headContent = `
         <span class="chat-live-line-title"${richTitle ? ' data-chat-markdown-enhanced' : ''}>${richTitle ? markdownPart(item, 'title', displayHeadline) : escapeHtml(displayHeadline)}</span>
         <span class="chat-live-line-repeat" ${item.count > 1 ? '' : 'hidden'}>${item.count > 1 ? `${item.count}x` : ''}</span>

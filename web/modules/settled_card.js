@@ -7,7 +7,8 @@
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, renderLiveCardMeta, TERMINAL_SUBAGENT_EVENTS } from './chat_activity.js';
+import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, renderLiveCardMeta,
+    TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
 import { noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
@@ -630,6 +631,16 @@ export function cardMetricFacts(row, readOrder) {
     return null;
 }
 
+// The result's completed_tool_metrics travel on the same-attempt history carrier, which can predate the final bubble
+// (gateway/history.py 454–466, 599–611). Progress rows do not copy tool metric fields; the four numeric counts are the
+// completed bundle (post_task_synthesis.py). Outcome on its own is only a lifecycle stamp, and a legacy unnumbered
+// total can be a task-wide maximum. Neither can make a running estimate (including zero) the attempt's final total.
+const terminalCarrier = (row, facts, attempt) => Number.isFinite(facts.readOrder) && Boolean(facts.evidence)
+    && (row.is_progress || row.system_type === 'task_evidence') && Number.isSafeInteger(attempt)
+    && [facts.calls, facts.errors, facts.routing, facts.completion].every(Number.isInteger)
+    && TERMINAL_TASK_STATUSES.has(row.task_terminal_status) && row.outcome_final !== false
+    && !['finalizing', 'unfinished'].includes(row.task_phase);
+
 /** Fold an addressed scalar only into its attempt. Invocation evidence is the task's whole journal. */
 export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = false) {
     const attempt = attemptOf(row);
@@ -656,7 +667,7 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
     // figure. Either may arrive first: the recorded count replaces the fold, and an estimate never raises
     // a count its attempt has already recorded. A frozen ending of the card's own attempt still states
     // that attempt's count; of another attempt it states nothing here.
-    const stated = ownAttempt && (recorded || row.system_type === 'task_summary');
+    const stated = ownAttempt && (recorded || row.system_type === 'task_summary' || terminalCarrier(row, facts, attempt));
     // A retry's first whole read can prove an explicit zero even when no row preceded it. Keep its scope whether
     // it arrives before, with or after the zero. A scope alone is not a count and does not mint a Notes row.
     const coverageOnly = scopeQualifies(record, facts);

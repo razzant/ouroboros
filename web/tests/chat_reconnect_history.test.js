@@ -55,10 +55,12 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
     let cursorSeq = 1;
     let emitAfterCursor = afterCursor;
     let windowOverride = null;
+    let failHistory = false;
 
     const historyResponse = (address, init = {}) => {
         const cursor = address.searchParams.get('cursor');
         const mode = cursor ? (cursor.startsWith('after:') ? 'after' : 'older') : 'newest';
+        const failed = failHistory; failHistory = false;
         reads.push({
             mode,
             cursor,
@@ -77,7 +79,7 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
             ...(latest ? { latest_message: { history_id: latest.history_id, out_of_order: false } } : {}),
         };
         const pageCursor = `page:${++cursorSeq}`;
-        const deliver = () => ({
+        const deliver = () => failed ? { ok: false, status: 500, json: async () => ({}) } : ({
             ok: true, status: 200,
             json: async () => ({
                 profile_scope: PREVIEW_SCOPE,
@@ -269,6 +271,7 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         reconnect() { connected = true; opened = true; rawWs.ws.readyState = 1; rawWs.emit('open', { previouslyConnected: true }); },
         setAfterCursor(enabled) { emitAfterCursor = Boolean(enabled); },
         setWindow(next) { windowOverride = next; },
+        failNextHistory() { failHistory = true; },
     };
 }
 
@@ -2990,6 +2993,33 @@ const toolRow = (r, task = 'agg') => walkCard(r.messages, task)?.querySelector('
 const rowTitle = row => row?.querySelector('.chat-live-line-title')?.textContent || '';
 const cardMeta = (r, task = 'agg') => walkCard(r.messages, task)?.querySelector('[data-live-meta]')?.innerHTML || '';
 
+for (const failed of [false, true]) test(`a failed first handshake after HTTP paint qualifies calls (${failed ? 'failed' : 'covering'} read)`, async t => {
+    const r = makeReconnectRoom(t, { chatId: 2, firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
+    await until(() => r.instance.hasPaintedHistory());
+    const row = toolRow(r);
+    assert.match(rowTitle(row), /(?<!≥)2 tool calls\b/);
+    r.disconnect();  // WS.on('close') before it has ever emitted open, with the room still visible
+    r.rows.push(evidenceRow(3, { calls: 3 })); // one call never reached the socket
+    r.pushAssistant(4);
+    if (failed) r.failNextHistory();
+    const release = r.hold('newest'); t.after(release);
+    r.firstConnect();
+    assert.match(rowTitle(row), /≥2 tool calls\b/);
+    await until(() => r.reads.length === 2);
+    r.rawWs.emit('log', { type: 'log', chat_id: 2, data: { type: 'tool_call_started', task_id: 'agg', task_attempt: 1,
+        invocation_id: 'host-a4', tool: 'read_file', ts: ts(5) } });
+    assert.match(rowTitle(row), /≥3 tool calls\b/);
+    assert.match(cardMeta(r), /≥3 tool calls\b/);
+    release();
+    if (!failed) await until(() => r.shown().includes('chat:4'));
+    await quiet();
+    assert.equal(toolRow(r), row);
+    const expected = failed ? /≥3 tool calls\b/ : /(?<!≥)4 tool calls\b/;
+    assert.match(rowTitle(row), expected);
+    assert.match(cardMeta(r), expected);
+    assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
 for (const journal of ['continuous', 'failed', 'whole']) test(`first open ${journal === 'continuous'
     ? 'with continuous viewing keeps the exact count' : `after leaving a painted room marks the gap (${journal} invocation read)`}`, async t => {
     const gap = journal !== 'continuous';
@@ -3117,6 +3147,44 @@ test('a card first seen during recovery cannot vouch for a call missed while awa
     assert.match(cardMeta(r), /(?<!≥)2 tool calls/);
 });
 
+test('a cold card from a post-gap read does not take the held card’s delivery gap', async t => {
+    const r = makeReconnectRoom(t, { chatId: 2, timelineText: true, initialRows: [evidenceRow(2)] });
+    await until(() => r.instance.hasPaintedHistory());
+    const old = toolRow(r);
+    const cold = evidenceRow(3, { task: 'cold', tool_calls: 2, tool_call_counts: { read_file: 2 } });
+    cold.tool_evidence.coverage.live_size = 20; // a global journal bound, with both invocations carried with the count
+    const partial = evidenceRow(2);
+    partial.tool_evidence.coverage.gaps = ['malformed_jsonl'];
+    r.rows.splice(0, 1, partial, cold);
+    r.setWindow({ complete: false, truncated_by: ['progress_projection_failed'] });
+    r.disconnect(); r.reconnect();
+    await until(() => toolRow(r, 'cold'));
+    assert.equal(toolRow(r), old);
+    assert.match(rowTitle(old), /≥2 tool calls\b/);
+    assert.match(rowTitle(toolRow(r, 'cold')), /(?<!≥)2 tool calls\b/);
+    assert.match(cardMeta(r, 'cold'), /(?<!≥)2 tool calls\b/);
+    assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'reconnect']]);
+});
+
+test('an unrelated cut after covering a delivery gap does not stamp it on a later live card', async t => {
+    const r = makeReconnectRoom(t, { chatId: 2, timelineText: true, initialRows: [evidenceRow(2)] });
+    await until(() => r.instance.hasPaintedHistory());
+    r.disconnect(); r.reconnect();
+    await until(() => r.reads.length === 2);
+    await quiet();
+    assert.match(rowTitle(toolRow(r)), /(?<!≥)2 tool calls\b/);
+    r.setAfterCursor(false);
+    r.setWindow({ complete: false, truncated_by: ['progress_projection_failed'] });
+    const before = r.reads.length;
+    r.setFocused(false); r.setFocused(true);
+    await until(() => r.reads.length > before);
+    await quiet();
+    r.rawWs.emit('log', { type: 'log', chat_id: 2, data: { type: 'tool_call_started', task_id: 'new-live', task_attempt: 1,
+        invocation_id: 'first', tool: 'read_file', ts: ts(4) } });
+    assert.match(rowTitle(toolRow(r, 'new-live')), /(?<!≥)1 tool call\b/);
+    assert.match(cardMeta(r, 'new-live'), /(?<!≥)1 tool call\b/);
+});
+
 // An aggregate-only row the owner opened stays the same open, focused row when the Project comes back before its read
 // lands and a retry clears the estimate meanwhile: it says it is loading until the read speaks (R3 item 2).
 for (const order of ['retry first', 'history first', 'return twice']) test(`an opened aggregate-only row survives a return: ${order}`, async (t) => {
@@ -3127,6 +3195,7 @@ for (const order of ['retry first', 'history first', 'return twice']) test(`an o
     const log = data => r.rawWs.emit('log', { type: 'log', chat_id: 2, data: { task_id: 'agg', ts: ts(2), ...data } });
     log({ type: 'task_started', task_attempt: 1 });
     log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 3, tool_call_counts: { read_file: 3 } });
+    if (order === 'return twice') log({ type: 'llm_round_error', task_attempt: 1, error: 'temporary provider error' });
     const row = toolRow(r), timeline = walkCard(r.messages, 'agg').querySelector('[data-live-timeline]');
     assert.match(rowTitle(row), /(?<!≥)3 tool calls/);
     const toggle = row.querySelector('[data-live-line-toggle]');
@@ -3148,9 +3217,16 @@ for (const order of ['retry first', 'history first', 'return twice']) test(`an o
     if (!historyFirst) {
         assert.match(rowTitle(row), /Tool calls/, 'it says the saved history is loading');
         if (order === 'return twice') {
+            const notes = walkCard(r.messages, 'agg').querySelector('[data-live-count]');
+            assert.equal(notes.textContent, '2 notes');
             r.instance.leave(); r.ws.pause(); await quiet();
             release(); await quiet();
-            r.instance.stay(); r.ws.resume();
+            assert.deepEqual(kept(), [true, 'true', true], 'cancelling the first read does not paint or focus the room away');
+            assert.equal(notes.textContent, '2 notes', 'the Notes tally stays with its retained DOM');
+            r.instance.stay();
+            assert.equal(toolRow(r), undefined, 'stay paints the owed removal before the next read');
+            assert.deepEqual([notes.hidden, notes.textContent], [true, '']);
+            r.ws.resume();
             await until(() => /2 tool calls/.test(rowTitle(toolRow(r))));
             assert.equal(toolRow(r).querySelector('[data-live-line-toggle]').getAttribute('aria-expanded'), 'true');
             return;

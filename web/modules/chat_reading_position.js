@@ -57,7 +57,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // returning: the claim of a ↓ still waiting for the present to be read (drawn busy on ↓).
     let approximate = false, dragging = '', claimed = null, scrolls = 0, arriving = null, returning = null, relayout = false;
     // owedShift: what the owner took back while that animation still moves the feed, drawn, not written (settle, pay).
-    let owedShift = 0, owedBy = '', owedDir = 0;
+    let owedShift = 0, owedBy = '', owedDir = 0, owedLimit = null;
     // The last press on the feed itself, its scrollbar or its background, until a newer gesture or navigation: where the
     // feed stood (`at`, moved along by the owner's own writes, `carry`) and whether the reader followed the newest message
     // (`follow`). Only a press that has since moved the feed (`dragged`) decides, about the place and about following; one
@@ -1002,6 +1002,11 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 } finally { mutationDepth--; reply = null; }
             }
             catchUp();
+            // The native last step may be laid out before its scroll event. Test that step against the old end now,
+            // before the write moves it. Only a confirmed feed gesture, still in its geometry, can lend that edge.
+            if (!sticking && owedDir > 0 && owedLimit > 0 && !relayout && focusFrom === null
+                    && settledBox === feedBox() && owedLimit === end() && spent() && !pulled()
+                    && reached() > Math.max(edge, state.top, tookBack ?? 0) + 1) state.stick = true;
             // A follower held (a finger, a press, an animation on its way) has the passage kept as any reader's, and the
             // end once that lets go (keepEdge); Send and ↓ (`forceFollow`) go to the end at once.
             const staying = forceFollow || (sticking && !leftEnd()), follow = forceFollow || (staying && !holding());
@@ -1097,7 +1102,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (!keepOwed && scrollQueued) readFrame();
             catchUp();
             const busy = state.returning;
-            generation++; scheduled = false; intent = null; dragging = ''; grip = null;
+            generation++; scheduled = false; intent = null; dragging = ''; grip = null; owedLimit = null;
             // A navigation writes from the place shown: what is drawn is written first. A gesture going on keeps it drawn.
             if (!keepOwed) pay();
             const notify = approximate;
@@ -1128,6 +1133,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // `dragging === 'held'` (the outer feed scrollbar).
             let touchY = null, pressed = null, latched = null, wheelAt = -Infinity, boxScrolled = null, gestures = 0, held = null;
             let touchStart = null, axis = null;  // where the touch began, and its axis once decided
+            let forwardTouch = null;  // the frame that confirmed a downward feed swipe still following its end
             // A gesture toward newer begun at the live edge, its frame still due (`${generation} ${box}`): the next one,
             // nothing else between them, begins there too while it begins no farther back than that one stood (`edge`).
             let standing = '';
@@ -1239,6 +1245,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 // place (or the gesture's own end below), not that claimed intent, can follow after supersession.
                 const follow = state.stick && !state.returning && !opening
                     && (claimed !== generation || state.nearBottom(1));
+                const unplaced = intent || state.returning || opening || (claimed === generation && !state.nearBottom(1));
                 const absorb = box => {
                     state.stick = follow && direction > 0 && state.nearBottom();
                     // The outer feed may never send a scroll. Hand off to this scroller's edge once,
@@ -1306,7 +1313,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     // later scrolls decide until the feed rests.
                     if (owes(event.type, direction)) {
                         if (dragging !== 'owed') { dragging = 'owed'; owedBy = by; owedDir = direction; }
+                        if (direction > 0 && !unplaced && feedBox() === settledBox) owedLimit = end();
                     } else if (dragging === 'owed') dragging = '';
+                    if (by === 'touchmove' && direction > 0 && !unplaced && state.stick) forwardTouch = { token, own };
                     state.top = reached();
                     navigate(direction);
                     // Following begun here, at the end with no scroll to read, hears the rows from this frame on.
@@ -1364,12 +1373,21 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             };
             const endTouch = event => {
                 if (!touching || event.touches?.length > 0) return;
+                // At the live edge the swipe may not have owed any scroll when its frame ran. A reply can then move
+                // that edge under the finger, and the lift precede reading its last step. Let the normal glide settle it.
+                if (event.type === 'touchend' && !dragging && axis === 'y' && latched === false && edgeOwed && sticking
+                        && forwardTouch?.token === generation && forwardTouch.own === gestures && settledBox === feedBox()
+                        && !pulled() && reached() >= Math.max(edge, state.top) - 1) {
+                    dragging = 'owed'; owedBy = 'touchmove'; owedDir = 1;
+                }
+                forwardTouch = null;
                 touching = false; forgetTargets(); stir();
             };
             // A finger begins a motion as it touches, whichever way it then goes (a sideways or a short one is no
             // drag read here, yet the engine may draw the feed past its end under it): the band it draws is that
             // motion's, through its lift and spring (pulled).
             const presence = event => {
+                forwardTouch = null;
                 touching = true; stir(); grasp();
                 const target = event.target;
                 if (target === doc || !target?.addEventListener || touchTargets.has(target)) return;

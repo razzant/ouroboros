@@ -1288,7 +1288,8 @@ test('a recycled card counts no invocation from the cycle before it', () => {
         ['0 tool calls', null, null]);
     selectCardAttempt(record, 1, 1);
     const view = noteToolHostMetrics(record, { calls: 1, readOrder: 1, evidence: { coverage: { gaps: ['new_cycle_gap'] } } });
-    assert.equal(view.headline, '1 tool call', 'a new one-based work does not inherit a retry');
+    assert.equal(Boolean(record.toolsRetried), false, 'a new one-based work does not inherit a retry');
+    assert.equal(view.headline, '≥1 tool call', 'only the new cycle’s failed read qualifies its count');
     assert.deepEqual(record.toolFold.coverage.gaps, ['new_cycle_gap'], 'new coverage is not fenced by the previous cycle');
 });
 
@@ -1365,15 +1366,14 @@ const exactly = n => new RegExp(`(^|[^≥])${n} tool calls`);
 // The words of the card's rows as drawn now (a `timelineText` fixture), and of the folded tool row among them.
 const lineTitles = f => f.rows().map(node => node.querySelector('.chat-live-line-title')?.textContent || '');
 const foldedTitle = f => lineTitles(f).find(words => /tool call/.test(words)) || '';
-test('cold attempt one of a direct or Presence turn says a minimum from bounded history', async () => {
+test('a cold card shows a minimum when the bounded journal may outrun the running total', async () => {
     for (const lane of [{ _is_direct_chat: true }, { _is_direct_chat: true, source: 'presence' }, {}]) {
         const f = fixture([toolCarrier({ observations: allCalls.slice(0, 2), coverage: { ...wholeRead, live_size: 20 } },
             { ...lane, task_attempt: 1, tool_calls: 3 })], undefined, 1, { timelineText: true });
         try {
             await f.instance.refreshHistory({ revision: 1 });
-            const count = lane._is_direct_chat ? /≥3 tool calls/ : exactly(3);
-            assert.match(f.meta(), count);
-            assert.match(foldedTitle(f), count);
+            assert.match(f.meta(), /≥3 tool calls/);
+            assert.match(foldedTitle(f), /≥3 tool calls/);
             assert.equal(f.card().querySelector('[data-cancel-run]'), null, 'count evidence does not authorize a Stop');
         } finally { f.close(); }
     }
