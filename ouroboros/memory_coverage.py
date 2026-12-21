@@ -343,8 +343,9 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     """Covers over exactly ``kept`` (``(address, row, pos)``, in its selector's order, which the rows keep) and the
     named notes (with their tasks): the rows, their bounds and stream span (``reader_ends``, which reads coordinates
     under ``root`` for a selector of ``STREAM_ORDER``), tasks and times; a conversation's room map keeps only what
-    is kept. ``copies`` (digest -> stream position, ``copy_hints``) names the copy kept of a row the selection
-    (``selected``) held more than once or no row address reads back; ``memory_members`` reads that copy, no other."""
+    is kept. ``copies`` (``copy_hints``) pins selected occurrences that a reader cannot infer safely; see
+    ``task_opening_pins`` for a binding that may change. ``memory_members`` reads that copy, no other."""
+    from ouroboros import chat_chain
     from ouroboros.chronicle_store import source_time_span
 
     shas = [entry[0]["row_sha256"] for entry in kept]
@@ -357,8 +358,13 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
                                            *(task for task in note_tasks if task)]))}
     if kept:  # a notes-only page keeps the stream and time spans its notes were named with
         out.update(ts_span=source_time_span(e[1].get("ts") for e in kept), stream_span=span)
-    if kept and root is not None and (named := copy_hints(root, kept, copied)):
-        out["copies"] = named
+    if kept and root is not None:
+        memo: Dict[str, dict] = {}
+        first_copies = chat_chain.first_copies(root, kept, memo)
+        if covers.get("mode") == "tasks":
+            copied |= task_opening_pins(kept, memo["slots"])
+        if named := copy_hints(kept, copied, first_copies):
+            out["copies"] = named
     if isinstance(covers.get("rooms"), dict):
         held = set(shas)
         out["rooms"] = {room: [ref for ref in refs if ref in held or ref in notes]
@@ -367,14 +373,16 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     return out
 
 
-def copy_hints(root: Any, kept: Iterable[RowEntry], copied: Iterable[str], first: Optional[set] = None
-               ) -> Dict[str, int]:
-    """``{digest: stream position}`` of the kept copies a row address cannot name alone: a row the selection held
-    more than once (``copied``) or a copy no row address reads back (``first``, else read: ``chat_chain.first_copies``).
-    Every other kept row is its row address's own copy, so a record names it by digest alone."""
+def task_opening_pins(kept: Iterable[RowEntry], filed: Mapping[Any, Any]) -> set[str]:
+    """An inbound task source can admit another copy when its Project bindings change. Pin a contested slot
+    even if the room holds just its first copy today. ``filed`` is the existing batched first-copy probe."""
     from ouroboros import chat_chain
 
-    kept, copied = list(kept), set(copied)
-    first = chat_chain.first_copies(root, kept) if first is None else first
-    return {entry[0]["row_sha256"]: int(entry[2]) for entry in kept
-            if entry[0]["row_sha256"] in copied or entry[2] not in first}
+    return {address["row_sha256"] for address, row, _pos in kept
+            if row.get("direction") == "in" and len(filed.get(chat_chain.row_slot(row), ())) > 1}
+
+
+def copy_hints(kept: Iterable[RowEntry], copied: set, first: set) -> Dict[str, int]:
+    """Pin the position of every kept member named in ``copied`` or not read back by its row address (``first``)."""
+    return {address["row_sha256"]: int(pos) for address, _row, pos in kept
+            if address["row_sha256"] in copied or pos not in first}

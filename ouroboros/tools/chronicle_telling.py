@@ -154,9 +154,8 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
     none (through a telling under it, that one's own), and a record of the import's pseudo-room, whose provenance
     is unknown (a mixed era, a flat summary, a part over them). ``ts_span`` and ``stream_span``: of the rows it takes;
     ``rooms``: each room's first and last taken row by physical coordinate (``bounded``, ordered so), the bounds its
-    rows are read back within, as a reader names them (``chat_chain.reader_address``), and ``copies``, the copy taken
-    of a row the selection held more than once (``copied``) or no row address reads back (``first``;
-    ``memory_coverage.copy_hints``)."""
+    rows are read back within, as a reader names them (``chat_chain.reader_address``), and ``copies``, exact positions
+    for repeated, contested or non-first members (``memory_coverage.copy_hints``)."""
     from ouroboros import memory_inventory
     from ouroboros.chronicle_store import source_time_span
     from ouroboros.memory_view_conversations import conversation_of
@@ -196,7 +195,7 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
                 "stream_span": [min(entry[2] for entry in entries), max(entry[2] for entry in entries)],
                 "rooms": {room: {"from": chat_chain.reader_address(held[0], first),
                                  "to": chat_chain.reader_address(held[-1], first),
-                                 **({"copies": hints} if (hints := coverage.copy_hints(root, held, copied, first)) else {})}
+                                 **({"copies": hints} if (hints := coverage.copy_hints(held, copied, first)) else {})}
                           for room, held in bounded.items()}} if entries else {})}
 
 
@@ -204,12 +203,14 @@ def _pinned(selectors: List[Dict[str, Any]], taken: List[Tuple[str, Entry]], fil
             mixed_rooms: bool) -> set:
     """Name a selected copy whose historical scope, open membership or task binding might be lost. Reuse
     ``first_copies``' slots: an extra row in a slot can be a rival copy or another text at the same time."""
+    task = any(selector.get("task_ids") is not None for selector in selectors)
+    pinned = coverage.task_opening_pins((entry for _, entry in taken), filed) if task else set()
     wide = mixed_rooms or any(selector.get("to") and not selector.get("from") for selector in selectors)
-    if len(selectors) < 2 or not wide and all(selector.get("task_ids") is None for selector in selectors):
-        return set()
+    if len(selectors) < 2 or not (wide or task):
+        return pinned
     here = Counter((room, chat_chain.row_slot(row)) for room, (_address, row, _pos) in taken)
-    return {address["row_sha256"] for room, (address, row, _pos) in taken
-            if len(filed.get(slot := chat_chain.row_slot(row), ())) > here[room, slot]}
+    return pinned | {address["row_sha256"] for room, (address, row, _pos) in taken
+                     if len(filed.get(slot := chat_chain.row_slot(row), ())) > here[room, slot]}
 
 
 def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:

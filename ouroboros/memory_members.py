@@ -725,7 +725,7 @@ def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals:
         if own and task_holds and not maybe_open:
             return sure if not possible or possible == {take[2]} else None
         if maybe_open or (task_holds is None if own else conversation or not room_taken):
-            possible.update(entry[2] for entry in (inside if sure is None else (take,)))
+            possible.update(entry[2] for entry in (inside if sure is None or task_holds is None else (take,)))
         room_taken = room_taken or not (own or conversation or maybe_open) and task_holds is True and sure is not None
         deferred.append(sure)
     return deferred[0] if deferred and len(possible) <= 1 else None

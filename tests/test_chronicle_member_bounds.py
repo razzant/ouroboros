@@ -756,6 +756,50 @@ def test_task_moved_after_telling_does_not_change_another_tasks_copy(copied_room
     assert journal.log_path.read_bytes() == before
 
 
+@pytest.mark.parametrize('kind', ['page', 'telling'])
+@pytest.mark.parametrize('legacy', [True, False], ids=['retained', 'pinned'])
+def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, monkeypatch, kind, legacy):
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    _dialogue.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, 'source-members', name='Saved source members')
+    room = str(project['chat_id'])
+    work = {'chat_id': int(room), 'direction': 'out', 'task_id': _WORK, 'root_task_id': _WORK}
+    start, middle, end = (_row(minute, text, **work) for minute, text in (
+        (1, 'Start of the task.'), (3, 'Middle of the task.'), (4, 'End of the task.')))
+    opening = _row(2, 'One opening, two identical copies.', direction='in', task_id='other01')
+    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, [opening], [middle, dict(opening), end])
+    ref, text = owner_row_source(opening)
+    bind_task_to_project(tmp_path, _WORK, project['id'], origin={'ref': ref, 'text': text, 'snapshot': {'projectable': True}})
+    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 4]
+    writer = _context(tmp_path, room=room)
+    assert _follow(writer, room, _address(start), _address(end)) == list(map(_address, (start, opening, middle, end)))
+    selector = {'task_ids': [_WORK]}
+    args = {'covers': selector} if kind == 'page' else {'over': [dict(selector, room_id=room)]}
+    with monkeypatch.context() as retained:
+        if legacy:
+            retained.setattr(memory_coverage, 'copy_hints', lambda *_args, **_kwargs: {})
+        node = _write(writer, kind, room_id=room, **args)['node_id']
+    record = journal.get(node)
+    stored = record['covers'] if kind == 'page' else record['over']['scope']['rooms'][room]
+    original = {0, 1, 3, 4}
+    bind_task_to_project(tmp_path, 'other01', project['id'], origin={'absent': 'post_hoc_unresolved'})
+    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 2, 4]
+    before = journal.log_path.read_bytes()
+    reader = _context(tmp_path, task='reader03', room=room)
+    listing = _memory_read(reader, node_id=node, members=True)
+    for printed in _CALL.findall(listing):
+        match = _ROW_ARGS.fullmatch(printed)
+        assert match and match[1] == room, listing
+        _follow(reader, *match.groups())
+    read = memory_reading.record_of(reader)['rooms'][room]['read']
+    assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == (original - {3} if legacy else original), listing
+    assert ('4 recorded, 3 found, 1 missing' if legacy else '4 recorded, 4 found, 0 missing') in listing, listing
+    assert stored.get('copies', {}) == ({} if legacy else {chat_chain.source_row_id(opening): 3})
+    assert journal.log_path.read_bytes() == before
+
+
 def test_a_retained_task_telling_can_fall_back_to_rows_below_the_frontier(copied_room, tmp_path, monkeypatch):
     journal, (delayed, early, closing), _ = copied_room
     assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 5}}).ok
