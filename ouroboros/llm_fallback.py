@@ -1,12 +1,9 @@
 """The recovery ladder: what a failed or poisoned send is retried as.
 
-A provider failure arrives as an exception or as an HTTP 200 whose body carries
-the error instead. Either way the question is the same and is answered here, in
-one ordered ladder: re-ask a router whose final verdict is its own without
-fallbacks, drop a rejected cache parameter, drop or re-floor a rejected optional
-parameter, strip replayed reasoning and unpin the endpoint, or reroute the same
-model to a healthy sibling. The two drivers (sync and async) are the only
-callers that decide how far down the ladder a call walks.
+Both drivers (sync and async) own the retry order for exceptions and HTTP 200
+body errors: router re-ask, cache and optional parameter repair, reasoning
+and endpoint unpinning, same-model rerouting. A rejected tool batch is a
+terminal reply, never a request-shape refusal.
 """
 
 
@@ -137,17 +134,19 @@ def _check_received_error(client, response, request, target, candidate, *, accou
     """Adapt a returned body error to the same physical failure as an SDK exception. Only an uncontradicted refusal
     proves no work. A contradicted one stays a failure on a chat send; a search leg (``account_received``) keeps it
     as the reply it received, so its own attempt row and its one usage event carry what that reply reported."""
-    if request.provider == "zai" and not candidate.get("stream"):  # JSON twin of ChatAccumulator.result
-        choice = _first_chat_choice(body) if isinstance(body := _plain(response), dict) else {}
+    tier = request.submitted_processing_mode in {"priority", "flex", "fast", "ultrafast"}
+    zai_json = request.provider == "zai" and not candidate.get("stream")
+    body = _plain(response) if tier or zai_json else None
+    if zai_json and isinstance(body, dict):
+        choice = _first_chat_choice(body)
         message, finish = choice.get("message"), str(choice.get("finish_reason") or "").strip().lower()
         if finish in ZAI_INTERRUPTED_FINISHES and isinstance(message, dict) and (
                 message.get("tool_calls") or message.get("function_call")):
-            raise body_refusal(response, {"message": f"Interrupted tool batch ({finish})", "status_code": 200})
-    if request.submitted_processing_mode not in {"priority", "flex", "fast", "ultrafast"}:
-        return
-    body = _plain(response)
-    native = client._provider_body_error(body)
-    if native:
+            error = RuntimeError(f"Interrupted tool batch ({finish})")
+            error.status_code, error.response, error.response_body_error = 200, response, True
+            error.body, error.adapter_typed_body, error.stream_rejected = {"message": str(error)}, True, True
+            raise error  # Only the private evidence and billing reader opens the completion.
+    if tier and (native := client._provider_body_error(body)):
         error = RuntimeError(str(native.get("message") or "Provider refused the submitted processing tier"))
         error.status_code, error.body = native.get("status_code", native.get("code")), body
         error.response, error.response_body_error = response, True

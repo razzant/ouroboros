@@ -242,8 +242,8 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
     def send(**kwargs):
         sent.append(kwargs)
         if not streamed:
-            data = completion(usage=usage, choices=[{'index': 0, 'finish_reason': finish,
-                                        'message': {'role': 'assistant', 'tool_calls': calls}}])
+            message = {'role': 'assistant', 'content': 'private placeholder words', 'tool_calls': calls}
+            data = completion(usage=usage, choices=[{'index': 0, 'finish_reason': finish, 'message': message}])
             return SimpleNamespace(model_dump=lambda: data)
         first = {**calls[0], 'index': 0, 'function': {'name': 'capture', 'arguments': '{"value":'}}
         return WireResponse(sse(
@@ -276,6 +276,15 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
         assert failure['stream_rejected'] is streamed
         assert failure['stage'] == ('raised_exception' if streamed else 'response_body_error')
         assert failure['evidence_ref'] and caught.value.physical_attempt_capture.state == 'settled'
+        if not streamed:
+            from ouroboros.loop_llm_call import _exception_provider_message
+            from ouroboros.observability import read_blob_ref
+
+            assert failure['words'] == _exception_provider_message(caught.value) == str(caught.value)
+            assert 'private' not in failure['words']
+            retained = read_blob_ref(isolated, failure['evidence_ref'])['body']
+            assert retained['choices'][0]['message']['content'] == 'private placeholder words'
+            assert retained['choices'][0]['message']['tool_calls'] == calls
 
 
 class TestSingleProviderIndependence:
