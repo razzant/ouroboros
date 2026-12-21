@@ -31,4 +31,4 @@ def test_the_supervisor_records_the_fact_only_after_it_is_ready():
 
     source = inspect.getsource(server._run_supervisor)
     ready, note = source.index("_supervisor_ready.set()"), source.index("note_supervisor_ready()")
-    assert ready < note < source.index("offset = 0")
+    assert ready < note < source.index("offset = [0]")  # the loop's first line: its bridge cursor

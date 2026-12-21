@@ -1777,6 +1777,7 @@ def test_a_signal_killed_presence_carrier_settles_its_host_waiter_and_reads_as_a
     assert [frame["task_id"] for frame in done] == [turn_id] and turn_id not in W.RUNNING
     events._handle_task_done(done[0], SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=W.RUNNING, WORKERS={},
                                                       append_jsonl=append_jsonl,
+                                                      bridge=SimpleNamespace(push_log=lambda _frame: None),
                                                       persist_queue_snapshot=lambda reason="": None))
     with pytest.raises(PresenceTurnInterrupted):
         waiter.result.result(timeout=1)

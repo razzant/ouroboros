@@ -235,7 +235,7 @@ def _record_quiz_answer_history(
 
 def _answer_surface(drive_root: pathlib.Path, body: Dict[str, Any], source: str) -> Optional[Dict[str, str]]:
     """The Telegram bot and chat an answer came from, as the bundled bridge relays it (``surface``); its late answer's
-    turn replies there (``chat_references.late_answer_surface``). None from any other source or shape."""
+    turn replies there (``owner_quiz.late_telegram_surface``). None from any other source or shape."""
     from ouroboros.chat_references import TELEGRAM_SOURCE, bundled_bridge
 
     surface = body.get("surface")

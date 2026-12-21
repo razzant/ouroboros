@@ -218,6 +218,7 @@ def _deliver_held(scene):
 def test_an_evolution_cleanup_row_is_owed_while_the_bindings_cannot_be_read(cycle):
     """evolution_cleanup.py:345. The cleanup's fact still reaches the task result and the campaign transaction."""
     from ouroboros.projects_registry import bind_task_to_project, project_chat_for_task
+    from supervisor import terminal_delivery as td
     from tests.test_evolution_cleanup_placement import live_rooms
 
     bind_task_to_project(cycle.data, cleanup_scene.TASK, "evolution-room", origin={"absent": "system"})
@@ -234,7 +235,8 @@ def test_an_evolution_cleanup_row_is_owed_while_the_bindings_cannot_be_read(cycl
 
     heal_bindings(cycle.data)
     replay = cycle.end()  # the same transaction's duplicate terminal
-    cycle.deliver()
+    cycle.deliver()  # its copy waits behind the first send the refusal still holds for this exact row
+    td.replay_pending_deliveries(cycle.data, event_queue=cycle.bus)  # the delivery duty resumes that held send
     assert replay["replay"] is True and live_rooms(cycle) == [room]
     [row] = cleanup_scene.rows(cycle, room)
     assert oids[0] in row["text"] and cleanup_scene.rows(cycle) == []

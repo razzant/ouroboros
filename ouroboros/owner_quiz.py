@@ -919,13 +919,15 @@ def reconcile_terminal(drive_root: Any, task_id: str) -> List[str]:
     return expired
 
 
-def quiz_states(drive_root: Any, task_id: str) -> Dict[str, Dict[str, Any]]:
-    """Read-only view of the projection for history replay merge."""
+def quiz_states(drive_root: Any, task_id: str, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
+    """Read the projection; an unreadable record raises in strict mode."""
     try:
         from ouroboros.task_store import read_document
 
         raw = read_document(drive_root, str(task_id))
     except Exception:
+        if strict:
+            raise
         return {}
     quizzes = raw.get("owner_quiz") if isinstance(raw, dict) else None
     if not isinstance(quizzes, dict):
@@ -1092,18 +1094,26 @@ def secret_facts(*views: Any) -> Dict[str, Dict[str, Any]]:
             for key in SECRET_FIELDS if isinstance(view.get(key), dict)}
 
 
-def resolved_late_quiz(drive_root: Any, ref: dict) -> dict:
+def resolved_late_quiz(drive_root: Any, ref: dict, *, strict: bool = False) -> dict:
     """The accepted answer carried by this message, or its canonical quiz before snapshots were stored."""
     if snapshot := ref.get("answer_snapshot"):
         return snapshot["quiz"]
     if drive_root:
         try:
-            block = quiz_states(drive_root, ref["task_id"]).get(ref["quiz_id"]) or {}
-        except (OSError, ValueError, RuntimeError):
+            block = quiz_states(drive_root, ref["task_id"], strict=strict).get(ref["quiz_id"]) or {}
+        except (OSError, ValueError, TypeError, RuntimeError):
+            if strict:
+                raise
             return {}
         if block.get("state") == STATE_ANSWERED:
             return block
     return {}
+
+
+def late_telegram_surface(drive_root: Any, late: Any, *, strict: bool = False) -> dict:
+    """The accepted late answer's bot and chat, if recorded, without a message anchor."""
+    ref = late_answer_ref(late)
+    return accepted_telegram_surface(resolved_late_quiz(drive_root, ref, strict=strict)) if ref else {}
 
 
 def late_answer_model_text(drive_root: Any, late_answer: Any, owner_text: str) -> str:

@@ -136,6 +136,7 @@ def test_a_root_ending_under_its_pause_keeps_fence_and_latch_through_the_real_ta
     slot = SimpleNamespace(busy_task_id="root-1", reaping=False)
     workers.WORKERS[0] = slot
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, WORKERS=workers.WORKERS, append_jsonl=append_jsonl, RUNNING=workers.RUNNING,
+                          bridge=SimpleNamespace(push_log=lambda _frame: None),
                           persist_queue_snapshot=queue.persist_queue_snapshot)
     write_task_result(tmp_path, "root-1", "completed", result="answer")
     events._handle_task_done({"task_id": "root-1", "status": "completed", "worker_id": 0, "_files_prepared_attempt": 1}, ctx)
@@ -175,6 +176,7 @@ def test_a_member_ending_beside_a_running_root_is_looked_at_though_the_tree_was_
     write_task_result(tmp_path, "child-run", "failed", result="the provider went away")
     workers.WORKERS[1] = SimpleNamespace(busy_task_id="child-run", reaping=False)
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, WORKERS=workers.WORKERS, append_jsonl=append_jsonl, RUNNING=workers.RUNNING,
+                          bridge=SimpleNamespace(push_log=lambda _frame: None),
                           persist_queue_snapshot=queue.persist_queue_snapshot, send_with_budget=lambda *_a, **_k: None)
     events._handle_task_done({"task_id": "child-run", "status": "failed", "worker_id": 1, "_files_prepared_attempt": 1}, ctx)
     assert _tick(queue) == [] and engine.cancels == ["run-leaf"]
@@ -799,6 +801,7 @@ def test_the_owners_stop_outranks_a_pause_only_an_unbound_start_holds(tmp_path, 
     assert row["terminal_time"]["source"] == "supervisor_cancel" and row["terminal_time"]["occurred_at"]
     # The real consumer of the task_done that terminal published: its census meets the recorded Stop.
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, WORKERS=workers.WORKERS, append_jsonl=append_jsonl, RUNNING=workers.RUNNING,
+                          bridge=SimpleNamespace(push_log=lambda _frame: None),
                           persist_queue_snapshot=queue.persist_queue_snapshot)
     events._handle_task_done({"task_id": "root-1", "status": "cancelled", "root_task_id": "root-1"}, ctx)
     assert _fence(tmp_path)["state"] == "released" and "root-1" not in queue.BUDGET_ROOT_FENCES

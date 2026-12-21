@@ -105,6 +105,7 @@ def test_a_carried_turns_completion_settles_without_the_terminal_file_detour(tmp
     slot = SimpleNamespace(busy_task_id="turn-c", reaping=False)
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, WORKERS={3: slot}, append_jsonl=append_jsonl,
                           RUNNING={"turn-c": {"task": task, "worker_id": 3, "attempt": 1, "lane": LANE_CONVERSATION}},
+                          bridge=SimpleNamespace(push_log=lambda _frame: None),
                           persist_queue_snapshot=lambda reason="": None)
     events._handle_task_done({"task_id": "turn-c", "status": "completed", "worker_id": 3, "_is_direct_chat": True}, ctx)
     assert detours == [] and "turn-c" not in ctx.RUNNING and slot.busy_task_id is None
