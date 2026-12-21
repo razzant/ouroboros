@@ -3253,13 +3253,15 @@ on by default like `ui_design`.
 `unix_computer_use`, `windows_computer_use` and `ui_look` are bundled extensions; `ui_look` adds one
 read-only tool that runs `ui_design`'s live stand, so `ui_design` stays an instruction that delegated
 sessions keep in their index.
-`desktop_agents` (default on) lists Claude Code, Codex, Cursor and Antigravity chats and sends signed letters
-without screen control. Codex queues only with `delivery: next_turn`; `current_turn_only` refuses. Cursor Send Now
-can interrupt and declares a separate write. Possible Codex entries hold their thread; queueing, take and sole-input
-reply differ (`SKILL.md`). Replies use the tool or `/late_result`, else a `peer-reply:<ref>` pointer in the room.
-First use may add a Cursor or Antigravity config entry with backup and one notice (only the settings notice goes
-to Main if no local room). Off leaves it inert; uninstall and Reset await removal (`desktop_agent_connect` or
-manual). `contracts/skill_payload_policy.py::SKILL_OUTSIDE_SETTINGS` owns the file list.
+`desktop_agents` (on by default) sends signed letters to Claude Code, Codex, Cursor and Antigravity
+without screen control. `now` targets ongoing work or starts an idle chat except in Codex,
+where it needs a running turn registered by a user-approved receiver. Cursor interruption names
+the turn as a write. Only explicit `next_turn` uses the Codex queue or Cursor hook. Late handoff
+facts go to the sending room.
+Never retry uncertainty or forward a shared answer. Tool or `/late_result` returns replies,
+else a room pointer. First use can connect Antigravity or deferred Cursor without a socket
+(backup and notice). Off leaves these entries inert; uninstall and Reset await disconnection.
+See `SKILL_OUTSIDE_SETTINGS` in `contracts/skill_payload_policy.py`.
 
 Non-declared delegated sessions receive an index of enabled, accepted or reviewed
 instruction skills from every installed bucket: bounded descriptions, triggers and
