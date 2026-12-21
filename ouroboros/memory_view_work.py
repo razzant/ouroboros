@@ -80,6 +80,7 @@ class Readers:
         arrivals = {room: [entry for entry in entries if entry[1].get("direction") == "in"]
                     for room, entries in (sealed or {}).items()}  # what of a room's sealed rows its events bound
         named = [*by_room.items(), *arrivals.items()]
+        self._root = root
         self.unheld = set()  # positions whose row address reads back a copy this capture does not hold
         rows = [entry for _room, entries in named for entry in entries]
         if rows and (memory_inventory._active_frontier(store) or {}).get("pos"):  # the projection's own frontier
@@ -155,6 +156,20 @@ class Readers:
 
         room = str(room)
         return lambda entry: "" if (entry[2], room) in self.dropped else reader_address(entry, self.first)
+
+    def retained_names(self, picked):
+        """Names for selected quiet or sealed sources not already in the room's open rows. Reuse the capture's slot
+        memo and prove admission in the selected room; an absent key means no reader for that copy."""
+        from ouroboros import chat_chain, memory_inventory
+        from ouroboros.chronicle_store import capture_memo
+        from ouroboros.tools.chronicle_coverage import _held_copies
+
+        if not picked:
+            return {}
+        root = self._root
+        first = chat_chain.first_copies(root, (item[:3] for item in picked), capture_memo(root, "first_copies", dict))
+        held = _held_copies(root, picked, memory_inventory.membership_facts(root), first)[0]
+        return {item[2:]: chat_chain.reader_address(item[:3], first) for item in held}
 
     def newest(self, room, entries):
         """How ``room``'s reader names the newest of ``entries`` it holds, "" when it holds none."""
@@ -347,27 +362,36 @@ def gists(by_room, format_address, *other_sources, readers=None):
     gist its finishing attempt staged (``wake_summary_own``), never a Main mirror's (a later copy proves nothing)."""
     from ouroboros.memory_view import TERMINAL_SUMMARY_KINDS
 
-    found, proofs = {}, {}
+    selected, proofs, opened = {}, {}, set()
     for source in (by_room, *other_sources):
         for room, entries in source.items():
-            name = readers.of(room) if readers is not None and source is by_room else None
-            for entry in entries:
-                address, meta, pos = entry
+            for address, meta, pos in entries:
                 task, attempt = str(meta.get("task_id") or ""), meta.get("finish_attempt")
                 if not (task and meta.get("wake_summary")):
                     continue
+                if readers is not None and source is by_room:
+                    opened.add((pos, str(room)))
                 if (meta.get("wake_summary_own") is True and type(attempt) is int and meta.get("type") == "task_summary"
                         and meta.get("summary_kind") in TERMINAL_SUMMARY_KINDS):
                     proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
-                prior = found.get(task, {})
-                # Quiet and sealed projections can repeat the same occurrence without its room reader.
-                if name is None and pos == prior.get("pos") and room == prior["room_id"] and "reader" in prior:
-                    continue
-                if pos >= prior.get("pos", -1):
-                    found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
-                                   "room_id": room, "address": format_address(address), "pos": pos,
-                                   **(reader_field(entry, name) if name is not None else {})}
+                if task not in selected or pos >= selected[task][2]:
+                    selected[task] = (address, meta, pos, room)
                     proofs["told", task] = attempt
+    # A later projection can repeat the selected row after a different room showed it. Resolve the name only
+    # after choosing the row and room, reusing the open reader of that very occurrence (including its gap).
+    retained = readers.retained_names([(a, m, p, str(room)) for a, m, p, room in selected.values()
+                                       if (p, str(room)) not in opened]) if readers is not None else {}
+    found = {}
+    for task, (address, meta, pos, room) in selected.items():
+        identity = format_address(address)
+        gist = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
+                "room_id": room, "address": identity, "pos": pos}
+        if readers is not None:
+            slot = (pos, str(room))
+            named = readers.of(room)((address, meta, pos)) if slot in opened else retained.get(slot, "")
+            if named != identity:
+                gist["reader"] = named
+        found[task] = gist
     return found, proofs
 
 

@@ -252,23 +252,51 @@ def test_other_conversation_repeat_reads_its_earlier_occurrence(tmp_path, indexe
         assert 'read_gap' in earlier and 'read' not in earlier, earlier
 
 
-@pytest.mark.parametrize('quiet', [False, True], ids=['plain', 'quiet'])
-def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path, quiet):
+@pytest.mark.parametrize('case', ['plain', 'quiet', 'quiet-across-rooms', 'quiet-sealed'])
+def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path, case):
+    from ouroboros import memory_inventory
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.memory_form_facts import memory_composition
+    from ouroboros.tools.chronicle import page_covers
     from tests._dialogue import import_all
 
-    first = shared.msg('2026-11-29T00:01:00Z', 'Start in Main.')
-    finish = shared.msg('2026-11-29T00:02:00Z', 'Finished.', direction='system', type='task_summary',
-                        task_id='speaker01', status='completed', summary_kind='terminal_root_projection',
-                        wake_summary_own=True, wake_summary='A finished exchange.',
-                        quiet_effective=quiet, wake_silent=quiet)
-    shared.append(tmp_path / 'archive' / shared.ARCHIVE_ONE, first, finish)
-    shared.append(tmp_path / 'archive' / shared.ARCHIVE_TWO, finish)
+    quiet, across = case != 'plain', case == 'quiet-across-rooms'
+    chat = 987655 if across else 1
+    room_id = str(chat)
+    first = shared.msg('2026-11-29T00:01:00Z', 'Start the exchange.', chat_id=chat,
+                       **({'source': 'web', 'kind': 'room_echo'} if across else {}))
+    finish = shared.msg('2026-11-29T00:03:00Z', 'Finished.', chat_id=chat, direction='system', type='task_summary',
+                        task_id='speaker01', root_task_id='speaker01', status='completed',
+                        summary_kind='terminal_root_projection', wake_summary_own=True,
+                        wake_summary='A finished exchange.', quiet_effective=quiet, wake_silent=quiet)
+    before, after = [first], [finish]
+    if across:
+        # Main appears later in the open groups but first among quiet summaries.
+        before.append({**finish, 'chat_id': 1, 'ts': '2026-11-29T00:02:00Z', 'task_id': 'separate01',
+                       'root_task_id': 'separate01', 'wake_summary': ''})
+    if case == 'quiet-sealed':
+        after.append({**finish, 'ts': '2026-11-29T00:04:00Z', 'summary_kind': 'host_task_facts',
+                      'wake_summary': '', 'quiet_effective': False, 'wake_silent': False})
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_ONE, *before, finish)
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_TWO, *after)
     import_all(tmp_path)
-    assert ChronicleStore(tmp_path).ensure_activated()['kind'] == 'activation'
-    earlier, later = [pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, '1')
-                      if address['row_sha256'] == chat_chain.source_row_id(finish)]
+    store = ChronicleStore(tmp_path)
+    assert store.ensure_activated()['kind'] == 'activation'
+    sha = chat_chain.source_row_id(finish)
+    earlier, later = [pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, room_id)
+                      if address['row_sha256'] == sha]
+    address = chat_chain.format_address(chat_chain.row_address(finish))
+    copy = f'copy:{later}#{sha}'
+    if case == 'quiet-sealed':
+        covers = page_covers(tmp_path, room_id, from_addr=copy, to_addr=copy)['covers']
+        assert store.publish_page(room_id=room_id, text='The finish is recorded here.', author=shared.MIND,
+                                  covers=covers).ok
+    open_rows = memory_inventory.open_rows_by_room(tmp_path, quiet=(finishes := {}), gaps={}, sealed={})
+    if across:
+        assert list(open_rows) == [room_id, '1'] and list(finishes) == ['1', room_id]
+    if case == 'quiet-sealed':
+        assert all(a['row_sha256'] != sha for a, _meta, _pos in open_rows['1'])
+        assert [p for a, _meta, p in finishes['1'] if a['row_sha256'] == sha] == [earlier, later]
     snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
                                   replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
     group, room = next((g, r) for g in snap.conversations for r in g['rooms'] if r['room_id'] == '1')
@@ -277,16 +305,17 @@ def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path, quie
     line = next(s for s in mv.render_room(snap, level).splitlines() if '«A finished exchange.»' in s)
     parts = memory_composition(snap, level)['blocks']['room']['parts']
     [source] = [s['gist_source'] for p in parts if p['kind'] == 'conversation_gist'
-                for s in p['sources'] if 'gist_source' in s]
-    address = chat_chain.format_address(chat_chain.row_address(finish))
-    copy = f"copy:{later}#{chat_chain.source_row_id(finish)}"
-    assert _read_positions(tmp_path, address, address) == [earlier]
+                for s in p['sources'] if s.get('gist_source', {}).get('address') == address]
+    expected = {'room_id': room_id, 'from': copy, 'to': copy}
+    assert _positions(tmp_path, {'arguments': {**expected, 'from': address, 'to': address}}) == [earlier]
+    assert (source['room_id'], source['pos']) == (room_id, later), source
     assert _positions(tmp_path, source['read']) == [later], source
-    assert copy in line, line
+    _, args = _read_unit(tmp_path, line)
+    assert args == expected, line
     [description] = [s for _, s in forms.holding_room(snap, level)['largest'] if s.startswith('work gists,')]
     _, args = _read_unit(tmp_path, description)
-    assert args == {'room_id': '1', 'from': copy, 'to': copy}, description
-    assert _read_positions(tmp_path, args['from'], args['to']) == [later]
+    assert args == expected, description
+    assert _positions(tmp_path, {'arguments': args}) == [later]
 
     if not quiet:
         local = replace(_main_snapshot(tmp_path), story=[], conversations=[])
