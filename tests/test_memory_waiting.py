@@ -430,7 +430,7 @@ def test_event_counts_use_the_full_catalogue_offset_and_remain_ordinary(tmp_path
     assert not folded_rooms([group], dict(fitted.addressed))
 
 
-def _overheard_view(root, provider="harbor"):
+def _overheard_view(root, provider="harbor", *, copies=False):
     from ouroboros import chat_chain, dialogue_store as ds
     shared.world(root)
     focus = _event_row("aaa", "focus", 0, "Ann")
@@ -444,6 +444,11 @@ def _overheard_view(root, provider="harbor"):
         ds.append(root, "chat", _event_row(provider, f"topic{i // 2}", 10 + i, "Ann",
             text=f"Topic {i} opening.\n" + f"The details of question {i} stay readable. " * 30))
     ds.append(root, "chat", _event_row(provider, "mine", 16, "Ben", text="A new question for me.\n" + "Detail. " * 200))
+    if copies:
+        a, b = (_event_row(provider, "copies", minute, "Ann", text=f"Copied {letter}.")
+                for minute, letter in ((20, "A"), (21, "B")))
+        for row in (a, b, a):
+            ds.append(root, "chat", {key: value for key, value in row.items() if key != "client_message_id"})
     task = {"id": "root0001", "chat_id": focus["chat_id"]}
     return mv.capture_memory_view(root, task, dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(focus["chat_id"])))
 
@@ -489,6 +494,43 @@ def test_overheard_unread_is_per_conversation_only_in_line_forms(tmp_path, provi
     counts = mf.form_counts(snapshot, mv.FloorLevel((("F6a", tuple(aggregate["F6a"])),)))
     assert counts["window"]["unread count"] == {"lines": 1, "sources": 7}
     assert "unread in rooms without my human's word or my reply" not in counts["host"]
+
+
+@pytest.mark.parametrize("form", ["F6g", "F6a", "F6a-aggregate"])
+def test_overheard_forms_preserve_readable_occurrences(tmp_path, form):
+    from ouroboros import chat_chain
+    from ouroboros.memory_form_facts import memory_composition
+
+    snapshot = _overheard_view(tmp_path, copies=True)
+    group = _event_group(snapshot)
+    snap = dataclasses.replace(snapshot, room=None, story=[], conversations=[group])
+    room = next(r for r in group["rooms"] if any(w["text"] == "Copied B." for w in r["words"]))
+    a0, b1, a2 = sorted(room["words"], key=lambda word: word["pos"])
+    assert a0["address"] == a2["address"] != b1["address"] and a2["reader"].startswith("copy:")
+    choices = (group["key"], "unread") if form.endswith("aggregate") else (group["key"],)
+    level = mv.FloorLevel(((form[:3], choices),))
+    parts = memory_composition(snap, level)["blocks"]["room"]["parts"]
+    sources = [source for part in parts if part["kind"] == "conversation_unread" for source in part["sources"]
+               if source.get("room_id") == room["room_id"]]
+    assert len(sources) == 3, sources
+    assert {source.get("pos") for source in sources} == {word["pos"] for word in (a0, b1, a2)}, sources
+    by_pos = {word["pos"]: word for word in (a0, b1, a2)}
+    for source in sources:
+        word = by_pos[source["pos"]]
+        assert (source["address"], source["id"]) == (word["address"], word["id"])
+        args = source["read"]["arguments"]
+        assert [pos for _a, _row, pos in chat_chain.iter_room_rows(
+            tmp_path, args["room_id"], from_addr=args["from"], to_addr=args["to"]
+        )] == [word["pos"]], source
+    text = mv.render_room(snap, level)
+    if not form.endswith("aggregate"):
+        line = next(line for line in text.splitlines() if "latest by Ann" in line and "Copied A." in line)
+        found = re.search(r"memory_read\(room_id='([^']+)', rows=true, from='([^']+)', to='([^']+)'\)", line)
+        assert found, line
+        actual_room, first, last = found.groups()
+        actual = _memory_read(_ctx(tmp_path, "reader02"), room_id=actual_room, rows=True, **{"from": first, "to": last})
+        assert f"[{a2['reader']}; " in actual and actual_room == room["room_id"], actual
+    assert mv.room_chars(snap, level) == mv.json_chars(text)
 
 
 @pytest.mark.parametrize("prior", ["owner", "forward", "reply", "stranger", "own_account"])

@@ -175,6 +175,38 @@ def _bridged(tmp_path):
                 transport={'kind': 'telegram', 'conversation_id': str(chat), 'bot_id': '123'})
 
 
+@pytest.mark.parametrize('indexed', [False, True], ids=['pending', 'held'])
+def test_f6g_gist_keeps_a_pending_reply_without_inventing_a_reader(tmp_path, indexed):
+    from ouroboros.memory_form_facts import memory_composition
+
+    reply = shared.msg('2026-11-29T00:01:00Z', 'Bridge reply.', task_id='speaker01', **_bridged(tmp_path))
+    ds.append(tmp_path, 'chat', reply, appearances=['room:1'] if indexed else None)
+    ds.append(tmp_path, 'chat', shared.msg('2026-11-29T00:02:00Z', 'Finished.', direction='system',
+              type='task_summary', task_id='speaker01', status='completed', wake_summary='I kept the exchange.',
+              summary_kind='terminal_root_projection', wake_summary_own=True))
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
+    group, room = next((g, r) for g in snap.conversations for r in g['rooms'] if r['room_id'] == '1')
+    snap = replace(snap, story=[], room=None, conversations=[{**group, 'rooms': [room]}])
+    level = mv.FloorLevel((('F6g', (group['key'],)),))
+    word = next(w for w in room['words'] if w['text'] == 'Bridge reply.')
+    address = word['address']
+    line = next(s for s in mv.render_room(snap, level).splitlines() if '«I kept the exchange.»' in s)
+    [description] = [s for _n, s in forms.holding_room(snap, level)['largest'] if s.startswith('work gists,')]
+    parts = memory_composition(snap, level)['blocks']['room']['parts']
+    [source] = [s for p in parts if p['kind'] == 'conversation_gist' for s in p['sources'] if s.get('address') == address]
+    assert source['pos'] == word['pos']
+    if indexed:
+        assert f'[{address}]' in line, line
+        observed, args = _read_unit(tmp_path, description)
+        assert args == {'room_id': '1', 'from': address, 'to': address} and 'Bridge reply.' in observed, description
+        assert _positions(tmp_path, source['read']) == [word['pos']], source
+    else:
+        assert word['reader'] == '' and _unavailable(source, address), source
+        assert address not in line and word['gist']['address'] in line, line
+        assert 'memory_read(' not in description and "no reader in room '1' holds these rows" in description, description
+
+
 def _main_snapshot(tmp_path):
     return mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
                                   replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))

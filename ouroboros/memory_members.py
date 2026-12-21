@@ -1,9 +1,7 @@
 """``memory_read(members=true)``: what stands under a room or a record, by the relations the chronicle records.
 
-Descent through my own tellings. Each relation is named as what it is, and no other is invented: a page
-*seals* rows and notes, a part *folds* members, an account *cites* source versions, a selection *replaces*
-records, a ``legacy`` section *retells* a positional range of its room, a telling *stands over* rows of any rooms
-and over record versions. There is no common parent or containment tree; a room is the place of its records and rows.
+Descent through my tellings by ``RELATIONS`` and the record's ``_under_*`` reader. There is no common parent
+or containment tree; a room is the place of its records and rows.
 
 - **A room** (``room_id``): its acting tellings in publication order (``ChronicleStore.room_records`` and other
   rooms' acting seals via ``page_rows``), each with its home; then its withdrawn and candidate pages and parts,
@@ -46,7 +44,7 @@ from ouroboros.chronicle_import import LEGACY_ROOM_ID, legacy_frontier, row_line
 from ouroboros.chronicle_store import STORY_KINDS, ChronicleStore, capture, draft_signer, source_time_span
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time, row_author
-from ouroboros.memory_coverage import STREAM_ORDER, ProjectChats, _project_chats, copy_admission_may_vary
+from ouroboros.memory_coverage import STREAM_ORDER, ProjectChats, _project_chats, copy_admission_may_vary, retained_copy_positions
 from ouroboros.store import StoreError
 from ouroboros.text_sentences import first_sentence
 from ouroboros.tool_capabilities import result_window
@@ -764,10 +762,12 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
     asked, known = _asked(root, record, room), {}
     window, fences, edges, picked = _page_window(root, covers, wanted) if range_page else (None, False, (None, None), (False, False))
     proof = [(-inf if edges[0] is None else edges[0], inf if edges[1] is None else edges[1])] if edges != (None, None) else []
-
+    bound = (record.get("metadata") or {}).get("terminal_after_pos")
+    bound = bound.get(room) if isinstance(bound, Mapping) else bound
     def members(entries: List[memory_inventory.Entry], settled: bool, proven: Iterable[tuple] = (), *, ordinal_read=False) -> tuple:
         matched = [entry for entry in entries if entry[0]["row_sha256"] in wanted and (span is None or span[0] <= entry[2] <= span[1])]
         firsts, choice = _first(root, matched, whole), None
+        end = bound if type(bound) is int and max((entry[2] for entry in matched), default=bound) <= bound else None
         named_here = {a["row_sha256"]: pos for a, _, pos in matched if span and pos in span
                       and shared.get(a["row_sha256"], 0) <= 1} | named  # span ends prove an occurrence only for its sole room
         unseen = _unseen(root, entries, matched, whole) if asked and matched and not settled else set()
@@ -801,9 +801,6 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                               or not (seqs := slots.get(chat_chain.row_slot(row))) or not kept.issuperset(seqs)}
                 frontier = legacy_frontier(store).get("pos", 0) if any(not a[0] for a in asked) else 0
                 frontier = frontier if type(frontier) is int else 0
-                end = (record.get("metadata") or {}).get("terminal_after_pos")
-                end = end.get(room) if isinstance(end, Mapping) else end
-                end = end if type(end) is int and max(e[2] for e in matched) <= end else None
                 visible = [(a, row, pos) for a, row, pos in entries if pos >= frontier and (end is None or pos <= end)]
                 opened = {a["row_sha256"] for a, _, pos in visible if not span or pos <= span[1]}
                 late = {a["row_sha256"] for a, _, pos in visible if span and pos > span[1]}
@@ -830,6 +827,9 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                           {a["row_sha256"] for a, _, pos in matched if pos in firsts}, frontier,
                           opened, open_tasks, may_open, possible_open_tasks, earlier, whole.setdefault("(project chats)", _project_chats(root)), unseen)
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
+        named_here.update(retained_copy_positions(root, room, matched, named_here, whole, span=span, end=end,
+                          refs=rooms.get(room) if span and record.get("kind") == "telling" else None,
+                          limits=proven, fences=() if any(picked) else proof, gaps=gaps))
         return (*_taken(matched, firsts, named_here, settled, choice), firsts)
 
     stored, index = [], None
@@ -870,7 +870,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                    sorted(wanted - {entry[0]["row_sha256"] for entry in held}), where, gaps)
 
 
-def _taken(matched: List[memory_inventory.Entry], first: set, named: Mapping[str, int], settled: bool,
+def _taken(matched: List[memory_inventory.Entry], first: set, named: Mapping[str, Optional[int]], settled: bool,
            choice: Optional[tuple] = None) -> Tuple[List[memory_inventory.Entry], Dict[str, List[int]]]:
     """Keep stored order. Per digest, honor an explicit pin even if missing, else reapply the request if contested,
     else take the first readable copy (earliest found on a settled read). Group other copies by why they stay out."""
@@ -883,8 +883,8 @@ def _taken(matched: List[memory_inventory.Entry], first: set, named: Mapping[str
                 _choose(entries, *choice) if choice and (len(entries) > 1 or entries[0][2] not in first or sha in choice[-1])
                 else next((entry for entry in entries if entry[2] in first), entries[0] if settled else None))
         why = ("a row address reads the row's first copy" if take is not None and take[2] in first else
-               "the record names the copy it took" if sha in named else
-               "the record names rows by digest alone, so which copy it took is not recorded")
+               "the recorded evidence identifies another occurrence" if named.get(sha) is not None else
+               "the recorded evidence does not distinguish the original occurrence")
         taken |= {take[2]} if take is not None else set()
         copies[why].extend(entry[2] for entry in entries if entry is not take)
     return ([entry for entry in matched if entry[2] in taken],

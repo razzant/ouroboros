@@ -37,6 +37,11 @@ def _gist_records(group):
     return tuple(sorted(found.items(), key=lambda pair: (pair[1].get("ts", ""), pair[0])))
 
 
+def _word_source(room_id, word):
+    return {"room_id": room_id, "address": word["address"], "id": word["id"],
+            **{key: word[key] for key in ("pos", "reader") if key in word}}
+
+
 def _gist_lines(group, excluded=(), *, gists=None, replies=None, part=None):
     """Each telling at its replies here, else at its own address: with that room's reader when no room here holds it.
     A reply among a part's sources keeps its row identity (for quotes) and the occurrence the capture named: its
@@ -49,8 +54,7 @@ def _gist_lines(group, excluded=(), *, gists=None, replies=None, part=None):
             for word in room["words"]:
                 if word.get("gist"):
                     members.setdefault(word.get("work_id") or word.get("task_id"), []).append(
-                        {"room_id": room["room_id"], "address": word["address"], "id": word["id"],
-                         **{key: word[key] for key in ("pos", "reader") if key in word}})
+                        _word_source(room["room_id"], word))
     lines = []
     for key, gist in (_gist_records(group) if gists is None else gists):
         if key in excluded:
@@ -92,13 +96,22 @@ def _overheard_line(group, data):
     rooms, words = data["overheard"]
     if not words:
         return ""
+    from ouroboros.memory_view_work import NOT_HELD
+
     latest, author, opening = _latest_unread(words)
+    shown = latest["address"]
+    if (name := latest.get("reader")) == "":
+        shown += f"; {NOT_HELD}"
+    elif name:
+        room_id = next(r["room_id"] for r in group["rooms"] if r.get("overheard")
+                       and any(w is latest for w in data["rooms"][r["room_id"]]["unread"]))
+        shown = f"memory_read(room_id='{room_id}', rows=true, from='{name}', to='{name}')"
     people = len({_person(w) for w in words})
     days = [str(w["ts"])[:10] for w in words]
     return (f"No recorded consideration: {len(words)} words from {people} {'person' if people == 1 else 'people'}, "
             f"{min(days)} → {max(days)}, in {rooms} room{'' if rooms == 1 else 's'} "
             "with no recorded word of my human or reply of mine; "
-            f"[{latest['address']}; latest by {author}] {opening}; "
+            f"[{shown}; latest by {author}] {opening}; "
             f"memory_read(room_id='*', start={group['catalogue_start']})")
 
 
@@ -156,8 +169,7 @@ def _overheard_lines(group, data, part, *, prefix=""):
     lines = [prefix + line]
     if not part:
         return lines
-    words = [{"room_id": room["room_id"], "address": word["address"], "id": word["id"]}
-             for room in group["rooms"] if room.get("overheard")
+    words = [_word_source(room["room_id"], word) for room in group["rooms"] if room.get("overheard")
              for word in data["rooms"][room["room_id"]]["unread"]]
     return part(lines, "conversation_unread", words, "host_fact")
 
@@ -238,11 +250,12 @@ def _sources(group):
     ranges, readers = {}, {}
 
     def ends(span):  # each edge as the capture named that occurrence, a later copy by its ``copy:`` reader
-        (_, first), (_, last) = stored_row_extents(span)
+        (_, first), (_, last) = stored_row_extents(span, gap=True)
         return first, last
 
     for (key, _chat), span in sorted(replies.items(), key=lambda item: min(item[1], key=word_reader_rank)["pos"]):
-        ranges.setdefault(key, []).append(row_range(*ends(span)))
+        if all(bounds := ends(span)):
+            ranges.setdefault(key, []).append(row_range(*bounds))
     for (key, _chat, room_id), span in sorted(held.items(), key=lambda item: min(item[1], key=word_reader_rank)["pos"]):
         readers.setdefault(key, []).append((room_id, *ends(span)))
     return {"words": words, "kinds": kinds, "rooms": rooms,
@@ -453,7 +466,7 @@ def _counted_text(groups, owners, aggregate_unread, *, index=None, part=None):
             f"{people} {'person' if people == 1 else 'people'}, "
             f"{len({room['room_id'] for room, _word in unread})} rooms, {days[0]} → {days[-1]}; "
             f"latest by {author} at {latest['ts']}: {opening}; memory_read(room_id='*')")
-        unread_sources = [{"room_id": room["room_id"], "address": word["address"], "id": word["id"]} for room, word in unread] if part else ()
+        unread_sources = [_word_source(room["room_id"], word) for room, word in unread] if part else ()
         lines += part([line], "conversation_unread", unread_sources, "count") if part else [line]
     elif unread:
         for group in groups:

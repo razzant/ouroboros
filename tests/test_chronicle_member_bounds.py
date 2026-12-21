@@ -46,11 +46,13 @@ def _read_rows(ctx, room, first, last):
     return _memory_read(ctx, room_id=room, rows=True, **{'from': first, 'to': last})
 
 
-def _read_items(text, room):
+def _read_items(text, room, *, pending_appearances=False):
     lines = text.splitlines()
     assert len(lines) >= 2, text
     head, continuation = lines[:2]
-    assert head.startswith(f'room {room}; rows') and 'incomplete:' not in head, text
+    assert head.startswith(f'room {room}; rows'), text
+    gap = 'incomplete: Rows this room shows but that were written elsewhere are still being indexed'
+    assert (gap in head if pending_appearances else 'incomplete:' not in head), text
     assert continuation.startswith('complete: no further rows'), text
     return _ROW.findall(text)
 
@@ -108,7 +110,7 @@ def _assert_members(ctx, node, rooms, *, notes=None):
         assert f'room:{room} {count} recorded, {count} found, 0 missing' in listing, listing
 
 
-def _follow(ctx, room, first, last):
+def _follow(ctx, room, first, last, *, pending_appearances=False):
     """Run one printed reader, record its delivered result as a work's read, and return the rows it returned."""
     token = _ACTIVE_CALL.set({'tool_call_id': first})
     try:
@@ -116,7 +118,7 @@ def _follow(ctx, room, first, last):
     finally:
         _ACTIVE_CALL.reset(token)
     memory_reading.note_view(ctx, messages=[{'role': 'tool', 'tool_call_id': first, 'content': text}])
-    return [ref for ref, _words in _read_items(text, room)]
+    return [ref for ref, _words in _read_items(text, room, pending_appearances=pending_appearances)]
 
 
 def _follow_all(ctx, listing, room=_ROOM):
@@ -761,7 +763,7 @@ def test_task_moved_after_telling_does_not_change_another_tasks_copy(copied_room
     (kind, selection, origin) for kind in ('page', 'telling')
     for origin, selections in [('message', ('tasks', 'lineage', 'conversation', 'open_to')),
                                ('quiz', ('lineage', 'conversation'))] for selection in selections
-] + [('telling', 'ranges', 'message')])
+] + [('telling', 'ranges', 'message'), ('telling', 'old_projection', 'message'), ('page', 'old_projection', 'message')])
 def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, monkeypatch, kind, legacy, selection, origin):
     from ouroboros.owner_relay import owner_row_source
     from ouroboros.projects_registry import bind_task_to_project, create_project
@@ -788,6 +790,30 @@ def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, m
     assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 4]
     writer = _context(tmp_path, room=room)
     assert _follow(writer, room, _address(start), _address(end)) == list(map(_address, (start, opening, middle, end)))
+    if selection == 'old_projection':
+        # The released conversation writer kept X@2 through its view projection, while the ordinary reader held X@3.
+        # The fixture's durable shape matches that writer; neither copy is rebound after publication.
+        rows = [chat_chain.source_row_id(row) for row in (start, middle, opening, end)]
+        args = dict(room_id=room, text='An old conversation selection.', author=shared.MIND,
+                    metadata={'terminal_after_pos': {room: 4}})
+        request = {'to': _address(end), 'conversation': True}
+        if kind == 'page':
+            saved = journal.publish_page(**args, covers={'mode': 'conversation', 'room_id': room,
+                'request': request, 'rows': rows, 'count': 4, 'rooms': {room: rows}, 'stream_span': [0, 4],
+                'first': _address(start), 'last': _address(end)})
+        else:
+            saved = journal.publish_telling(**args, rooms={room: rows}, request=[dict(request, room_id=room)],
+                scope={'conversations': [f'project:{room}'], 'stream_span': [0, 4],
+                       'rooms': {room: {'from': _address(start), 'to': _address(end)}}})
+        assert saved.ok, saved
+        before = journal.log_path.read_bytes()
+        reader = _context(tmp_path, task='reader03', room=room)
+        listing = _memory_read(reader, node_id=saved.record['id'], members=True)
+        addresses, read = _follow_all(reader, listing, room)
+        assert Counter(addresses) == Counter(map(_address, (start, middle, end))), listing
+        assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == {0, 1, 4}, listing
+        assert '4 recorded, 3 found, 1 missing' in listing and journal.log_path.read_bytes() == before
+        return
     selector = {'tasks': {'task_ids': [_WORK]}, 'lineage': {'task_ids': [_WORK, 'other01']},
                 'conversation': {'to': _address(end), 'conversation': True},
                 'open_to': {'to': _address(end)}}.get(selection)
@@ -812,10 +838,12 @@ def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, m
         assert match and match[1] == room, listing
         _follow(reader, *match.groups())
     read = memory_reading.record_of(reader)['rooms'][room]['read']
-    missing = legacy and selection != 'open_to'
+    # Both bindings now make the copies plausible, including in a plain range. Neither the room's old membership
+    # nor an interior occurrence can be inferred from that range's unchanged endpoints.
+    missing = legacy
     assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == (original - {3} if missing else original), listing
     assert ('4 recorded, 3 found, 1 missing' if missing else '4 recorded, 4 found, 0 missing') in listing, listing
-    assert stored.get('copies', {}) == ({} if legacy or selection == 'open_to' else {chat_chain.source_row_id(opening): 3})
+    assert stored.get('copies', {}) == ({} if legacy else {chat_chain.source_row_id(opening): 3})
     assert journal.log_path.read_bytes() == before
 
 
@@ -1095,9 +1123,56 @@ def test_a_derived_main_appearance_does_not_replace_a_told_copy(tmp_path, monkey
     reader = _context(tmp_path)
     listing = _memory_read(reader, node_id=node, members=True)
     addresses, positions = _follow_all(reader, listing)
-    assert len(addresses) == (3 if legacy else 4), listing
-    assert positions == ([[0, 0], [2, 2], [4, 4]] if legacy else [[0, 2], [4, 4]]), listing
-    assert f'room:1 4 recorded, {3 if legacy else 4} found, {int(legacy)} missing' in listing, listing
+    # The old writer's room list is in stream order, placing the answer before the unique middle row.
+    assert journal.get(node)['over']['rooms'][_ROOM] == list(map(chat_chain.source_row_id, (first, bridge, middle, last)))
+    assert addresses == list(map(_address, (first, bridge, middle, last))), listing
+    assert {pos for pos in range(5) if memory_reading.inside(positions, pos)} == {0, 1, 2, 4}, listing
+    assert 'room:1 4 recorded, 4 found, 0 missing' in listing, listing
+    assert journal.log_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(('kind', 'selector', 'case'), [
+    ('page', 'range', 'legacy'), ('page', 'open_to', 'legacy'), ('telling', 'range', 'legacy'),
+    ('telling', 'open_to', 'legacy'), ('page', 'range', 'different-text'),
+    ('page', 'open_to', 'new'), ('telling', 'range', 'new'),
+])
+def test_a_later_indexed_earlier_copy_does_not_replace_a_range_member(tmp_path, monkeypatch, kind, selector, case):
+    from ouroboros import room_appearances
+    from ouroboros.projects_registry import create_project
+
+    project = create_project(tmp_path, 'alpha')['chat_id']
+    first, middle, last = (_row(n, f'Main remark {n}.') for n in (1, 3, 4))
+    bridge = _row(2, 'The answer originally shown in Main.', chat_id=project, direction='out',
+                  logical_room_chat_id=1, source='skill:telegram',
+                  transport={'kind': 'telegram', 'conversation_id': str(project), 'bot_id': '123'})
+    dialogue_store.append(tmp_path, 'chat', first)
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    other = dict(bridge, text='Different answer with the same stamp.') if case == 'different-text' else dict(bridge)
+    dialogue_store.append(tmp_path, 'chat', other, appearances=None)
+    dialogue_store.append(tmp_path, 'chat', bridge, appearances=['room:1'])
+    for row in (middle, last):
+        dialogue_store.append(tmp_path, 'chat', row)
+    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)] == [0, 2, 3, 4]
+    writer = _context(tmp_path, task=_WORK)
+    pin = f"copy:2#{chat_chain.source_row_id(bridge)}"
+    assert _follow(writer, _ROOM, pin, pin, pending_appearances=True) == [_address(bridge)]
+    for row in (first, middle, last):
+        _credit(writer, row=row)
+    bounds = {'to': _address(last), **({'from': _address(first)} if selector == 'range' else {})}
+    if case != 'new':
+        monkeypatch.setattr(memory_coverage, 'copy_hints', lambda *_args, **_kwargs: {})
+    args = {'covers': bounds} if kind == 'page' else {'over': [bounds]}
+    node = _write(writer, kind, room_id=_ROOM, **args)['node_id']
+    before = journal.log_path.read_bytes()
+    assert room_appearances.run(tmp_path, lambda: False)['state'] == 'done'
+    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)] == [0, 1, 2, 3, 4]
+    reader = _context(tmp_path, task='reader03')
+    listing = _memory_read(reader, node_id=node, members=True)
+    _, read = _follow_all(reader, listing)
+    expected = {0, 3, 4} if case == 'legacy' else {0, 2, 3, 4}
+    assert {p for p in range(5) if memory_reading.inside(read, p)} == expected, listing
+    assert f'4 recorded, {len(expected)} found, {4 - len(expected)} missing' in listing, listing
     assert journal.log_path.read_bytes() == before
 
 

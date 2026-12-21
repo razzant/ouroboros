@@ -235,7 +235,6 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     picked: Dict[Tuple[str, str], Dict[int, Entry]] = {}  # room and digest -> selected physical copies
     notes: Dict[Tuple[str, str], None] = {}
     selected: Dict[str, set[str]] = {}  # a running task protects its opening in every room
-    pin_contested = len(selectors) > 1
     for selector in selectors:
         room = _room(ctx, root, selector.get("room_id"))
         try:
@@ -251,7 +250,6 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                                                  "why": str(exc)})
             continue
         where = {str(ref): str(each) for each, refs in (covers.get("rooms") or {}).items() for ref in refs}
-        pin_contested |= covers.get("mode") in coverage.STREAM_ORDER
         tasks = selected_tasks(selector.get("task_ids") or ())
         for entry in occurrences:
             ref = entry[0]["row_sha256"]
@@ -403,7 +401,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
         scope=_scope(root, rooms_out, taken, held_records, bounded, first,
                      {ref for (_room, ref), copies in picked.items() if len(copies) > 1}
-                     | (coverage.contested_pins(entries, memo.get("slots", {})) if pin_contested else set())),
+                     | coverage.contested_pins(entries, memo.get("slots", {}))),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
         metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries),
                   "terminal_after_pos": ends, **chronicle_lead_metadata()})

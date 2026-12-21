@@ -14,7 +14,8 @@ no note.
 """
 from __future__ import annotations
 
-from collections import Counter
+from bisect import bisect_left
+from collections import Counter, defaultdict
 from functools import cache
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
@@ -345,7 +346,7 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     named notes (with their tasks): the rows, their bounds and stream span (``reader_ends``, which reads coordinates
     under ``root`` for a selector of ``STREAM_ORDER``), tasks and times; a conversation's room map keeps only what
     is kept. ``copies`` (``copy_hints``) pins selected occurrences that a reader cannot infer safely, including
-    contested slots in a stream selection. ``memory_members`` reads that copy, no other."""
+    contested slots in a selection. ``memory_members`` reads that copy, no other."""
     from ouroboros import chat_chain
     from ouroboros.chronicle_store import source_time_span
 
@@ -362,8 +363,7 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
     if kept and root is not None:
         memo: Dict[str, dict] = {}
         first_copies = chat_chain.first_copies(root, kept, memo)
-        if covers.get("mode") in STREAM_ORDER:
-            copied |= contested_pins(kept, memo["slots"])
+        copied |= contested_pins(kept, memo["slots"])
         if named := copy_hints(kept, copied, first_copies):
             out["copies"] = named
     if isinstance(covers.get("rooms"), dict):
@@ -407,6 +407,59 @@ def copy_admission_may_vary(room: str, entry: RowEntry, projects: ProjectChats) 
             and telegram_chat_row(row.get("source"), chat, row.get("client_message_id"))):
         return False
     return (bool(row.get("source_keys")) if "text_chars" in row and "text" not in row else source_words(row) is not None)
+
+
+def retained_copy_positions(root, room, matched, named, whole, *, refs, span, end, limits, fences, gaps):
+    """Prove a position for unpinned digests whose copies may have been admitted differently at publication.
+
+    A telling orders its room's refs by ordinal. A page does not promise that order. Use only pinned or
+    singleton-slot anchors and proven physical envelopes, never today's membership to rule out an older copy.
+    A key with a value of None was disputed but lacked proof. Batch contested slots once per answer.
+    """
+    from ouroboros import chat_chain, dialogue_positions, dialogue_store
+
+    if not matched:
+        return {}
+    slots = whole["(first copies)"]["slots"]
+    projects = whole.get("(project chats)") or _project_chats(root)
+    disputed = {sha: slot for entry in matched if (sha := entry[0]["row_sha256"]) not in named
+                and len(slots.get(slot := chat_chain.row_slot(entry[1]), ())) > 1
+                and copy_admission_may_vary(room, entry, projects)}
+    if not disputed:
+        return {}
+    whole["(project chats)"] = projects
+    refs = [str(ref) for ref in refs or () if not str(ref).startswith("note:")]
+    ranks = {sha: rank for rank, sha in enumerate(refs)}
+    fixed = {address["row_sha256"]: pos for address, row, pos in matched
+             if len(slots.get(chat_chain.row_slot(row), ())) == 1} | named
+    anchors = [(rank, fixed[sha]) for sha, rank in ranks.items() if sha in fixed]
+    if len(ranks) != len(refs) or any(a[1] >= b[1] for a, b in zip(anchors, anchors[1:])):
+        anchors = []
+    seqs = {seq: slot for slot in set(disputed.values()) for seq in slots[slot]
+            if (not limits or any(lo <= seq <= hi for lo, hi, *_ in limits))
+            and (not fences or any(lo <= seq <= hi for lo, hi, *_ in fences))}
+    memo = whole.setdefault("(retained occurrence facts)", {})
+    if fresh := seqs.keys() - memo.keys():
+        bodies = dialogue_store.rows_at(root, "chat", fresh)
+        positions = dialogue_positions.ordinals_of(root, "chat", fresh)
+        memo.update({seq: (chat_chain.source_row_id(bodies[seq].row) if seq in bodies else None,
+                           positions[seq].pos if seq in positions else None) for seq in fresh})
+    alternatives, opaque = defaultdict(list), defaultdict(list)
+    for seq, slot in seqs.items():
+        sha, pos = memo[seq]
+        (opaque[slot] if sha is None else alternatives[slot, sha]).append(pos)
+    base_low, base_high = (span[0] - 1, span[1] + 1) if span else (float("-inf"), float("inf"))
+    if type(end) is int:
+        base_high = min(base_high, end + 1)
+    result = {}
+    for sha, slot in disputed.items():
+        rank = bisect_left(anchors, (ranks[sha], base_low)) if sha in ranks else 0
+        low = max(base_low, anchors[rank - 1][1]) if rank else base_low
+        high = min(base_high, anchors[rank][1]) if sha in ranks and rank < len(anchors) else base_high
+        possible = [pos for pos in alternatives[slot, sha] if pos is None or low < pos < high]
+        unknown = gaps or any(pos is None or low < pos < high for pos in opaque[slot])
+        result[sha] = possible[0] if not unknown and len(possible) == 1 else None
+    return result
 
 
 def copy_hints(kept: Iterable[RowEntry], copied: set, first: set) -> Dict[str, int]:
