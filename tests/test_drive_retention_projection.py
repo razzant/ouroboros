@@ -497,3 +497,11 @@ def test_real_selection_cost_is_batched_and_independent_of_skipped_body_bytes(tm
     print(json.dumps({"tasks": count, "payload_bytes_each": size,
                       "body_reads": len(reads), "body_chars_read": sum(row[1] for row in reads),
                       "selector_transactions": len(transactions), "elapsed": elapsed, "cpu": cpu}))
+    names = [row["task_id"] for row in report["skipped"]]  # name order: that pass walked the whole layout
+    for carried in (names[:1], names[63::-1]):  # what a pass left with its adoption untried: one drive, a budget of them
+        transactions.clear()
+        report = prune(root, retention_days=7, now=NOW, live=lambda _: False, rest={"untried_adoptions": carried})
+        walked = [name for name in names if name not in carried]
+        assert [row["task_id"] for row in report["skipped"]] == [*carried, *walked], "looked at first, in the order met"
+        assert not reads and not any(transactions) and not report["errors"]
+        assert len(transactions) == 2 * (1 + (len(walked) + 63) // 64), "one selection for all the carried drives"

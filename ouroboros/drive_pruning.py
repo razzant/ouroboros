@@ -149,8 +149,8 @@ def drive_candidates(base: pathlib.Path, parent: pathlib.Path, cutoff: float, st
     status and None as the instant (the strict reader decides later). A hint never authorizes
     removal: the prune re-reads the strict row before any settlement. ``record=False`` (the
     preview) classifies a legacy row in memory only; the prune fills the projection. ``names``
-    (the drives whose own rows changed) replaces the listing: only those are selected."""
-    names = _drive_names(base) if names is None else sorted(names)
+    replaces the listing: only those are selected, in the order given (the walk's is name order)."""
+    names = _drive_names(base) if names is None else names
     names = [name for name in names if name > after] + [name for name in names if name <= after]
     for task_id, fact in _drive_retention_rows(parent, names, stop, record=record):
         status, retention_at, inside = "", None, False
@@ -326,11 +326,10 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         if task_id in ahead:
             carry.append(task_id)
 
-    # Each carried drive is selected alone, in the order it was met (the selector sorts the names it is given); then the
-    # walk over the others from the cursor.
+    # The carried drives in one selection, in the order they were met; then the walk over the others from the cursor.
     walk = [name for name in names if name not in ahead]
     for task_id, status, retention_at, inside_wait, fact in stages.rows("select", itertools.chain(
-            *(drive_candidates(base, parent, cutoff, stop, names=[name]) for name in carried),
+            drive_candidates(base, parent, cutoff, stop, names=carried),
             drive_candidates(base, parent, cutoff, stop, after=after, names=walk))):
         task_dir = base / task_id
         report["scanned"] += 1
