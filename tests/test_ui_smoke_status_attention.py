@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from tests._room_browser_shared import open_empty_project
 from tests._task_map_shared import pick_on_map
 from tests.ui_chat_viewport_smoke import _OBSERVE_STATE_READS, _wait_state_reads_quiescent, wait_drawer_closed
 
@@ -472,24 +473,7 @@ def test_task_status_stays_factual_in_main_and_project_chat(
                     page.locator("#page-chat [data-mobile-nav-toggle]").click()
                     project_row.wait_for(state="visible", timeout=5_000)
                 project_row.scroll_into_view_if_needed()
-                # Same hydration gate for the Project instance: its chat
-                # column mints on open and replays its own durable history;
-                # emits must not race that rebuild (see the Main gate above).
-                with page.expect_response(
-                    lambda response: f"/api/chat/history?chat_id={project_chat_id}"
-                    in response.url,
-                    timeout=30_000,
-                ) as project_hydration:
-                    with page.expect_response(
-                        lambda response: response.url.endswith("/api/ui/preferences")
-                        and response.request.method == "POST",
-                        timeout=30_000,
-                    ):
-                        project_row.click()
-                project_hydration.value.finished()
-                page.wait_for_selector("#project-panel:not([hidden])", timeout=30_000)
-                project_scope = page.locator("#project-panel .chat-instance-panel")
-                project_scope.wait_for(state="visible", timeout=30_000)
+                project_scope = open_empty_project(page, project)
                 # On a phone the arriving room stays inert until the drawer handoff settles.
                 if width <= 640:
                     wait_drawer_closed(page)

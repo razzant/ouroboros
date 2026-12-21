@@ -10,6 +10,7 @@ import { createCapsule, observeLayout } from './capsule.js';
 import { SEG_PAD, px, widthOf } from './capsule_fit.js';
 import { haptic } from './haptics.js';
 import { createComposerFold } from './composer_fold.js';
+import { onPageActivated } from './layout.js';
 import { createModelControl } from './composer_model.js';
 import { createSubagentsControl } from './composer_subagents.js';
 import { CONTEXT_LABELS, CONTEXT_MODES, UNKNOWN_CONTEXT, contextShown, lowMissedOf, observeContext } from './context_observation.js';
@@ -757,6 +758,14 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     // Text is observed at the microtask boundary, not our geometry attributes; unchanged words stay.
     const boxObserver = box && typeof win?.ResizeObserver === 'function' ? new win.ResizeObserver(relayout) : null;
     boxObserver?.observe(box);
+    // The page can keep its size while the row comes back from display: none. A strip that closed meanwhile (the press
+    // that brings Main back) ran no transition, so only the collapse's fallback would let the names fit: such a strip
+    // snaps here and the closed line fits in this task. A strip still open keeps its place.
+    const offReturn = onPageActivated(box, () => {
+        if (destroyed) return;
+        for (const capsule of capsules) if (!capsule.isOpen() && !capsule.isSettled()) capsule.snapClosed();
+        relayout();
+    }, { w: win });
     // Own values only refit the closed line: realigning an open strip would cancel its motion. A hint's words stand
     // over the page and size nothing in the row (ui_hint.js), so they refit nothing.
     const nodeOf = (record) => (record.target.nodeType === 1 ? record.target : record.target.parentNode);
@@ -803,6 +812,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             stopField();
             win?.removeEventListener?.('resize', fitNames);
             boxObserver?.disconnect();
+            offReturn();
             textObserver?.disconnect();
             for (const control of controls) control.destroy();
             fold?.destroy();
