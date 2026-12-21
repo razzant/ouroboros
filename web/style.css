@@ -26,10 +26,13 @@ body {
 
 /* The sidebar's column is as wide as the sidebar's own box (its width below), and the dimmed room and the Project
    panel are placed in the columns after it: everything that lines up with the sidebar follows its box by layout.
-   So a drag of a handle writes the width it measures into the dragged box's own --drag-width, which no element
-   inherits, and a frame restyles that one box; the stored width on :root (--sidebar-width, --project-panel-width),
-   which every element inherits, is written once, when the drag ends (app.js). */
+   Drag measurements stay local to the box and, for native clearance, the RTL Project bar. The inherited widths on
+   :root change once, when the drag ends (panel_widths.js). */
 @property --drag-width {
+    syntax: '*';
+    inherits: false;
+}
+@property --sidebar-drag-width {
     syntax: '*';
     inherits: false;
 }
@@ -65,7 +68,6 @@ body {
     --nav-rail-w: 52px;
     --nav-rail-extra: calc(var(--nav-rail-w) - var(--space-3));
     --sidebar-max-box-width: min(calc(var(--sidebar-max-width) + var(--nav-rail-extra)), calc(var(--app-width) - var(--room-min-width)));
-    --sidebar-effective-width: min(calc(max(var(--sidebar-min-width), var(--sidebar-width)) + var(--nav-rail-extra)), var(--sidebar-max-box-width));
     --sidebar-column-start: calc(var(--app-inset-start) + var(--nav-rail-w));
     --sidebar-column-width: max(0px, calc(var(--sidebar-effective-width) - var(--nav-rail-w) - var(--space-3)));
     --sidebar-pad-bottom: calc(var(--space-3) + var(--inset-bottom));
@@ -74,6 +76,10 @@ body {
     /* The Projects zone ends above the footer (a rail row tall, style.css .sidebar-foot-meta) and its touch targets.
        Docked overlays use this same edge; the call mark reads it too (skills/live_conversation/ui/call.css). */
     --sidebar-foot-clearance: calc(var(--sidebar-pad-bottom) + var(--touch-target-min) + var(--sidebar-foot-gap) + var(--space-1));
+}
+:root, :root[data-window-chrome="integrated"][dir="rtl"] .project-panel-bar {
+    --sidebar-effective-width: min(calc(max(var(--sidebar-min-width), var(--sidebar-drag-width, var(--sidebar-width)))
+        + var(--nav-rail-extra)), var(--sidebar-max-box-width));
 }
 :root[dir="rtl"] {
     --app-inset-start: var(--app-inset-right);
@@ -581,7 +587,7 @@ html[data-layout="docked"] #primary-sidebar {
 /* Every header there starts past the lights; a room's bar keeps its room's inset beyond them (a Project's bar is a
    page header too). */
 :root[data-window-chrome="integrated"][data-layout="stack"] .app-page-header {
-    padding-left: max(var(--room-gutter, 12px), var(--window-chrome-clearance));
+    padding-left: max(var(--room-side-inset, 12px), var(--window-chrome-clearance));
 }
 /* A narrow window's (stack layout's) header row stands on the lights' line too: its 44px controls centred on their
    centre, the row as tall as that needs; a shell without the centre keeps the 56px row centred at 28 as before. */
@@ -600,13 +606,13 @@ html[data-layout="docked"] #primary-sidebar {
    does not inherit, so the panel mirrors its width for its bar. */
 :root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] :is(.chat-page-header, #content > .page > .app-page-header),
 :root[data-window-chrome="integrated"][data-layout="docked"][data-pointer="coarse"][dir="rtl"] .project-panel-bar {
-    padding-left: max(var(--room-gutter, var(--page-header-padding-x)), var(--window-chrome-clearance));
+    padding-left: max(var(--room-side-inset, var(--page-header-padding-x)), var(--window-chrome-clearance));
 }
 :root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] .project-panel {
     --panel-w: var(--drag-width, var(--project-panel-width));
 }
 :root[data-window-chrome="integrated"][data-layout="docked"]:not([data-pointer="coarse"])[dir="rtl"] .project-panel-bar {
-    padding-left: max(var(--room-gutter, var(--space-4)), calc(var(--window-chrome-clearance)
+    padding-left: max(var(--room-side-inset, var(--space-4)), calc(var(--window-chrome-clearance)
         - max(0px, var(--app-width) - var(--sidebar-effective-width) - var(--panel-w))));
 }
 
@@ -2022,9 +2028,9 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { font-size: var(--ty
     pointer-events: auto;
 }
 
-/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its
-   trailing end, the column's edge in a wide room (the bar's width on a phone; the page's notices stand below it while
-   they would cross it, toast.js), over moving content, so it wears the menus' material (--popup-float, the float
+/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at the
+   column's trailing end (the bar's width on a phone; the page's notices stand below it while they would cross it,
+   toast.js), over moving content, so it wears the menus' material (--popup-float, the float
    shadow). Its corner is the composer field's: the sheet radius, half the height of the field alone in it, so the
    field alone is a capsule and a sheet grown by matches or a note is a card with the same corner, never an oval; the
    field inside is concentric (the sheet radius less the sheet's inset). Its field row is built as Find a project's is
@@ -2447,9 +2453,10 @@ html[data-layout="stack"] .chat-find {
     line-height: 1.5;
 }
 
-/* A wide room reads in one column (DESIGN "A wide room reads in one column"): the bar's contents, the conversation and
-   the composer share one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column
-   in the room (100% is the room's width wherever the inset is used, never the window's). The feed still spans the room,
+/* A wide room reads in one column (DESIGN "A wide room reads in one column"): the conversation and the composer share
+   one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column in the room (100%
+   is the room's width wherever the inset is used, never the window's). The bar's capsules keep the ordinary one at
+   every width (--room-side-inset), standing at the room's two edges. The feed still spans the room,
    scrolling in the margins with its scrollbar at the room's edge inside the inset: WebKit and Chromium draw it at the
    feed's inline end (measured, in both directions), where its rows give back the lane chat.js measures
    (--chat-feed-lane, none where scrollbars overlay the page). On a phone a room keeps the stack's smaller inset, so its
@@ -2458,8 +2465,8 @@ html[data-layout="stack"] .chat-find {
    over the corners' clearance; a lane wider than that (a classic 15-17 px bar) widens it to the lane and a little air.
    A wider Project's adds the lane, so its corners keep their gutter beside the scrollbar (§3 Focus). */
 :is(#page-chat, .project-panel, .chat-instance-panel) {
-    --room-gutter: max(var(--room-inset, var(--space-4)), calc(var(--space-1) + var(--chat-feed-lane, 0px)),
-        calc((100% - var(--room-reading-width)) / 2));
+    --room-side-inset: max(var(--room-inset, var(--space-4)), calc(var(--space-1) + var(--chat-feed-lane, 0px)));
+    --room-gutter: max(var(--room-side-inset), calc((100% - var(--room-reading-width)) / 2));
 }
 html[data-layout="stack"] #page-chat {
     --room-inset: var(--space-3);
@@ -2472,8 +2479,8 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
    12 px gutter there. */
 @container roomphone (max-width: 359.98px) {
     :is(.project-panel, .chat-instance-panel) > * {
-        --room-gutter: max(var(--space-3), calc(var(--space-1) + var(--chat-feed-lane, 0px)),
-            calc((100% - var(--room-reading-width)) / 2));
+        --room-side-inset: max(var(--space-3), calc(var(--space-1) + var(--chat-feed-lane, 0px)));
+        --room-gutter: max(var(--room-side-inset), calc((100% - var(--room-reading-width)) / 2));
     }
 }
 :is(.project-panel, .chat-instance-panel) {
@@ -5693,9 +5700,9 @@ html[data-layout="stack"] .app-page-header {
     padding-top: calc(var(--chrome-inset) + var(--inset-top));
     column-gap: var(--space-2);
 }
-/* A room's bar takes the room's inset in either layout (above, "A wide room reads in one column"); Telegram's shared
-   row and the macOS lights keep their own clearance, their rules winning. */
-html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: var(--room-gutter, var(--page-header-padding-x)); }
+/* A room's bar takes the room's ordinary inset in either layout, its capsules at the room's edges (above, "A wide room
+   reads in one column"); Telegram's shared row and the macOS lights keep their own clearance, their rules winning. */
+html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: var(--room-side-inset, var(--page-header-padding-x)); }
 /* A page's row, and the drawer's rail (its ×) and head, stand at the bands' one inset, as on a desk (DESIGN "Page
    header"): 18px below a browser's top, or just under the system's band where the screen has one. A room keeps its
    own top, Telegram its row, a macOS window the traffic lights' line. */
