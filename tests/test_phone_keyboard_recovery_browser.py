@@ -1017,9 +1017,16 @@ FLOATS = """({id, control}) => {
                 && Math.min(r.bottom, files.bottom) > Math.max(r.top, files.top) + 0.5,
             reached: Boolean(hit && el.contains(hit)), hitBy: hit ? (hit.getAttribute('aria-label') || hit.title || hit.className) : null};
     };
+    // ↓ at the end of its own fade (style.css), shown or put back: the room's own reads since the test showed it
+    // (a re-read of the composer's reserve once the keyboard goes down) hide it again at the feed's newest row, and a
+    // fade just begun reads as not drawn.
+    const showDown = on => {
+        down.classList.toggle('visible', on);
+        for (const a of down.getAnimations()) if (a.effect?.getComputedTiming?.().iterations !== Infinity) a.finish();
+    };
     const hidden = back.hidden, visible = down.classList.contains('visible');
     back.hidden = control !== 'back';
-    down.classList.toggle('visible', control === 'down');
+    showDown(control === 'down');
     // A dictation's offer as voice_controls.js shows it: a group in the wrap, its note and words in one body, Insert, Copy and ×.
     let offer = wrap.querySelector(':scope > .voice-offer'), made = false;
     if (control === 'voice' && !offer) {
@@ -1044,7 +1051,7 @@ FLOATS = """({id, control}) => {
         panic: Boolean(atPanic && panic.contains(atPanic))};
     if (made) offer.remove();
     back.hidden = hidden;
-    down.classList.toggle('visible', visible);
+    showDown(visible);
     return out;
 }"""
 

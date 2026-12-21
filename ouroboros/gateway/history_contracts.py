@@ -372,6 +372,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     routing_tool_calls: Optional[int]
     completion_tool_calls: Optional[int]
     tool_call_counts: Optional[Dict[str, Any]]
+    wait_ended_invocation_ids: List[str]  # the counted tool_errors whose wait ended, by invocation (task_tool_metrics)
     addressing_only: str
     outcome_phase: str
     outcome_final: bool

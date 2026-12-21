@@ -26,6 +26,7 @@ from ouroboros.skill_loader import SkillReviewState, compute_content_hash, find_
 from ouroboros.skill_grant_follow import save_skill_grants
 from ouroboros.skill_readiness import skill_readiness_for_execution
 from tests._clawhub_install import _patch_clawhub_install_pipeline
+from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401 (autouse fixture)
 from tests._extension_loader_shared import _clear_loader_state, _write_ext_skill, version_plugin  # noqa: F401
 from tests._skill_candidate_activation_shared import (
     NAME,

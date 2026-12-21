@@ -1090,7 +1090,7 @@ def emit_task_results(
 
     with timed_phase("result_store", timing=usage.get("_finalization_timing") or {}):
         _store_task_result(env, task, text, usage, llm_trace, review_evidence=review_evidence,
-                           loop_outcome=loop_outcome, cost_fields=task_cost_fields,
+                           loop_outcome=loop_outcome, cost_fields=task_cost_fields, tool_metrics=tool_metrics,
                            **({"publication": publication} if publication else {}))
     if publication:
         complete_publication()
@@ -1251,7 +1251,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
                        usage: Dict[str, Any], llm_trace: Dict[str, Any],
                        review_evidence: Dict[str, Any] | None = None,
                        loop_outcome: Dict[str, Any] | None = None,
-                       cost_fields: Dict[str, Any] | None = None, publication=None) -> None:
+                       cost_fields: Dict[str, Any] | None = None, publication=None, *, tool_metrics: dict | None = None) -> None:
     """Store task result for parent task retrieval.
 
     ``loop_outcome``, when supplied by ``emit_task_results``, is the SINGLE already-
@@ -1283,7 +1283,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         from ouroboros.task_finalization import build_completion_observations
 
         observations = build_completion_observations(
-            env.drive_root, {**task, "started_at": existing.get("started_at")}, llm_trace, final_text=text,
+            env.drive_root, {**task, "started_at": existing.get("started_at")}, llm_trace, final_text=text, tool_metrics=tool_metrics,
         )
         task_contract = build_task_contract(task)
         task = {**task, "task_contract": task_contract}
