@@ -106,6 +106,7 @@ def test_provider_test_preserves_the_openrouter_binding_on_wire(install, monkeyp
 
 def test_coding_glm_test_expires_in_queue_without_sending_then_can_run(install, monkeypatch, tmp_path):
     import time
+
     from ouroboros import model_concurrency as mc
 
     model = 'zai::glm-5.4'

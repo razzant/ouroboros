@@ -560,7 +560,7 @@ def probe_provider_readiness(
                 tested.append(str(payload.get("model") or ""))
                 return physical(payload)
 
-        # A Settings/Setup Test has no task deadline. On an API queued by default, bound its
+        # A provider probe has no task deadline. On an API queued by default, bound its
         # pre-send wait too: the SDK timeout starts only after admission. Never bypass the queue.
         deadline = time.time() + timeout if default_api_concurrency(target) else None
         with owner_action_calls(), model_call_scope(model, deadline_ts=deadline):
