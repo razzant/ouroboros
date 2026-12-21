@@ -10,7 +10,7 @@ import { syncReviewGateItem } from './review_gate_card.js';
 import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, renderLiveCardMeta, TERMINAL_SUBAGENT_EVENTS } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
-import { noteToolCount, noteToolHostMetrics, noteToolRetry, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
+import { noteToolAttempt, noteToolCount, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
@@ -394,20 +394,35 @@ export function attemptOf(row) {
         .find(attempt => Number.isSafeInteger(attempt) && attempt >= 0);
 }
 
-// The known minimum's mark changed: the folded row and the count the card's line reads say it at once, alike.
+// The known minimum's mark changed: the folded row and the count the card's line reads say it at once, alike. A row
+// left with nothing to say (a proven zero, toolEvidenceView `visible`) retires through the selection's seam.
 function sayToolCount(record) {
     if (!record.toolFold) return;
     const view = toolEvidenceView(record.toolFold);
     noteToolCount(record, view);
-    resetToolFoldRow(record, view);
+    if (view.visible) resetToolFoldRow(record, view); else retireToolFoldRow(record);
 }
 
+// What the card shows of its count: the folded row, or without one the line's count, which can be its one attempt's
+// explicit zero (`attemptMetrics`) that a retry learned now leaves unproven (chat_activity.js renderLiveCardMeta).
+const showsToolCount = record => Boolean(record.toolFold) || record.toolCalls != null || record.attemptMetrics?.toolCalls != null;
+const sameToolView = (a, b) => ['headline', 'fullBody', 'phase', 'visible', 'displayCount'].every(key => a[key] === b[key]);
+
 const followsRun = (record, attempt) => attempt > (record.zeroBased ? 0 : 1);
-// The lane on an addressed task row may arrive after its count. Repaint both projections without selecting an attempt.
-function noteCardLane(record, attempt, order) {
-    if (noteZeroBased(record, attempt, order)) {
-        (record.write || (write => write()))(() => { sayToolCount(record); record.paintMeta?.(); });
-    }
+/** The lane on an addressed task row may arrive after its count: a host-stamped direct or Presence turn begins at
+ *  attempt 0, so an attempt already counted can turn out to be a retry, and a later stamp can name a newer attempt
+ *  than any the count was told of. Repaint both projections without selecting an attempt. Returns whether a shown
+ *  projection changed; a lane and attempt already known return at once, and one that finds no count on the card or
+ *  leaves its row as it was writes nothing. */
+export function noteCardLane(record, attempt, order) {
+    const ordinal = Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : undefined;
+    if (record.isSubagent || record.zeroBased && !(ordinal > (record.toolsAttempt ?? -1))) return false;
+    const before = record.toolFold && toolEvidenceView(record.toolFold);
+    const learned = noteZeroBased(record, ordinal, order);
+    if (!(noteToolAttempt(record, ordinal, { order }) || learned) || !showsToolCount(record)) return false;
+    if (before && sameToolView(before, toolEvidenceView(record.toolFold))) return false;
+    (record.write || (write => write()))(() => { sayToolCount(record); record.paintMeta?.(); });
+    return true;
 }
 
 // A numbered ending/metric owns only its presentation. The task's anchor, money, history and review receipts
@@ -427,9 +442,11 @@ export function selectCardAttempt(record, attempt, order) {
     }
     if (record.causeHeld || ownsOutgoingLine(record)) record.collapsedActivity = '';
     // Keep observed invocations, not the previous attempt's scalar estimates, as the running count. A later attempt is a
-    // retry even as the first one a card selects (its earlier attempt never shown here).
+    // retry even as the first one a card selects (its earlier attempt never shown here). An attempt the count was
+    // already told of (its own calls can come before its start) moves no boundary: a read that proved the count since
+    // still does, and the calls an earlier attempt numbered rested when it was told (tool_evidence.js noteToolRetry).
     const switched = record.cardAttempt != null, retrying = switched || followsRun(record, attempt);
-    if (retrying) noteToolRetry(record, { switched, attempt, order });
+    const told = noteToolAttempt(record, attempt, { order, switched });
     const prior = record.toolFold?.host;
     if (prior) record.toolFold.host = null;
     const observed = record.toolFold?.calls.size || record.toolFold?.legacy?.calls;
@@ -438,7 +455,7 @@ export function selectCardAttempt(record, attempt, order) {
         // Only an estimate left: the row waits for this reconciliation, which may fold the new attempt's calls into it.
         if (!journal) { record.toolFold = null; retireToolFoldRow(record); } else resetToolFoldRow(record, journal);
         updateLiveCardCount(record);
-    } else if (retrying) sayToolCount(record);  // a first selection of a later attempt: the calls seen so far are a minimum
+    } else if (retrying || told) sayToolCount(record);  // a first selection of a later attempt: the calls seen so far are a minimum
     bindStandardRetry(record, attempt);  // a repeat said before any attempt was known belongs to the first one selected
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
         toolCalls: record.portalActivity?.tool_calls ?? (observed ? journal.displayCount : null), toolErrors: journal?.errors ?? null,
@@ -453,8 +470,9 @@ export function selectCardAttempt(record, attempt, order) {
 export function adoptCardAttempt(record, attempt) {
     if (!record || record.cardAttempt != null || !Number.isSafeInteger(attempt) || attempt < 0) return false;
     bindStandardRetry(record, attempt);
-    // A later attempt is a retry learned now: a whole read sampled earlier no longer proves its count (noteToolRetry).
-    if (followsRun(record, attempt)) { noteToolRetry(record, { attempt }); sayToolCount(record); }
+    // A later attempt is a retry learned now: a whole read sampled earlier no longer proves its count, unless the count
+    // was already told of this attempt, and a call an earlier attempt numbered rests (noteToolRetry).
+    if (noteToolAttempt(record, attempt) || followsRun(record, attempt)) sayToolCount(record);
     record.cardAttempt = attempt;
     record.attemptMetrics = {};
     return true;
@@ -511,8 +529,9 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
     if (facts.hasMetrics) selectCardAttempt(record, selectedAttempt ?? (frozenEnding ? null : attempt), facts.readOrder);
     if (row.system_type === 'task_evidence') noteOrigin(record, row);
     const ownAttempt = attempt === record.cardAttempt;
-    // An older attempt's row came after a later one: the journal is known to span attempts, and the count says so at once.
-    if (facts.hasMetrics && Number.isSafeInteger(attempt) && attempt < record.cardAttempt && noteToolRetry(record) && record.toolFold) {
+    // Every numbered row tells the count its attempt (tool_evidence.js noteToolAttempt): an older attempt's row after a
+    // later one, or a later attempt's before its selection, shows the journal spans attempts, and the count says so at once.
+    if (facts.hasMetrics && noteToolAttempt(record, attempt, { order: facts.readOrder }) && showsToolCount(record)) {
         sayToolCount(record);
         record.paintMeta?.();
     }
@@ -523,9 +542,9 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
     // a count its attempt has already recorded. A frozen ending of the card's own attempt still states
     // that attempt's count; of another attempt it states nothing here.
     const stated = ownAttempt && (recorded || row.system_type === 'task_summary');
-    // A bounded read can carry only coverage. It can qualify an existing count, but an empty receipt must not mint a tool row.
-    const fold = record.toolFold;
-    const coverageOnly = facts.evidence?.coverage && (fold?.calls.size || fold?.legacy?.calls || fold?.host?.calls > 0);
+    // A retry's first whole read can prove an explicit zero even when no row preceded it. Keep its scope whether
+    // it arrives before, with or after the zero. A scope alone is not a count and does not mint a Notes row.
+    const coverageOnly = Boolean(facts.evidence?.coverage && (record.toolFold || record.toolsRetried));
     if (!coverageOnly && (!facts.hasMetrics || !owned && !stated && !facts.journal)) return null;
     const { rounds, duration, calls, errors } = facts;
     if (rounds !== null) {
@@ -539,16 +558,19 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
         if (errors !== null) counts.toolErrors = errors;
     }
     const showRow = facts.journal || owned && (calls > 0 || errors > 0);
-    const summary = showRow || coverageOnly
+    const summary = showRow || coverageOnly || owned && calls === 0 && record.toolFold?.coverage
         ? noteToolHostMetrics(record, owned ? facts : { evidence: facts.evidence, readOrder: facts.readOrder }) : null;
     if (summary) {
-        if (summary.calls > 0 || record.toolCalls != null || record.toolFold.calls.size) {
+        // A zero an accepted read proves is the count Details and Supervision say; the row has nothing left to say.
+        if (summary.calls > 0 || record.toolCalls != null || record.toolFold.calls.size
+            || summary.displayCount === 0 && record.toolFold.coverage && record.attemptMetrics?.toolCalls === 0) {
             noteToolCount(record, summary);
         }
         record.toolErrors = summary.errors;
-        if (!showRow) resetToolFoldRow(record, summary);
+        if (!summary.visible) retireToolFoldRow(record);
+        else if (!showRow) resetToolFoldRow(record, summary);
     }
-    return { owned, summary: showRow ? summary : null };
+    return { owned, summary: showRow && summary.visible ? summary : null };
 }
 
 /** A known attempt comes first. Two lifecycles within it are two endings, and the later statement is the task's

@@ -170,9 +170,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // `tookBack`: where the owner's last take-back (`settle`) left the feed, until its scroll is read. `scrolledTo`: where
     // the feed stood as its scroll was last read (readScroll), whatever else has written `state.top` since.
     let lastPlace = null, scrollNoted = false, scrollQueued = false, tookBack = null, scrolledTo = null;
-    // `edge`: where a reader following the newest message began to follow or last stood at the feed's end (state.stick,
-    // see, keepEdge), and `drawnPast`: how far past that end a rubber band drew the feed there, where it stands too: what
-    // grows under the band leaves the feed where it is drawn, with no scroll to tell (leftEnd).
+    // `edge`: where a reader following the newest message began to follow or last stood at the feed's end or on its way
+    // there (state.stick, see, keepEdge, readScroll), and `drawnPast`: how far past that end a rubber band drew the feed
+    // there, where it stands too: what grows under the band leaves the feed where it is drawn, with no scroll to tell
+    // (leftEnd).
     let edge = 0, drawnPast = 0, sticking = true;
     const stand = () => { edge = reached(); drawnPast = Math.max(0, pulled()); };
     // The owner's own move of the feed (a take-back, a write's place, a debt paid, the end's clamp under it): a follower's
@@ -472,7 +473,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // with what grows at the end on its own, nor with the end pulled nearer or the feed's box changing: a gesture or a
     // scrollbar ends it at once (bindGestures), a focus brought into view above it as soon as it moved the feed
     // (revealedAway), any other move (find in page) once its scroll is read short of the end (readScroll), or by a write
-    // before that; the end is no longer kept meanwhile.
+    // before that; the end is no longer kept meanwhile. A move toward newer while the reader holds the feed (`holding`:
+    // a finger's drag, a press's selection, a glide on its way) is that hold's own, on toward the end it holds the
+    // follower short of: it leaves nothing, and the end is kept once the hold lets go.
     // A focus brought into the feed (Tab, a control focused) since its scroll was last read: the engine moves the feed to
     // reveal it, the reader's move whatever sizes change with it (readScroll). One with no scroll is forgotten on its frame.
     let revealed = false;
@@ -482,7 +485,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     const revealedAway = (reveal = revealed) => reveal && reached() < edge - 1 && !state.nearBottom(1);
     const leftEnd = () => {
         const off = reached() - edge;
-        return revealedAway() || ((off < -1 || off > drawnPast + 1) && !state.nearBottom() && feedBox() === settledBox);
+        return revealedAway()
+            || ((off < -1 || (off > drawnPast + 1 && !holding())) && !state.nearBottom() && feedBox() === settledBox);
     };
     // How far the boxes heard could have pulled the feed's end in since they were last reported: what shrank, and what
     // left (readScroll).
@@ -754,19 +758,27 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // where it put it. An upward gesture's first scrolls, still near the end, follow nothing; a downward one that
             // came near the end follows on, whatever grows there before it lands.
             if (dragging === 'released' && feedBox() !== grip?.box) dragging = '';
+            // A focus revealed short of the end is the reader's own later move, whatever a gesture before it still owes:
+            // that gesture decides nothing after it. A follower the reveal took away has left the end (leftEnd,
+            // revealedAway); a reader not following begins no following at the control shown.
+            // A visible control can take focus during forward travel without moving the feed at all.
+            if (reveal && dragging !== 'held' && !state.nearBottom(1) && (!sticking || revealedAway(reveal))) dragging = '';
             // A scroll no gesture made that leaves the end can still be the end's own pull, read before the size that
             // caused it: HTML runs the scroll steps and the frame before it delivers resize observations, and a
             // ResizeObserver has no records to take before then, so a layout forced between frames that clamps the feed to
             // a shrunk end, with a growth laid out past it since, is read first. That pull is no farther up than the boxes
             // heard lost (shrunk), or than NEAR_END (one that shrank and grew again shows only its growth): following
             // stands where it pulled the feed, whose end the size delivered keeps (keepEdge). A focus revealed is the
-            // reader's move (revealedAway).
+            // reader's move (revealedAway). A hold's own move toward newer stands where it carried the follower: a focus
+            // revealed above that spot later is measured from there (leftEnd).
             if (drags() && (dragging === 'held' || reached() !== grip.placed)) state.stick = end() > 0 && state.nearBottom();
             else if (dragging === 'owed' && owedDir > 0) state.stick = sticking || (end() > 0 && state.nearBottom());
-            else if (!own && !dragging && sticking && (leftEnd() || revealedAway(reveal))) {
+            else if (!own && !dragging && sticking) {
                 const up = edge - reached();
-                if (!reveal && up > 0 && up <= Math.max(NEAR_END, shrunk() + 1)) stand();
-                else state.stick = false;
+                if (leftEnd() || revealedAway(reveal)) {
+                    if (!reveal && up > 0 && up <= Math.max(NEAR_END, shrunk() + 1)) stand();
+                    else state.stick = false;
+                } else if (up < -1 && holding()) stand();
             }
             const top = reached();
             // A resize clamp may notify before its reflow; it doesn't replace the box the reader chose.

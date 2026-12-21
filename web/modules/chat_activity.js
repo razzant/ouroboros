@@ -745,7 +745,9 @@ export function clearStickyCardState(record) {
     // The folded evidence is cycle state too: a recycled slot must not count
     // the previous cycle's invocations.
     record.toolFold = record.toolsRetried = null;
-    record.toolsSince = record.zeroBased = undefined;
+    record.toolsSince = record.toolsAttempt = record.zeroBased = undefined;
+    // So is the census count (work_portal.js); a new attempt of the same work keeps it.
+    record.portalCalls = undefined;
     record.waitFolds = null; if (record.waitFaceEl) record.waitFaceEl.hidden = true;  // and its face line (syncWaitFace)
     record.durationSec = null;
     record.historicalUnavailable = false;

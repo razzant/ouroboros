@@ -15,8 +15,10 @@ import {
     applyToolObservation, clearStickyCardState, noteToolCall, noteToolHostMetrics, toolEvidenceView,
 } from '../modules/chat_activity.js';
 import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
+import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
 import { upsertToolFoldRow } from '../modules/chat_render_batch.js';
 import { adoptCardAttempt, cardMetricFacts, foldCardMetrics, selectCardAttempt } from '../modules/settled_card.js';
+import * as settledCard from '../modules/settled_card.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
@@ -2290,4 +2292,306 @@ test('root and child narration and a child final report keep exact row addresses
         headline: 'worker', body: 'Older report', replyAddress: 'row:1@old#1', replyRole: 'assistant' },
         { history_id: 'chat:1', ts: '2026-09-15T12:00:05Z', history_position: { source: 'chat', offset: 1 } }, '12:00');
     assert.equal(evolving.items[0].replyAddress, undefined);
+});
+
+// #5771 R2: the count is told of every attempt, whichever word comes first. The newest attempt it was told of is the
+// producer's high-water mark: it moves the retry boundary once, rests the calls an earlier attempt numbered and bars
+// their later starts, and a whole read asked since that mark proves an exact count, a zero included.
+const c14 = { key: `tool:${TASK}:host-c14`, tool: 'web_search', fact: 'settled', status: 'ok' };
+test('a retry whose call comes before its start says a minimum at once; a whole read since is exact, and the late start keeps it', async () => {
+    const history = [toolCarrier({ observations: allCalls.slice(0, 12), legacy: { calls: 0 }, coverage: wholeRead })];
+    const f = fixture(history, undefined, 1, { timelineText: true });
+    try {
+        f.log({ type: 'task_started', task_attempt: 1 });
+        f.log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 12 });
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.match(f.meta(), exactly(12));
+        assert.match(foldedTitle(f), exactly(12));
+        // The second attempt's start and its first call (c13) are missed: its next call is the first word of it.
+        f.log({ type: 'tool_call_started', tool: 'web_search', tool_call_id: 'c14', task_attempt: 2 });
+        assert.match(f.meta(), /≥13 tool calls/, 'the read that counted twelve predates the second attempt');
+        assert.match(foldedTitle(f), /≥13 tool calls/, 'one count in both projections');
+        history[0] = toolCarrier({ observations: [...allCalls.slice(0, 13), c14], legacy: { calls: 0 }, coverage: wholeRead },
+            { ts: '2026-09-15T12:00:09Z' });
+        await f.instance.refreshHistory({ revision: 2 });
+        assert.match(f.meta(), exactly(14), 'a whole read asked after the second attempt showed itself counts both');
+        assert.match(foldedTitle(f), exactly(14));
+        f.log({ type: 'task_started', task_attempt: 2 });
+        assert.match(f.meta(), exactly(14), 'the late start is no new retry: the read since still proves the count');
+        assert.match(foldedTitle(f), exactly(14));
+    } finally { f.close(); }
+});
+
+test('a whole read asked before a retry\'s first call adds its calls, not its certainty, landing before or after the start', async () => {
+    for (const late of [false, true]) {
+        const dom = { timelineText: true };
+        const f = fixture([toolCarrier({ observations: allCalls.slice(0, 12), legacy: { calls: 0 }, coverage: wholeRead })],
+            undefined, 1, dom);
+        try {
+            f.log({ type: 'task_started', task_attempt: 1 });
+            let open;
+            dom.historyGate = new Promise(resolve => { open = resolve; });
+            const read = f.instance.refreshHistory({ revision: 1 });
+            await new Promise(setImmediate);  // asked, its order taken, before the second attempt showed itself
+            f.log({ type: 'tool_call_started', tool: 'web_search', tool_call_id: 'c14', task_attempt: 2 });
+            if (late) f.log({ type: 'task_started', task_attempt: 2 });
+            open();
+            await read;
+            const when = late ? 'answered after the start' : 'answered before the start';
+            assert.match(f.meta(), /≥13 tool calls/, when);
+            assert.match(foldedTitle(f), /≥13 tool calls/, when);
+            if (!late) {
+                f.log({ type: 'task_started', task_attempt: 2 });
+                assert.match(f.meta(), /≥13 tool calls/, 'the start that heals the missed one proves nothing either');
+            }
+        } finally { f.close(); }
+    }
+});
+
+test('a cold card whose first numbered word is a later attempt\'s call says a minimum on both faces', async () => {
+    const f = fixture([toolCarrier({ observations: allCalls.slice(0, 12), legacy: { calls: 0 }, coverage: wholeRead })],
+        undefined, 1, { timelineText: true });
+    try {
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.match(f.meta(), exactly(12), 'a whole read of a card that knows no attempt yet');
+        f.log({ type: 'tool_call_started', tool: 'web_search', tool_call_id: 'c13', task_attempt: 2 });
+        assert.match(f.meta(), /≥13 tool calls/, 'a second attempt\'s call proves the journal ran on after that read');
+        assert.match(foldedTitle(f), /≥13 tool calls/);
+    } finally { f.close(); }
+});
+
+test('an attempt-zero fact after attempt one was selected unproves a whole read taken before it', () => {
+    for (const late of ['metric', 'call']) for (const lane of [{}, { _is_direct_chat: true }]) {
+        const name = late + (lane._is_direct_chat ? ', its direct lane learned with it' : '');
+        const record = { groupId: TASK, items: [] };
+        selectCardAttempt(record, 1);
+        // A read dispatched now (api_client.js `readOrder`); the facts below come after it.
+        const read = toolCarrier({ observations: allCalls.slice(0, 12), coverage: wholeRead });
+        upsertToolFoldRow(record, foldCardMetrics(record, read, cardMetricFacts(read, nextRevisionOrder())).summary, '12:00:00', TS);
+        assert.deepEqual([record.toolCalls, record.toolCallsAtLeast, record.items[0].headline], [12, null, '12 tool calls'], name);
+        if (late === 'metric') {
+            const metric = { task_id: TASK, type: 'task_metrics_event', task_attempt: 0, tool_calls: 12, ...lane };
+            foldCardMetrics(record, metric, cardMetricFacts(metric));
+            assert.deepEqual([record.toolCallsAtLeast, record.items[0].headline], [12, '≥12 tool calls'], name);
+        } else {
+            const view = applyToolObservation(record,
+                frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: 'z0', task_attempt: 0, ...lane }).toolCall);
+            assert.deepEqual([record.toolCallsAtLeast, view.headline], [13, '≥13 tool calls · outcome unknown'], name);
+        }
+        assert.equal(record.cardAttempt, 1, `${name}: an earlier attempt's fact selects nothing`);
+    }
+});
+
+test('a read whose own call names a newer attempt still proves the count it read whole: it never fences itself out', () => {
+    const record = { groupId: TASK, items: [] };
+    selectCardAttempt(record, 1);
+    const read = toolCarrier({ observations: [allCalls[0], allCalls[1], { ...allCalls[2], attempt: 2 }], coverage: wholeRead });
+    upsertToolFoldRow(record, foldCardMetrics(record, read, cardMetricFacts(read, nextRevisionOrder())).summary, '12:00:00', TS);
+    assert.deepEqual([record.toolsAttempt, record.toolsRetried], [2, true], 'the read showed the retry');
+    assert.deepEqual([record.toolCalls, record.toolCallsAtLeast, record.items[0].headline], [3, null, '3 tool calls'],
+        'its retry boundary is its own dispatch, so its whole coverage stands');
+});
+
+test('an attempt whose own counts prove a call beyond its receipts is content, though that call\'s frame never came', () => {
+    const record = { groupId: TASK };
+    selectCardAttempt(record, 1);
+    applyToolObservation(record, frame('tool_call_finished', TASK, { tool: 'tell_task', routing_action: 'tell_task',
+        tool_call_id: 't1', task_attempt: 1, duration_sec: 0.2 }).toolCall);
+    assert.equal(noteToolHostMetrics(record, { calls: 1, errors: 0, routing: 1, completion: 0 }).receipt, true,
+        'an attempt that only addressed work is a receipt');
+    selectCardAttempt(record, 2);  // its read_file frame is missed
+    const view = noteToolHostMetrics(record, { calls: 1, errors: 0, routing: 0, completion: 0 });
+    assert.deepEqual([view.receipt, view.headline], [false, '≥1 tool call'],
+        'both addressing counts stated short of the total prove a call that was work');
+    for (const host of [{ calls: 1, routing: 1 }, { calls: 1, routing: 1, completion: 0 }, { calls: 1 }]) {
+        const kept = {};
+        noteToolCall(kept, { key: 'p1', status: 'ok', receipt: true, tool: 'tell_task' });
+        assert.equal(noteToolHostMetrics(kept, host).receipt, true, `${JSON.stringify(host)}: an omitted count proves nothing`);
+    }
+});
+
+test('a retried direct turn whose second attempt counts a call that was no receipt keeps its block', () => {
+    const f = fixture();
+    try {
+        f.census(direct());
+        const tell = { tool: 'tell_task', routing_action: 'tell_task', tool_call_id: 't1', task_attempt: 0, _is_direct_chat: true };
+        f.log({ type: 'tool_call_started', ...tell });
+        f.log({ type: 'tool_call_finished', ...tell, duration_sec: 0.2 });
+        f.log({ type: 'task_metrics_event', task_attempt: 0, tool_calls: 1, tool_errors: 0, routing_tool_calls: 1,
+            completion_tool_calls: 0, _is_direct_chat: true });
+        assert.equal(f.card(), null, 'a turn that only addressed work keeps no block');
+        f.log({ type: 'task_started', task_attempt: 1, direct_chat: true });
+        f.log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 1, tool_errors: 0, routing_tool_calls: 0,
+            completion_tool_calls: 0, _is_direct_chat: true });
+        assert.ok(f.card(), 'its one call was work: the read_file frame it never sent is still content');
+    } finally { f.close(); }
+});
+
+test('a total that lags behind the calls running keeps the row calling; an error still leads, and a finished card calls no more', () => {
+    const running = () => {
+        const record = { groupId: TASK };
+        selectCardAttempt(record, 1);
+        for (const id of ['l1', 'l2']) applyToolObservation(record,
+            frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: id, task_attempt: 1 }).toolCall);
+        return record;
+    };
+    const record = running();
+    assert.equal(noteToolHostMetrics(record, { calls: 1, errors: 0 }).phase, 'calling', 'a total sent while two calls ran');
+    assert.equal(noteToolHostMetrics(running(), { calls: 1, errors: 1 }).phase, 'warn');
+    record.finished = true;
+    assert.equal(noteToolHostMetrics(record, {}).phase, 'result', 'the ending rests every call');
+    applyToolObservation(record, frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: 'l1', task_attempt: 1 }).toolCall);
+    assert.equal(toolEvidenceView(record.toolFold).phase, 'result', 'a repeated start cannot revive it');
+});
+
+test('a later attempt\'s call rests the calls an earlier one numbered, before any selection: none says calling again', () => {
+    const record = { groupId: TASK, controlEpisode: { retained: true } };
+    selectCardAttempt(record, 1);
+    const call = (type, id, attempt, extra = {}) => applyToolObservation(record,
+        frame(type, TASK, { tool: 'read_file', tool_call_id: id, task_attempt: attempt, ...extra }).toolCall);
+    const status = id => record.toolFold.calls.get(`tool:${TASK}:host-${id}`).status;
+    call('tool_call_started', 'h1', 1);
+    call('tool_call_started', 'h2', 2);
+    assert.equal(status('h1'), 'unknown', 'the newer attempt supersedes the call the earlier one was making');
+    assert.equal(call('tool_call_finished', 'h2', 2, { duration_sec: 0.1 }).phase, 'result', 'nothing earlier says calling again');
+    call('tool_call_started', 'h1', 1);  // its start repeated late
+    call('tool_call_started', 'h3', 1);  // a start of the earlier attempt after the newer one ran
+    assert.deepEqual([status('h1'), status('h3'), toolEvidenceView(record.toolFold).phase], ['unknown', 'unknown', 'result']);
+    assert.deepEqual([record.cardAttempt, record.controlEpisode], [1, { retained: true }], 'a call selects no attempt or control');
+    call('tool_call_timeout', 'h3', 1);
+    call('tool_call_finished', 'h1', 1, { duration_sec: 2 });
+    assert.deepEqual([status('h1'), status('h3')], ['ok', 'wait_ended'], 'a late wait and a late outcome still fold');
+});
+
+test('a first selection or adoption of a later attempt rests the calls an earlier one numbered, and only those', () => {
+    for (const [name, tell] of [['selected first', selectCardAttempt], ['adopted', adoptCardAttempt]]) {
+        const record = { groupId: TASK, items: [] };
+        const start = (id, attempt) => applyToolObservation(record, frame('tool_call_started', TASK,
+            { tool: 'read_file', tool_call_id: id, ...(attempt != null && { task_attempt: attempt }) }).toolCall);
+        const status = id => record.toolFold.calls.get(`tool:${TASK}:host-${id}`).status;
+        start('f1', 1);
+        start('u1');
+        tell(record, 2);
+        assert.deepEqual([status('f1'), status('u1')], ['unknown', 'calling'], `${name}: an unnumbered call may be its own`);
+        applyToolObservation(record, frame('tool_call_timeout', TASK, { tool: 'read_file', tool_call_id: 'f1', task_attempt: 1 }).toolCall);
+        assert.equal(status('f1'), 'wait_ended', `${name}: its late wait still folds`);
+    }
+});
+
+test('a retry can prove its zero on the first whole read, even without a prior gap row', async () => {
+    const history = [];
+    const f = fixture(history, undefined, 1, { timelineText: true });
+    try {
+        f.emit('chat', { task_id: TASK, role: 'assistant', is_progress: true, content: 'Reading the source.' });
+        f.log({ type: 'task_started', task_attempt: 2 });
+        f.log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 0, rounds: 1 });
+        const zero = /<dt>Tool calls<\/dt><dd>0/;
+        assert.doesNotMatch(f.facts(TASK), zero);
+        history.push(toolCarrier({ observations: [], coverage: { ...wholeRead, matched: 0, shown: 0 } },
+            { task_attempt: 2, ts: '2026-09-15T12:00:09Z' }));
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.match(f.facts(TASK), zero);
+        assert.equal(f.rows(TASK).some(row => /tool call|Tool history/.test(row.textContent)), false);
+    } finally { f.close(); }
+});
+
+test('a previous attempt total cannot settle a new live call before the retry selection', () => {
+    const record = { groupId: TASK, items: [] };
+    selectCardAttempt(record, 1);
+    noteToolHostMetrics(record, { calls: 12, errors: 0 });
+    const next = frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: 'next', task_attempt: 2 });
+    assert.equal(applyToolObservation(record, next.toolCall).phase, 'calling');
+    assert.equal(record.cardAttempt, 1);
+});
+
+test('a retry\'s explicit zero stays hidden until a whole read since proves it: the gap row leaves, Details or Supervision say it', async () => {
+    for (const session of [false, true]) {
+        const id = session ? CHILD : TASK;
+        const history = [];
+        const f = fixture(history, undefined, 1, { timelineText: true });
+        try {
+            if (session) {
+                f.census(managed());
+                f.emit('chat', childNote({ content: 'Reading the source.', model: 'coordinator', executor_route: 'claude' }));
+            } else {
+                f.emit('chat', { task_id: TASK, role: 'assistant', is_progress: true, content: 'Reading the source.' });
+            }
+            const log = row => f.log({ task_id: id, ...row });
+            const zero = session ? /<dt>Supervision<\/dt><dd>1 round · 0 tool calls/ : /<dt>Tool calls<\/dt><dd>0/;
+            const titles = () => f.rows(id).map(node => node.querySelector('.chat-live-line-title')?.textContent || '');
+            const toolRows = () => titles().filter(words => /tool call|Tool history/.test(words));
+            const read = async (coverage, revision) => {
+                history.splice(0, history.length, toolCarrier({ observations: [], coverage },
+                    { task_id: id, task_attempt: 2, ts: `2026-09-15T12:00:0${revision}Z`, ...(session && kidLineage) }));
+                await f.instance.refreshHistory({ revision });
+                await new Promise(setImmediate);
+            };
+            log({ type: 'task_started', task_attempt: 1 });
+            log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 0, rounds: 1 });
+            assert.match(f.facts(id), zero);
+            log({ type: 'task_started', task_attempt: 2 });
+            log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 0, rounds: 1 });
+            assert.doesNotMatch(f.facts(id), /<dt>Tool calls<\/dt><dd>0|0 tool calls/, 'the retry leaves the zero unproven');
+            if (session) f.card(id).querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+            assert.deepEqual(toolRows(), [], 'an unproven zero draws no row');
+            await read({ ...wholeRead, matched: 0, shown: 0, gaps: ['unreadable_source'] }, 1);
+            assert.deepEqual(toolRows(), ['Tool history incomplete'], 'a failed read says its gap');
+            await read({ ...wholeRead, matched: 0, shown: 0 }, 2);
+            assert.deepEqual(toolRows(), [], 'the whole read since the retry heals the gap and draws no zero');
+            assert.match(f.facts(id), zero, 'the proven zero is a fact of the card');
+            if (!session) {
+                f.log({ ...final, type: 'task_done', status: 'completed', task_attempt: 2, tool_calls: 0, rounds: 1 });
+                assert.deepEqual(toolRows(), [], 'the ending draws no zero row either');
+                assert.match(f.facts(id), zero);
+            }
+        } finally { f.close(); }
+    }
+});
+
+test('a lane learned late repaints only a count it changes, and says whether it did', () => {
+    const { noteCardLane } = settledCard;
+    assert.equal(typeof noteCardLane, 'function');
+    let writes = 0, painted = 0;
+    const write = fn => { writes++; fn(); };
+    const empty = { groupId: TASK, items: [], write };
+    selectCardAttempt(empty, 1);
+    assert.deepEqual([noteCardLane(empty, 1), writes], [false, 0], 'no count on the card: nothing to repaint');
+    // An explicit zero of attempt one without a fold: the lane makes that attempt a retry, so the zero leaves Details.
+    const zero = { groupId: TASK, items: [], write, paintMeta: () => { painted++; } };
+    selectCardAttempt(zero, 1);
+    const metric = { task_id: TASK, type: 'task_metrics_event', task_attempt: 1, tool_calls: 0 };
+    foldCardMetrics(zero, metric, cardMetricFacts(metric));
+    assert.deepEqual([zero.toolFold, zero.attemptMetrics.toolCalls], [undefined, 0]);
+    assert.deepEqual([noteCardLane(zero, 1), writes, painted, zero.toolsRetried], [true, 1, 1, true]);
+    assert.deepEqual([noteCardLane(zero, 1), noteCardLane(zero, 0), writes], [false, false, 1], 'a known lane and attempt return at once');
+    // A known lane naming a newer attempt moves the boundary: a whole read before it no longer proves the count.
+    const known = { groupId: TASK, items: [], write };
+    selectCardAttempt(known, 1, 1);
+    noteCardLane(known, 1, 2);
+    const read = toolCarrier({ observations: allCalls.slice(0, 3), coverage: wholeRead });
+    upsertToolFoldRow(known, foldCardMetrics(known, read, cardMetricFacts(read, 3)).summary, '12:00:00', TS);
+    assert.deepEqual([known.toolCallsAtLeast, known.items[0].headline], [null, '3 tool calls']);
+    assert.equal(noteCardLane(known, 2, 4), true);
+    assert.deepEqual([known.toolCallsAtLeast, known.items[0].headline], [3, '≥3 tool calls']);
+    const before = writes;
+    assert.deepEqual([noteCardLane(known, 2, 5), writes], [false, before], 'the same attempt again changes nothing');
+    // The first lane learned after a whole read: the attempt it assumed was the first is a retry, so the read proves no count.
+    const assumed = { groupId: TASK, items: [], write };
+    selectCardAttempt(assumed, 1);
+    const whole = toolCarrier({ observations: allCalls.slice(0, 2), coverage: wholeRead });
+    upsertToolFoldRow(assumed, foldCardMetrics(assumed, whole, cardMetricFacts(whole, nextRevisionOrder())).summary, '12:00:00', TS);
+    assert.equal(assumed.items[0].headline, '2 tool calls');
+    assert.deepEqual([noteCardLane(assumed, 1), assumed.toolCallsAtLeast, assumed.items[0].headline], [true, 2, '≥2 tool calls']);
+});
+
+test('a recycled card keeps no attempt high-water mark or census count from the cycle before it', () => {
+    const record = { portalCalls: 9 };
+    applyToolObservation(record, { key: 'a', status: 'calling', receipt: false, tool: 'read_file', attempt: 3, live: true });
+    assert.equal(record.toolsAttempt, 3);
+    clearStickyCardState(record);
+    assert.deepEqual([record.toolsAttempt, record.portalCalls], [undefined, undefined]);
+    applyToolObservation(record, { key: 'b', status: 'calling', receipt: false, tool: 'read_file', attempt: 1, live: true });
+    const view = toolEvidenceView(record.toolFold);
+    assert.deepEqual([view.phase, view.atLeast, record.toolsRetried], ['calling', false, null],
+        'the new cycle\'s first attempt runs and is no retry');
 });

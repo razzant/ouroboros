@@ -3018,11 +3018,12 @@ def test_open_calls_row_growing_above_the_read_line_keeps_that_line_in_place(roo
     assert abs(after['lineBottom'] - before['lineBottom']) <= 2, (before, after)
 
 
-def test_open_calls_row_with_only_a_summary_keeps_focus_through_reconnect_and_a_new_run(room_ui):
+@pytest.mark.parametrize('arrival', ['state-first', 'history-first', 'no-evidence', 'focus-moved'])
+def test_open_calls_row_with_only_a_summary_keeps_focus_through_reconnect_and_a_new_run(room_ui, arrival):
     """A reader opens the Notes row that so far holds only the host's own total and focuses it from the keyboard.
-    The socket drops and, while it is closed, the room's history gains the next attempt with its two real calls.
-    After the normal reconnect that same row shows the new count, is open, holds the reader's focus and names
-    both calls (DESIGN principle 6: fresh data holds the row being read, focus and disclosure)."""
+    Reconnect reads state and history independently: the new attempt's census ends the old count even while
+    history is still out. Its real calls adopt the open node in either order. If no calls arrive, the row leaves
+    and only a reader who remained on it is focused on its parent (DESIGN principle 6)."""
     page = room_ui['page']
     transport = Transport(page, activities=[activity('calls')], details={'calls': {'task_id': 'calls', 'status': 'running'}})
     open_app(room_ui, transport, viewport={'width': 390, 'height': 844})
@@ -3046,6 +3047,7 @@ def test_open_calls_row_with_only_a_summary_keeps_focus_through_reconnect_and_a_
     page.keyboard.press('Enter')
     opened = wait_toolfold_notes(page, '', lambda s: s['open'] and s['focused'], 'the summary row open and focused')
     assert '3 tool calls' in opened['head'] and 'read_file' in opened['body'] and opened['toggles'] == 1, opened
+    toggle.evaluate('node => { window.__rwOpenCalls = node; }')
 
     # While the socket is closed the room's history gains the second attempt with its two settled calls.
     observations = [{'key': f'tool:calls:retry-{index}', 'tool': tool, 'receipt': False, 'fact': 'settled',
@@ -3059,12 +3061,70 @@ def test_open_calls_row_with_only_a_summary_keeps_focus_through_reconnect_and_a_
                     'coverage': {'task_id': 'calls', 'source': 'logs/tools.jsonl', 'shown': 2, 'matched': 2,
                                  'quota_met': False, 'gaps': [], 'archives_bounded': False, 'archives': 0,
                                  'archives_available': 0, 'live_size': 2048, 'live_window': 2048}}}
+    has_calls = arrival in ('state-first', 'history-first')
     count = transport.disconnect(hold_reconnect=True)
-    transport.history[1] = [progress('calls', note, 11, ts=_ts(11, 1), narration=True), evidence]
-    transport.await_reconnect(count, release_held=True)
+    wait_facts(page, 'main', lambda f: f['tone'] == 'offline', 'the dropped connection')
+    transport.history[1] = [progress('calls', note, 11, ts=_ts(11, 1), narration=True)]
+    if has_calls:
+        transport.history[1].append(evidence)
+    transport.set('calls', task_attempt=2)
+    # The member projection reads its physical attempt from these raw facts. Its Standard badge also proves
+    # the page applied A2; merely seeing the response in Playwright would not establish that order.
+    transport.raw['calls'] = {'task_attempt': 2, 'standard_retry': True}
+
+    def reconnect_history(request):
+        url = urlparse(request.url)
+        return url.path == '/api/chat/history' and parse_qs(url.query).get('reason') == ['reconnect']
+
+    routes = []
+    state_first = arrival != 'history-first'
+    pattern = '**/api/chat/history*' if state_first else '**/api/state*'
+
+    def hold(route):
+        if not state_first or reconnect_history(route.request):
+            routes.append(route)
+        else:
+            route.fallback()
+
+    page.route(pattern, hold)
+    held_request = reconnect_history if state_first else lambda r: urlparse(r.url).path == '/api/state'
+    with page.expect_request(held_request) as requested:
+        transport.await_reconnect(count, release_held=True)
+    held = setup_browser.held_route(page, lambda: routes, requested.value, 'GET')
+
+    new_state = page.locator('.chat-live-card[data-task-id="calls"][data-standard-retry="1"]')
+    if state_first:
+        new_state.wait_for(state='attached')
+        settle_frames(page)
+        pending = page.evaluate(_TOOLFOLD_NOTES, '')
+        assert pending['toggles'] == 1 and pending['open'] and pending['focused'], pending
+        assert '3 tool calls' not in pending['head'] and 'read_file' not in pending['body'], pending
+        assert toggle.evaluate('node => node === window.__rwOpenCalls')
+        if arrival == 'focus-moved':
+            page.locator('#chat-input').focus()
+        page.unroute(pattern, hold)
+        transport._history(held)
+    else:
+        wait_toolfold_notes(page, '', lambda s: '2 tool calls' in s['head'], 'history painted before the census')
+        assert new_state.count() == 0
+        assert toggle.evaluate('node => node === window.__rwOpenCalls && document.activeElement === node')
+        page.unroute(pattern, hold)
+        for route in routes:
+            transport._state(route)
+        new_state.wait_for(state='attached')
+
+    if not has_calls:
+        after = wait_toolfold_notes(page, '', lambda s: s['toggles'] == 0, 'the empty calls row retired')
+        assert after['rows'] == opened['rows'] - 1, after
+        if arrival == 'focus-moved':
+            assert page.locator('#chat-input').evaluate('node => node === document.activeElement')
+        else:
+            assert after['disclosureFocused'], after
+        return
 
     wait_toolfold_notes(page, '', lambda s: '2 tool calls' in s['head'], 'the two calls in the row header')
     settle_frames(page)
     after = page.evaluate(_TOOLFOLD_NOTES, '')
     assert after['toggles'] == 1 and after['open'] and after['focused'], after
+    assert toggle.evaluate('node => node === window.__rwOpenCalls')
     assert 'fetch_ledger' in after['body'] and 'notify_owner' in after['body'], after

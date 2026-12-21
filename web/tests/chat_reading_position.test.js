@@ -4369,6 +4369,163 @@ test('the next step of a wheel begun at the very end follows a reply that landed
     }
 });
 
+test('focusing a visible control during forward travel does not cancel the remaining glide into a reply', t => {
+    const { feed, reading, frame, wheel, gap, reply, feedHeard, last } = endRoom(t);
+    wheel(20); reply(300); wheel(20); frame();
+    feedHeard.get('focusin')({ type: 'focusin', target: last });
+    feed.scrollTop += 40; reading.observe();
+    for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+    assert.deepEqual([reading.stick, gap()], [true, 0]);
+});
+
+test('a focus revealing an earlier control under the glide a downward step still owes ends following there: neither the glide\'s rest nor a reply takes it off screen', t => {
+    // The next step toward newer followed a reply landed between two steps begun at the very end; Shift+Tab to a control
+    // above meanwhile was read as that glide's own scroll: following stood at the control, and the glide's rest pulled
+    // the reader back to the end.
+    for (const how of ['wheel', 'PageDown']) for (const above of [30, 250]) {
+        const { feed, reading, frame, wheel, key, gap, reply, addRow, feedHeard, last, writes } = endRoom(t);
+        const control = addRow({ historyId: 'chat:control', y: feed.scrollTop - above, height: 30 });
+        feed.children.splice(feed.children.indexOf(last), 0, feed.children.pop());  // drawn above the newest message
+        const step = () => (how === 'wheel' ? wheel(20) : key('PageDown'));
+        step(); reply(300); step(); frame();  // its glide toward the reply still owed
+        const began = reading.stick;
+        feedHeard.get('focusin')({ type: 'focusin', target: control });  // Shift+Tab to it
+        feed.scrollTop -= above; reading.observe(); frame();  // the engine reveals it
+        for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+        reply(300); frame(); frame();
+        assert.deepEqual([began, reading.stick, gap(), control.getBoundingClientRect().top, writes],
+            [true, false, above + 600, 0, []], `${how}, ${above} px above`);
+    }
+});
+
+test('a wheel toward newer gliding on to the very end follows a reply, unless a focus reveals a control just above it: read before the glide rests or with its last step, following ends there', t => {
+    // The glide's scrolls followed wherever they reached: the focus revealed within 48 px of the end was taken for one of
+    // them, and following stood, or began, at the control; the reply then took it off screen.
+    const expected = { 'none': [true, true, 0, -330] };
+    for (const focus of ['none', 'before the glide rests', 'after it rests', 'read with its last step']) {
+        const { feed, reading, frame, wheel, gap, reply, addRow, feedHeard, last } = endRoom(t);
+        const control = addRow({ historyId: 'chat:control', y: feed.scrollTop - 30, height: 30 });
+        feed.children.splice(feed.children.indexOf(last), 0, feed.children.pop());
+        feed.scrollTop -= 200; reading.observe(); frame(); frame();  // 200 px short of the end, not following
+        const glide = by => { feed.scrollTop += by; reading.observe(); frame(); };
+        wheel(20); frame(); glide(100);
+        if (focus === 'read with its last step') feed.scrollTop += 100;  // at the end, its scroll still to come
+        else glide(100);  // at the end: following begins
+        if (focus === 'after it rests') for (let i = 0; i < SETTLE_FRAMES; i++) frame();
+        const landed = reading.stick;
+        if (focus !== 'none') {
+            feedHeard.get('focusin')({ type: 'focusin', target: control });
+            feed.scrollTop -= 30; reading.observe(); frame();
+        }
+        for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+        reply(300); frame(); frame();
+        assert.deepEqual([landed, reading.stick, gap(), control.getBoundingClientRect().top],
+            expected[focus] || [focus !== 'read with its last step', false, 330, 0], focus);
+    }
+});
+
+// A follower's room (followRoom), kept scrollable or made too short to scroll (`short`: everything fits, the end is the
+// start). `reply(by)`: a reply `by` px tall lands below; `step(by)`: the feed's own scroll by `by`, heard on its frame;
+// `touch(type, y, target)`: a finger on `target` (the row read unless given), as the document and the feed hear it.
+function swipeRoom(t, short) {
+    const room = followRoom(t);
+    const { feed, reading, frame, picture, row, last, docHeard, feedHeard } = room;
+    if (short) {
+        picture.y = 0; row.y = 100; last.y = 250; feed.scrollHeight = feed.clientHeight;
+        reading.stick = true; reading.scroll(); frame(); frame();
+    }
+    return { ...room,
+        reply: by => reading.mutate(() => { feed.scrollHeight += by; return true; }, { remoteContent: true }),
+        step: by => { feed.scrollTop += by; reading.observe(); frame(); },
+        touch: (type, y, target = row) => {
+            const event = { type, target, timeStamp: 100, touches: type === 'touchend' ? [] : [{ clientX: 150, clientY: y }] };
+            if (type !== 'touchmove') docHeard.get(type)(event);
+            if (type !== 'touchend') feedHeard.get(type)(event);
+        } };
+}
+
+test('a swipe toward newer from a followed end follows a reply that lands after its frame, through the finger\'s later moves and its lift, on a feed too short to scroll as well', t => {
+    // At the end it owed no glide, so its first scroll into the reply was read as no gesture's: a move away from the end,
+    // as find in page's. Following ended under the finger, and the reply stayed below once it lifted.
+    for (const short of [false, true]) {
+        for (const sixty of ['heard before its touchmove', 'heard after it', 'moved before it, heard after it']) {
+            const { feed, reading, frame, gap, writes, reply, step, touch } = swipeRoom(t, short);
+            touch('touchstart', 300); touch('touchmove', 260); frame();  // at the end it moves nothing
+            reply(300);  // under the finger: nothing pulled
+            step(80);  // its scroll into the reply
+            if (sixty === 'heard before its touchmove') { step(60); touch('touchmove', 200); }
+            if (sixty === 'heard after it') { touch('touchmove', 200); step(60); }
+            if (sixty === 'moved before it, heard after it') {
+                feed.scrollTop += 60; touch('touchmove', 200); reading.observe(); frame();
+            }
+            const held = [reading.stick, gap(), [...writes]];
+            touch('touchend');
+            for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+            assert.deepEqual([held, reading.stick, gap()], [[true, 160, []], true, 0],
+                `${short ? 'a short feed' : 'a scrollable one'}, the next 60 px ${sixty}`);
+        }
+    }
+});
+
+test('a swipe from a followed end, a reply landed under it, leaves that end as it turns toward older, reverses, is a box\'s own or is followed by a focus revealing a control above; held still, it follows once it lifts', t => {
+    // The neighbours of the test before: only a finger's own move toward newer reads on toward the end.
+    for (const short of [false, true]) {
+        for (const how of ['held still', 'toward older', 'toward newer, then back', 'a box\'s own',
+            'a control revealed above where it reached', 'a control revealed above where it began']) {
+            if (short && how === 'a control revealed above where it began') continue;  // nothing lies above the start
+            const { feed, reading, frame, gap, last, addRow, feedHeard, reply, step, touch } = swipeRoom(t, short);
+            const control = how.startsWith('a control') ? addRow({ historyId: 'chat:control',
+                y: feed.scrollTop + (how.endsWith('reached') ? 50 : -30), height: 30 }) : null;
+            if (control) feed.children.splice(feed.children.indexOf(last), 0, feed.children.pop());
+            let box = null, text;
+            if (how === 'a box\'s own') {  // a box in the newest message that can still scroll
+                feed.ownerDocument.defaultView.getComputedStyle = node => ({ overflowAnchor: 'none', overflowY: node?.overflowY || 'visible' });
+                const rect = (top, height) => ({ top, bottom: top + height, left: 0, right: 400, width: 400, height });
+                box = { inFeed: true, isConnected: true, parentElement: last, overflowY: 'auto', clientHeight: 65, scrollHeight: 500,
+                    scrollTop: 0, getBoundingClientRect: () => rect(last.getBoundingClientRect().top + 60, 65),
+                    getClientRects: () => [box.getBoundingClientRect()], contains: node => node === box || node === text,
+                    querySelectorAll: () => [], closest: () => null };
+                text = { inFeed: true, isConnected: true, parentElement: box, closest: () => null,
+                    getBoundingClientRect: () => rect(box.getBoundingClientRect().top + 10, 20), getClientRects: () => [text.getBoundingClientRect()] };
+            }
+            const boxStep = by => { box.scrollTop += by; feedHeard.get('scroll')({ type: 'scroll', target: box, timeStamp: 200 }); frame(); };
+            touch('touchstart', 300, text);
+            if (how !== 'held still') touch('touchmove', how === 'toward older' ? 340 : 260, text);
+            frame();
+            reply(300);
+            if (how === 'toward older') { step(-80); touch('touchmove', 400); step(-60); }
+            if (how === 'toward newer, then back') { step(80); touch('touchmove', 320); step(-60); }
+            if (how === 'a box\'s own') { boxStep(80); touch('touchmove', 200, text); boxStep(60); }
+            if (control) {
+                step(80);
+                feedHeard.get('focusin')({ type: 'focusin', target: control });
+                feed.scrollTop = control.y; reading.observe(); frame();  // the engine reveals it
+            }
+            touch('touchend', 0, text);
+            for (let i = 0; i < GLIDE_FRAMES + 3; i++) frame();
+            const want = { 'held still': [true, 0], 'toward older': [false, short ? 300 : 440],
+                'toward newer, then back': [false, 280], 'a box\'s own': [false, 300],
+                'a control revealed above where it reached': [false, 250, 0],
+                'a control revealed above where it began': [false, 330, 0] }[how];
+            const seen = [reading.stick, gap(), ...(control ? [control.getBoundingClientRect().top] : [])];
+            assert.deepEqual(seen, want, `${short ? 'a short feed' : 'a scrollable one'}, ${how}`);
+        }
+    }
+});
+
+test('a held press that carries a follower toward newer, a reply landed under it, follows that reply once it lets go, on a feed too short to scroll as well', t => {
+    // As a finger's: its move into the reply (a selection dragged below the feed) was read as a move away from the end.
+    for (const short of [false, true]) {
+        const { reading, frame, gap, writes, hold, release, reply, step } = swipeRoom(t, short);
+        hold('a held press'); frame();
+        reply(300); step(80); step(60);
+        const held = [reading.stick, gap(), [...writes]];
+        release('a held press');
+        for (let i = 0; i < SETTLE_FRAMES; i++) frame();
+        assert.deepEqual([held, reading.stick, gap()], [[true, 160, []], true, 0], short ? 'a short feed' : 'a scrollable one');
+    }
+});
+
 test('the end\'s pull farther than 48 px, no farther than a box above shrank before it was heard, ends no following', t => {
     const { feed, reading, frame, heard, row, last, writes, gap } = followRoom(t);
     row.height -= 80; last.y -= 80; feed.scrollHeight -= 80;  // a card above collapses: the end pulls the feed 80 px

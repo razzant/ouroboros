@@ -272,6 +272,38 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
     };
 }
 
+test('a lane-only metric stamp waits for real card facts and qualifies a visible count once', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 1, timelineText: true });
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    const create = t.mock.method(globalThis.document, 'createElement');
+    const metric = (task_id, fields) => r.rawWs.emit('log', { type: 'log', chat_id: 1, data: { type: 'task_metrics_event',
+        task_id, task_attempt: 1, ts: ts(2), ...fields } });
+    const lane = task_id => metric(task_id, { _is_direct_chat: true });
+    const count = task_id => metric(task_id, { tool_calls: 3, tool_call_counts: { read_file: 3 } });
+    const fold = id => walkCard(r.messages, id)?.querySelector('[data-live-timeline]')?.firstElementChild;
+    const label = id => fold(id)?.querySelector('.chat-live-line-title')?.textContent || '';
+
+    // A stored metric can qualify a later count before this task has any card content.
+    r.pushAssistant(2, { role: 'system', type: 'task_metrics_event', task_id: 'early-lane',
+        _is_direct_chat: true, task_attempt: 1, text: '', content: '' });
+    await r.instance.refreshHistory({ revision: 2 });
+    assert.ok(r.reads.length > 1, 'the history carrying the stamp was read');
+    assert.equal(create.mock.calls.some(({ result }) => result?.classList.contains('chat-live-card')), false,
+        'replaying the lane alone did not allocate even a detached card');
+    count('early-lane');
+    assert.match(label('early-lane'), /≥3 tool calls/, 'the first count adopts the previously heard direct lane');
+
+    count('late-lane');
+    assert.match(label('late-lane'), /(?<!≥)3 tool calls/);
+    lane('late-lane');
+    assert.match(label('late-lane'), /≥3 tool calls/, 'the same stamp qualifies an already visible count');
+    const node = fold('late-lane');
+    lane('late-lane');
+    assert.equal(fold('late-lane'), node);
+    assert.match(label('late-lane'), /≥3 tool calls/);
+});
+
 test('hung preferences never stall initial open, reconnect recovery, or read receipt', async (t) => {
     const r = makeReconnectRoom(t, { hangPreferences: true });
     await until(() => r.reads.length === 1);

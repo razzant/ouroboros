@@ -12,7 +12,7 @@ import { replaceScrollFade } from './scroll_fade.js';
 import { noticesBelow } from './toast.js';
 import { bindInteractionRelease, heldWithin, keepSelection, rebaseSelectionText, restoreSelection } from './selection_lifecycle.js';
 import { timelineSlot } from './chat_timeline_order.js';
-import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
+import { escapeHtmlAttr, escapeHtmlText, isoMicros } from './utils.js';
 import { insertWithReviewReadingPlace } from './review_dom_patch.js';
 import { anchorTaskId, contentTaskOf, historyNodeInRoom, timelineItemForAnchor } from './chat_history_reveal.js';
 export { keepSelection, restoreSelection };
@@ -288,6 +288,31 @@ export function liveCardProjectionChanged(before, record) {
     const after = captureLiveCardProjection(record);
     if (!before || !after) return before !== after;
     return before.some((value, index) => value !== after[index]);
+}
+
+/** Compare one history paint with the mounted presentation it began from. An older page reports newly
+ *  shown card headings, while the latest button hears new content, not a new position or liveness alone. */
+export function captureReplayPresentation(feed, records, reportActivity, insertion) {
+    const rows = reportActivity ? new Set(feed.children) : null;
+    const head = r => r.episodeDisclosure?.isConnected ? r.episodeDisclosure.firstElementChild.textContent
+        : r.root.parentNode === feed && !r.root.hidden ? r.titleEl.textContent : null;
+    const cards = new Map([...records].map(([id, record]) => [id, reportActivity || insertion ? {
+        ...(reportActivity && { projection: captureLiveCardProjection(record), items: record.items.length, source: record.latestSourceTs }),
+        ...(insertion && { head: head(record) }),
+    } : null]));
+    return {
+        hasCard: id => cards.has(id),
+        newHeading(id, record) { const words = head(record); return words !== null && words !== cards.get(id)?.head; },
+        newActivity: quiet => reportActivity && ([...feed.children].some(node => node.classList.contains('chat-bubble') && !rows.has(node))
+            || [...records].some(([id, record]) => {
+                const before = cards.get(id);
+                if (quiet?.has(id)) return false;  // repaired only
+                // Reconciliation can change liveness or placement of words already seen; that is no arrival.
+                return record.root?.isConnected && (record.items.length > (before?.items || 0)
+                    || (!before?.projection || isoMicros(record.latestSourceTs) > isoMicros(before.source))
+                        && liveCardProjectionChanged(before?.projection || null, record));
+            })),
+    };
 }
 
 // The expanded state belongs to the card's one disclosure, the "Details" button; the summary band
@@ -1128,31 +1153,44 @@ export function resetToolFoldRow(record, journal) {
     record.paintTimeline?.(record);
 }
 
-// Folded rows whose estimate a new attempt retired, kept until the selecting pass has folded what it carries.
+// A retired estimate's slot survives the selecting pass and any ongoing reconnect read in its room.
 const retiringRows = new WeakSet();
 
-/** A selection that leaves only the old estimate retires the folded row once the pass that selected it ends: the same
- *  pass (a reconnect's history, foldCardMetrics) can fold the new attempt's calls, and a row they upsert keeps its key,
- *  its expansion and the reader's focus. A row really gone hands the focus it held to the disclosure holding the Notes,
- *  without scrolling; its paint keeps the reading place (timelineScroll, keepPlace), and the count of Notes and the work
- *  the card shows follow it (chat.js `paintNotes`): the pass that selected painted them while the row still stood. */
+/** The new attempt has no evidence yet. During a reconnect, retire the estimate immediately but let history fill
+ *  its existing slot, preserving the node, expansion and focus in either arrival order. The room supplies the
+ *  catch-up promise, which settles on paint, failure or cancellation. An ordinary selection can fill the slot
+ *  in its synchronous pass. If neither supplies evidence, retire the row and update Notes in the viewport write. */
 export function retireToolFoldRow(record) {
     const row = record.items?.find(item => item.dedupeKey === toolFoldKey(record));
     if (!row || retiringRows.has(row)) return;
     retiringRows.add(row);
-    queueMicrotask(() => {
-        if (!retiringRows.delete(row)) return;
+    if (record.toolHistory?.()) {
+        const headline = tx('Tool calls');
+        Object.assign(row, { headline, fullHeadline: headline, fullBody: tx('Loading saved history…'), phase: 'result' });
+        record.paintTimeline?.(record);
+    }
+    const settle = () => {
+        if (!retiringRows.has(row)) return;
+        const pending = record.toolHistory?.();
+        if (pending) { void pending.then(settle); return; }
+        retiringRows.delete(row);
         const index = record.items.indexOf(row), el = record.timelineEl;
         if (index < 0) return;
         const node = Array.from(el?.children || []).find(child => child.dataset?.liveLineKey === String(row.lineKey || ''));
-        const focused = Boolean(node?.contains(el.ownerDocument?.activeElement));
+        const doc = el?.ownerDocument, active = doc?.activeElement;
+        const focused = node?.contains(active);
         record.items.splice(index, 1);
         record.expandedLineKeys?.delete(row.lineKey);
         // A writer outside a frame (chat.js `write`).
         (record.write || (write => write()))(() => { record.paintTimeline?.(record); record.paintNotes?.(); });
-        const episode = el?.parentElement?.open ? el.parentElement.querySelector(':scope > summary') : null;
-        if (focused) (episode || record.disclosureEl)?.focus?.({ preventScroll: true });
-    });
+        if (!focused || doc.hasFocus?.() === false || (doc.activeElement !== active && doc.activeElement !== doc.body)) return;
+        const room = record.toolFocusRoom?.();
+        if (record.toolFocusRoom && !room) return;
+        const episode = el.parentElement?.open ? el.parentElement.querySelector(':scope > summary') : null;
+        const target = episode || record.disclosureEl;
+        (target?.isConnected ? target : room)?.focus?.({ preventScroll: true });
+    };
+    queueMicrotask(settle);
 }
 
 /** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. The row
