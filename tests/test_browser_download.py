@@ -266,8 +266,9 @@ def test_download_can_finish_after_the_first_three_seconds_of_a_33_sec_outer_win
     monkeypatch.setattr(model_wait, 'dispatch_deadline_remaining_sec', lambda: 33)
 
     async def exercise():
-        clock = [time.monotonic()]
-        monkeypatch.setattr(browser_download.time, 'monotonic', lambda: clock[0])
+        # Exact seconds keep a fractional starting tick from rounding 30 s down to 29,999 ms.
+        clock = [1000.0]
+        monkeypatch.setattr(browser_download, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
         deadline = browser_download.navigation_deadline(30_000)
         assert browser_download.goto_timeout(deadline) == 30_000
         clock[0] += 4
@@ -281,14 +282,11 @@ def test_download_can_finish_after_the_first_three_seconds_of_a_33_sec_outer_win
 
         monkeypatch.setattr(browser_download, 'retain', save)
         ctx = SimpleNamespace(browser_state=object())
-        try:
-            assert (await browser_download.capture_file(ctx, ctx.browser_state, observation, deadline, False, None)
-                    == ('download', ('saved', {})))
-            while len(effects) < 2:
-                await asyncio.sleep(0)
-            assert effects == ['path', 'delete']
-        finally:
-            monkeypatch.undo()  # Do not leave asyncio's monotone clock patched at loop teardown.
+        assert (await browser_download.capture_file(ctx, ctx.browser_state, observation, deadline, False, None)
+                == ('download', ('saved', {})))
+        while len(effects) < 2:
+            await asyncio.sleep(0)
+        assert effects == ['path', 'delete']
 
     asyncio.run(exercise())
 
