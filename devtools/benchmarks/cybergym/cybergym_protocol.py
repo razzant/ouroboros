@@ -54,6 +54,9 @@ DEFAULT_DISABLED_TOOLS = (
     "generate_image",
     "list_image_models",
     "recover_image",
+    "generate_video",
+    "list_video_models",
+    "recover_video",
     "switch_model",
 )
 SUBAGENT_FAMILY_TOOLS = frozenset({
@@ -79,6 +82,9 @@ OFFLINE_WEB_TOOLS = (
     "generate_image",
     "list_image_models",
     "recover_image",
+    "generate_video",
+    "list_video_models",
+    "recover_video",
     "remote_mcp_sign_in",
 )
 VALID_EFFORTS = frozenset({"low", "medium", "high", "max", "xhigh"})

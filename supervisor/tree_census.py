@@ -242,8 +242,8 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
     panel still finishes and attaches its verdict. Missing or unknown
     provenance, ordinary delegations, author research copies, author model
     attempts, tool/process/merge/executor custody and unreadable custody keep
-    holding. Retained raised sends without a receiver are not writers, even
-    with unresolved cost; this pure classification applies to every consumer.
+    holding. An accepted remote job whose local response ended, or a retained raised send with no receiver,
+    is not a writer even with unresolved cost. All consumers use the same classification.
     The empty default is the complete census for every other consumer.
     """
     from supervisor.queue_transitions import budget_pause_fact, queued_admitted_dispatch
@@ -365,6 +365,8 @@ def _model_handoff(attempt, member_results, for_continue):
 
     if attempt.get("state") not in {"dispatched", "unresolved"}:
         return None
+    if attempt["state"] == "unresolved" and attempt.get("local_response_ended") is True:
+        return None  # Job receipt returned or unbound send raised; tool claims are checked separately.
     consumer = attempt.get("local_answer_consumer_id")
     retirements = member_results.get(str(attempt.get("task_id") or ""), {}).get("retired_model_consumers") or {}
     retired = retirements.get(consumer) if consumer else None
