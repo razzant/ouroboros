@@ -163,9 +163,8 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     page.locator("#page-chat .cx-chip").click()
 
 
-# A wide room reads in one column (DESIGN "A wide room reads in one column"; owner 27.11: "one width for the
-# conversation", variant A; 29.11: margins at the sides, the dialogue in the centre). Read from the objects, never the
-# formula: the bar's first capsule and last control, every row in view and the composer field share the column's edges.
+# DESIGN "A wide room reads in one column": the rows and composer share the column's edges;
+# the bar's first capsule and last control keep the room's ordinary inset.
 COLUMN_ROWS = [row for i in range(8) for row in (
     {"role": "user", "text": f"Question {i}: " + "an owner's line long enough to fill its bubble to the cap " * 4,
      "ts": f"2026-11-29T10:{i:02}:00Z"},
@@ -203,20 +202,23 @@ def settle_room(page, project=False):
     return page.evaluate(ROOM_COLUMN, project)
 
 
-def assert_one_column(m, inset):
-    """The column's edges are the field's; the bar's ends and every row in view keep to them, the feed and both of the
-    room's edges (the bar's and the composer's) to the room. ``inset`` None: wide, both voices in view."""
+def assert_one_column(m, inset, side=None):
+    """The column's edges are the field's; every row in view keeps to them, the bar's ends to the room's ordinary inset
+    (``side``; the column's ``inset`` where the room is not wider), the feed and both of the room's edges (the bar's and
+    the composer's) to the room. ``inset`` None: wide, both voices in view."""
     start, end = m["field"]
     assert m["ouroboros"] or m["owner"], ("rows in view", m)
     assert inset is not None or (m["ouroboros"] and m["owner"]), ("both voices in view", m)
-    for name, x in [("the bar's first capsule", m["start"])] + [("an Ouroboros row", x) for x in m["ouroboros"]]:
-        assert abs(x - start) <= 1, (name, "starts at the column's start", m)
-    for name, x in [("the bar's last control", m["end"])] + [("an owner's row", x) for x in m["owner"]]:
-        assert abs(x - end) <= 1, (name, "ends at the column's end", m)
+    for x in m["ouroboros"]:
+        assert abs(x - start) <= 1, ("an Ouroboros row starts at the column's start", m)
+    for x in m["owner"]:
+        assert abs(x - end) <= 1, ("an owner's row ends at the column's end", m)
     if inset is None:  # wide: one column of --room-reading-width, centred in the room
         assert abs(end - start - 960) <= 1 and abs((start - m["left"]) - (m["right"] - end)) <= 1, ("centred", m)
     else:  # not wider than the column: the ordinary inset, the scrollbar inside it
         assert abs(start - m["left"] - inset) <= 1 and abs(m["right"] - end - inset) <= 1, ("the ordinary inset", m)
+    side = inset if side is None else side
+    assert abs(m["start"] - m["left"] - side) <= 1 and abs(m["right"] - m["end"] - side) <= 1, ("the bar's ends", m)
     assert abs(m["feed"][0] - m["left"]) <= 1 and abs(m["feed"][1] - m["right"]) <= 1, ("the feed spans the room", m)
     assert m["edges"]["bar"] and m["edges"]["composer"], ("both of the room's edges are drawn", m)
     assert all(abs(a - m["left"]) <= 1 and abs(b - m["right"]) <= 1 for a, b in m["edges"]["bar"] + m["edges"]["composer"]), m
@@ -236,25 +238,27 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     open_app(ui)
     page.wait_for_selector("#chat-messages .chat-bubble.assistant")
     wide = settle_room(page)
-    assert_one_column(wide, None)
-    assert wide["start"] - wide["left"] > 200, ("the margins are the room's, not a narrow inset", wide)
+    assert_one_column(wide, None, max(16, 4 + wide["lane"]))
+    assert wide["field"][0] - wide["left"] > 200, ("the margins are the room's, not a narrow inset", wide)
     # The margins are the feed's: a wheel over one scrolls the conversation.
     feed = page.locator("#chat-messages")
     top = feed.evaluate("el => { el.scrollTop = el.scrollHeight; return el.scrollTop; }")
-    page.mouse.move((wide["left"] + wide["start"]) / 2, 450)
+    page.mouse.move((wide["left"] + wide["field"][0]) / 2, 450)
     page.mouse.wheel(0, -400)
     page.wait_for_function("(top) => document.getElementById('chat-messages').scrollTop < top", arg=top)
-    # What hangs under the bar ends where its contents end: the search sheet and the work list.
+    # Under the bar the search sheet ends at the column's end; the work list hangs from the status capsule, at most a
+    # reading column wide (room_work.css).
     page.keyboard.press("ControlOrMeta+f")
     page.wait_for_selector("#page-chat .chat-find:not([hidden])")
     sheet = page.locator("#page-chat .chat-find").bounding_box()
-    assert abs(sheet["x"] + sheet["width"] - wide["end"]) <= 1 and sheet["x"] >= wide["start"] - 1, (sheet, wide)
+    column_start, column_end = wide["field"]
+    assert abs(sheet["x"] + sheet["width"] - column_end) <= 1 and sheet["x"] >= column_start - 1, (sheet, wide)
     page.keyboard.press("Escape")
     page.locator("#page-chat .rw-trigger").click()
     page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
         return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
     shade = page.locator("#page-chat .rw-shade:not(.cx-shade)").bounding_box()
-    assert abs(shade["x"] - wide["start"]) <= 1.5 and abs(shade["x"] + shade["width"] - wide["end"]) <= 1.5, (shade, wide)
+    assert abs(shade["x"] - wide["start"]) <= 1.5 and abs(shade["width"] - 960) <= 1.5, (shade, wide)
     setup_browser.capture(page, f"room-column-wide-{engine}")
     page.keyboard.press("Escape")
     # Back at the latest row, so a phone's composer is at rest: reading back folds its row and moves its field aside
@@ -274,22 +278,25 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     assert settle_room(page)["pad"] == ["104px", "102px"]
     page.evaluate("delete document.documentElement.dataset.telegramFullscreen")
     # A classic scrollbar wider than that inset (Firefox, a system bar shown always): the inset makes room for it with
-    # some air beside it, and the rows still end at the field's edge. WebKit draws the widened lane; headless Chromium
-    # hides scrollbars, so its lane stays none.
+    # some air beside it, and the rows still end at the field's edge; a wide room's bar keeps that inset beside it.
+    # WebKit draws the widened lane; headless Chromium hides scrollbars, so its lane stays none.
     page.add_style_tag(content="::-webkit-scrollbar { width: 17px !important; }")
-    for width, height, layout, inset in ((390, 844, "stack", 12), (900, 700, "docked", 16)):
+    sizes = ((390, 844, "stack", 12), (900, 700, "docked", 16), (1800, 900, "docked", None))
+    for width, height, layout, inset in sizes:
         page.set_viewport_size({"width": width, "height": height})
         page.wait_for_function("(layout) => document.documentElement.dataset.layout === layout", arg=layout)
         classic = settle_room(page)
         assert classic["lane"] == (17 if engine == "webkit" else 0), classic
-        assert_one_column(classic, max(inset, 4 + classic["lane"]))
+        side = max(inset or 16, 4 + classic["lane"])  # the ordinary inset; a wide room centres its column past it
+        assert_one_column(classic, side if inset else None, side)
         assert classic["air"] >= 3.5, ("the rows keep air beside the scrollbar", classic)
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(request, monkeypatch, engine):
-    """A Project dragged wider than the column gathers its bar, rows, composer and search into its own column; on a
-    phone its search spans its bar at a Project's phone inset, which keeps every bar control at the touch minimum."""
+    """A Project dragged wider than the column gathers its rows, composer and search into its own column, its bar's
+    capsules at its edges and its work list a reading column wide; on a phone its search spans its bar at a Project's
+    phone inset, which keeps every bar control at the touch minimum."""
     monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
     ui = request.getfixturevalue("subscription_ui")
     page = ui["page"]
@@ -299,18 +306,26 @@ def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(reque
     page.route("**/api/projects?id=*", lambda route: answer_projects(
         route, [{"id": "column", "name": "A project", "chat_id": 101, "lifecycle": "active"}]))
     open_app(ui)
-    page.evaluate("document.documentElement.style.setProperty('--project-panel-width', '1200px')")
+    page.evaluate("document.documentElement.style.setProperty('--project-panel-width', '1100px')")
     page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: {id: 'column', name: 'A project'}}}))")
     page.wait_for_function("""() => { const p = document.getElementById('project-panel'), t = getComputedStyle(p).transform;
         return p.classList.contains('open') && !p.hidden && (t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)'); }""")
     page.wait_for_selector("#project-panel .chat-messages .chat-bubble.assistant")
     wide = settle_room(page, True)
-    assert wide["right"] - wide["left"] > 1100, ("a Project wider than the column", wide)
-    assert_one_column(wide, None)
+    assert wide["right"] - wide["left"] > 960 + 2 * (16 + wide["lane"]), ("a Project wider than its column", wide)
+    assert_one_column(wide, None, 16 + wide["lane"])
     page.keyboard.press("ControlOrMeta+f")
     page.wait_for_selector("#project-panel .chat-find:not([hidden])")
     sheet = settle_room(page, True)["sheet"]
     assert abs(sheet[1] - wide["field"][1]) <= 1 and sheet[0] >= wide["field"][0] - 1, ("the sheet ends at the column", sheet, wide)
+    page.keyboard.press("Escape")
+    page.locator("#project-panel .rw-trigger").click()
+    page.wait_for_function("""() => { const s = document.querySelector('#project-panel .rw-shade:not(.cx-shade)');
+        return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    shade = page.locator("#project-panel .rw-shade:not(.cx-shade)").bounding_box()
+    # A jump's Back leads the bar (wide["start"]); the list hangs from the status capsule itself (room_work.js).
+    status = page.locator("#project-panel .project-panel-bar .app-page-title-row").first.bounding_box()
+    assert abs(shade["x"] - status["x"]) <= 1.5 and abs(shade["width"] - 960) <= 1.5, ("the work list", shade, status)
     page.keyboard.press("Escape")
     # On a phone the Project covers Main at its phone inset (14px: its focus corners keep 3px from the screen's edge; or the
     # scrollbar its feed draws plus 4px where that is wider), so its bar keeps every control at the touch minimum at 320px;

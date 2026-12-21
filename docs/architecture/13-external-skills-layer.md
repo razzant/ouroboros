@@ -52,7 +52,7 @@ ClawHub lands atomically by file hash. Direct review precedes `ensure_skill_depe
 
 Composition/`PRODUCER_RESULT_SOURCE_JSON` vs `FULL_RESULT_SOURCE_JSON`: `tools/tool_result.py`, `loop_tool_execution.py`.
 
-`skills/desktop_agents/lib/`: `store.py` reserves chats atomically. `cursor.py` needs idle on the socket unless Send Now may interrupt. `cursor_history.py` checks shared input and pages messages. `codex.py` queues only on explicit `next_turn`, reads state with its cursor. Bounded rollout reads outside the lock let the sending room verify a take after expiry without changing records, attribution or retention. `notices.py` rechecks deferred pointers.
+`skills/desktop_agents/lib/`: `store.py` reserves chats atomically. `cursor.py` checks interruptions, `cursor_history.py` mixed input and pages. `authority.py` hosts `codex_inbox.py`: `now` offers one letter to a turn registered by `../codex_receiver/`; only `next_turn` queues. `codex.py` checks uptake outside locks, bounded and read-only even after expiry. `reports.py` shapes results; `notices.py` rechecks rooms.
 
 ### Extension import and isolation
 

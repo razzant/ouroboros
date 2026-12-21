@@ -44,12 +44,14 @@ dependencies = [
     "huggingface_hub",
     # Set a floor for unlocked Hub installs; Python 3.10 cache guidance is in docs/DEPLOYMENT.md.
     "filelock>=4.3.3; python_version >= '3.11'",
-    # 1.11.1 fixes GHSA-g2cf-gvmv-xqv6 (multipart charset) and GHSA-r9ph-x68w-rx5r (route end) but
-    # needs Python 3.11+. Python 3.10 keeps exactly 1.6.0, which ouroboros/starlette_backport.py
-    # patches with both upstream fixes; the module and this branch retire together.
+    # Starlette 1.11.2 and python-multipart 0.0.37 carry the current advisory fixes but need Python 3.11+.
+    # Python 3.10 keeps exactly Starlette 1.6.0 and python-multipart 0.0.32, which
+    # ouroboros/starlette_backport.py and multipart_backport.py patch with the upstream fixes that reach
+    # them; the modules and these branches retire together.
     "starlette==1.6.0; python_version < '3.11'",
-    "starlette>=1.11.1; python_version >= '3.11'",
-    "python-multipart",
+    "starlette>=1.11.2; python_version >= '3.11'",
+    "python-multipart==0.0.32; python_version < '3.11'",
+    "python-multipart>=0.0.37; python_version >= '3.11'",
     # Pillow 13 (decoder security fixes) has no Python 3.10 wheels. An installed app whose
     # bundled interpreter is still 3.10 keeps the last 12.x line so its in-app Update keeps
     # working; that branch stays vulnerable until the app is reinstalled (docs/DEPLOYMENT.md).
@@ -169,6 +171,7 @@ ouroboros = [
     "mermaid_env/*.mjs",
     "mermaid_env/*.tar.gz",
     "mermaid_env/*-LICENSE",
+    "python-multipart-LICENSE",
     "unpack_evidence.README.md",
 ]
 web = [

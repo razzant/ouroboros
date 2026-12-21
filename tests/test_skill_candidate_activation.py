@@ -455,6 +455,9 @@ def test_missing_grants_leave_the_new_files_installed_and_waiting(world, monkeyp
 
 
 def test_a_worker_asks_the_server_to_follow_when_an_extension_gives_way_to_another_type(world, monkeypatch):
+    from ouroboros.extension_companion import is_server_process
+
+    assert not is_server_process(), "An earlier test left pytest acting as the server"
     for path in world.source.iterdir():
         path.unlink()
     (world.source / "SKILL.md").write_text(

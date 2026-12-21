@@ -458,7 +458,10 @@ def test_a_timed_hurry_refusal_fades_only_where_its_words_are_cut(toast_ui, tmp_
     facts = {}
     reason = 'The task has not confirmed its current action. ' * 36 + 'Try again after confirmation.'
     try:
-        page.route('**/api/tasks/timed-hurry/hurry', lambda route: route.fulfill(json={'ok': False, 'error': reason}))
+        # A refusal as the gateway answers one (task_hurry.py): 409, its words and reason code. A 200 without `ok: true`
+        # reads as an unconfirmed acknowledgement (task_control_menu.js hurryTaskAction).
+        page.route('**/api/tasks/timed-hurry/hurry', lambda route: route.fulfill(
+            status=409, json={'error': reason, 'task_id': 'timed-hurry', 'reason_code': 'cancel_pending'}))
         assert page.evaluate("""async () => {
             const { hurryTaskAction } = await import('/static/modules/task_control_menu.js');
             return hurryTaskAction('timed-hurry');

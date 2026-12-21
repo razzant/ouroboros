@@ -222,6 +222,8 @@ def test_the_wait_end_names_no_late_address_where_no_turn_can_get_one(tmp_path, 
     slow.release.set()  # the wait has ended: the worker settles before any assertion could strand it
     _settled(logs)
     [entry], [waited] = trace["tool_calls"], [row for row in _rows(logs) if row["type"] == "tool_call_timeout"]
+    from ouroboros.post_task_synthesis import task_tool_metrics
+    assert task_tool_metrics(trace)["wait_ended_invocation_ids"] == [waited["invocation_id"]]
     assert (hint := late_hint(None, waited)) and hint not in entry["result"], "no later address named"
     assert entry["result"] == waited["result_preview"] and "TOOL_TIMEOUT" in entry["result"]
     if why == "unsaved-wait-end-record":

@@ -176,7 +176,6 @@ def onboarding(monkeypatch, tmp_path):
 
 
 def test_reopened_roster_preview_projects_only_its_comparison_assignments(onboarding, monkeypatch):
-    from types import SimpleNamespace
     from ouroboros.gateway import onboarding as gw_onboarding
     from ouroboros.remote_placement import COMPUTERS_KEY, NEW_SESSIONS_KEY
 
@@ -192,10 +191,6 @@ def test_reopened_roster_preview_projects_only_its_comparison_assignments(onboar
     monkeypatch.setattr(gw_onboarding, "_prepared_settings", lambda _body, _read, _stored: (current, current, set(), {}, ""))
     monkeypatch.setattr(gw_onboarding, "install_catalog_kept", lambda _document: True)
 
-    async def no_live_discovery(_settings, **_kwargs):
-        return SimpleNamespace(model_settings={}, source="configured_by_owner", diagnostics=[]), None
-
-    monkeypatch.setattr(gw_onboarding, "resolve_install_preset", no_live_discovery)
     response = onboarding.client.post("/api/onboarding/subagents/preview",
                                       json={SUBAGENTS_SETTING: roster, "subscriptionsConnected": False})
     assert response.status_code == 200, response.text
@@ -2659,6 +2654,157 @@ def test_connected_subscriptions_keep_the_installs_own_catalog_and_generate_only
         assert after == shown
     else:
         assert shown == canonical(catalog) == after, (shown, after)
+
+
+# ---------------------------------------------------------------------------
+# Start saves the list the wizard showed (owner 2026-12-20): a posted list that is empty (Off too), holds a
+# Reviewer mark (a switched-off one too) or whose empty pool the owner confirmed picks no reviewer seat at all
+# (``keeps_posted``). The account and model-list checks and the save judge stay; an unmarked list sent without the
+# confirmation still gains the preset's reviewers (test_completion_validates_but_never_replaces_owner_edited_actor_rows).
+# ---------------------------------------------------------------------------
+
+_CODEX_ONLY = {
+    "daemon": {"state": "running"},
+    "harnesses": [{"id": "codex", "status": "ok", "enabled": True,
+                   "models": [{"id": "gpt-5.6-sol"}, {"id": "gpt-5.6-terra"}, {"id": "gpt-5.5"}]}],
+    "profiles": _routed("codex"),
+}
+# The Codex reviewer the preset recommends for that list, marked and switched off. Before, it stood for the seat,
+# left no reviewer switched on and refused the whole Start (503 preset_failed_pool_validation), confirmed or not.
+_OFF_REVIEWER = {"subagent_id": "review-codex", "recommended_use": "Reviews changes as a second opinion.",
+                 "route": {"kind": "agent_session", "target_id": "codex=gpt-5.6-sol"}, "effort": "medium",
+                 "review_eligible": True, "enabled": False}
+
+
+def _shown_then_started(onboarding, catalog, **extra):
+    """The wizard's preview of ``catalog`` and the Start that sends what it showed, with the same ``extra``."""
+    draft = {**WIZARD_PAYLOAD, "subscriptionsConnected": True, SUBAGENTS_SETTING: catalog, **extra}
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["diagnostics"] == []  # no seat was picked, so none was omitted either
+    shown = preview.json()["available_subagents"]
+    return shown, onboarding.client.post("/api/onboarding/complete", json={**draft, SUBAGENTS_SETTING: shown})
+
+
+def _seats(done) -> list:
+    surfaces = done.json()["preset"]["receipt"]["surfaces"]
+    return [*surfaces["triad"], *surfaces["scope"]]
+
+
+@pytest.mark.parametrize("catalog, extra", [
+    ({"enabled": True, "items": []}, {}),
+    ({"enabled": False, "items": []}, {}),
+    ({"enabled": True, "items": [_OWN_ROW]}, {"allow_empty_review_pool": True}),
+], ids=["emptied", "off", "confirmed-unmarked"])
+def test_a_list_left_without_reviewers_is_saved_as_shown_and_picks_no_reviewer(onboarding, catalog, extra):
+    from ouroboros.configured_subagents import configured_subagents_dict, normalize_configured_subagents
+    from ouroboros.reviewer_slot_config import review_pool_rows
+
+    generated = onboarding.client.post("/api/onboarding/subagents/preview",
+                                       json={**WIZARD_PAYLOAD, "subscriptionsConnected": True})
+    assert generated.status_code == 200, generated.text  # no list sent, the one not read yet: the preset's reviewers
+    assert [row["route"]["target_id"] for row in generated.json()["available_subagents"]["items"]
+            if row.get("review_eligible")] == ["claude=claude-opus-5-5", "codex=gpt-5.6-sol"]
+    shown, done = _shown_then_started(onboarding, catalog, **extra)
+    assert shown == configured_subagents_dict(normalize_configured_subagents(catalog)[0])
+    assert done.status_code == 200, done.text
+    saved = onboarding.saved()
+    assert json.loads(saved[SUBAGENTS_SETTING]) == shown
+    assert review_pool_rows(saved) == []  # Main reviews alone, as Choose access said
+    assert _seats(done) == [] and done.json()["preset"]["receipt"]["review_pool"] == []
+    assert json.loads(saved[SUBAGENTS_RECEIPT_KEY])["surfaces"]["triad"] == []
+    assert onboarding.calls["snapshot"] == 3  # every request still verified the accounts and their model lists
+
+
+def test_task_only_subscription_cannot_supplement_an_unmarked_draft(onboarding):
+    onboarding.calls["snapshot_payload"] = {
+        "daemon": {"state": "running"},
+        "harnesses": [{"id": "agy", "status": "unavailable", "enabled": True,
+                       "models": [{"id": "gemini-helium-high"}]}],
+        "profiles": {"profiles": [_profile("agy", "work")], "harnessAccounts": [],
+                     "accountPools": [_pool("agy", {"kind": "none", "reason": "no default credential store"})]},
+    }
+    shown, refused = _shown_then_started(onboarding, {"enabled": True, "items": [_OWN_ROW]})
+    assert [row["subagent_id"] for row in shown["items"]] == ["owner-helper"]
+    assert refused.status_code == 400 and refused.json()["code"] == "empty_review_pool"
+    assert not onboarding.settings_path.exists()
+    _, done = _shown_then_started(onboarding, shown, allow_empty_review_pool=True)
+    assert done.status_code == 200 and _seats(done) == []
+    assert json.loads(onboarding.saved()[SUBAGENTS_SETTING]) == shown
+
+
+def test_a_switched_off_recommended_reviewer_is_saved_as_shown_once_confirmed(onboarding):
+    from ouroboros.reviewer_slot_config import review_pool_rows
+
+    onboarding.calls["snapshot_payload"] = _CODEX_ONLY
+    shown, done = _shown_then_started(onboarding, {"enabled": True, "items": [_OFF_REVIEWER]},
+                                      allow_empty_review_pool=True)
+    assert [(row["subagent_id"], row.get("review_eligible"), row.get("enabled")) for row in shown["items"]] == [
+        ("review-codex", True, False)]  # no twin, no second Codex reviewer switched on beside it
+    assert done.status_code == 200, done.text
+    saved = onboarding.saved()
+    assert json.loads(saved[SUBAGENTS_SETTING]) == shown
+    # The receipt records the saved Reviewer mark; what reviews is the live pool, which skips a switched-off row.
+    assert json.loads(saved[SUBAGENTS_RECEIPT_KEY])["review_pool"] == ["review-codex"]
+    assert review_pool_rows(saved) == []
+    assert _seats(done) == []
+
+
+def test_without_the_confirmation_a_switched_off_reviewer_meets_the_save_judge_and_nothing_is_written(onboarding):
+    onboarding.calls["snapshot_payload"] = _CODEX_ONLY
+    draft = {**WIZARD_PAYLOAD, "subscriptionsConnected": True,
+             SUBAGENTS_SETTING: {"enabled": True, "items": [_OFF_REVIEWER]}}
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)
+    assert preview.status_code == 200, preview.text  # shown as posted: the wizard asks for the confirmation itself
+    done = onboarding.client.post("/api/onboarding/complete", json=draft)
+    assert done.status_code == 400, done.text
+    assert done.json()["code"] == "empty_review_pool"
+    assert not onboarding.settings_path.exists()
+
+
+def test_no_replacement_reviewer_is_required_after_the_owner_removes_the_last_row(onboarding):
+    draft = {**WIZARD_PAYLOAD, "subscriptionsConnected": True}
+    onboarding.calls["snapshot_payload"] = _CODEX_ONLY
+    first = onboarding.client.post("/api/onboarding/subagents/preview", json=draft).json()
+    assert any(row.get("review_eligible") for row in first["available_subagents"]["items"])
+    harness = {**_CODEX_ONLY["harnesses"][0], "models": [{"id": "gpt-6.3-astra"}]}
+    onboarding.calls["snapshot_payload"] = {**_CODEX_ONLY, "harnesses": [harness]}
+    assert onboarding.client.post("/api/onboarding/subagents/preview", json=draft).json()["code"] == "model_not_in_discovery"
+    shown, done = _shown_then_started(onboarding, {"enabled": True, "items": []},
+                                      assignments_if_unchanged=first["assignments_if_unchanged"])
+    assert done.status_code == 200 and _seats(done) == []
+    assert json.loads(onboarding.saved()[SUBAGENTS_SETTING]) == shown == {"enabled": True, "items": []}
+
+
+def test_an_emptied_list_still_waits_for_the_accounts_and_their_model_lists(onboarding):
+    draft = {**WIZARD_PAYLOAD, "subscriptionsConnected": True, SUBAGENTS_SETTING: {"enabled": True, "items": []}}
+    assert onboarding.client.post("/api/onboarding/subagents/preview", json=draft).status_code == 200
+    onboarding.calls["snapshot_payload"] = {  # the access changed before Start: Codex lists no model any more
+        "daemon": {"state": "running"},
+        "harnesses": [{"id": "codex", "status": "ok", "enabled": True, "models": [], "models_error": "harness_unavailable"}],
+        "profiles": _routed("codex"),
+    }
+    done = onboarding.client.post("/api/onboarding/complete", json=draft)
+    assert done.status_code == 503, done.text
+    assert (done.json()["code"], done.json()["can_skip"]) == ("models_unavailable", True)
+    assert not onboarding.settings_path.exists()
+
+
+def test_an_operators_catalog_with_a_switched_off_recommended_reviewer_is_kept_as_it_is(onboarding, monkeypatch):
+    from ouroboros.configured_subagents import configured_subagents_dict, normalize_configured_subagents
+
+    onboarding.calls["snapshot_payload"] = _CODEX_ONLY
+    catalog = {"enabled": True, "items": [_OFF_REVIEWER]}
+    monkeypatch.setenv(SUBAGENTS_SETTING, json.dumps(catalog))
+    draft = {**WIZARD_PAYLOAD, "subscriptionsConnected": True}
+    first = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)  # nothing sent: the operator's list
+    assert first.status_code == 200, first.text
+    shown = first.json()["available_subagents"]
+    assert shown == configured_subagents_dict(normalize_configured_subagents(catalog)[0])
+    done = onboarding.client.post("/api/onboarding/complete", json={**draft, SUBAGENTS_SETTING: shown})
+    assert done.status_code == 200, done.text
+    assert json.loads(onboarding.saved()[SUBAGENTS_SETTING]) == shown  # never another row in its place
+    assert _seats(done) == []
 
 
 # ---------------------------------------------------------------------------

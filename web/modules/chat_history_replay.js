@@ -370,6 +370,8 @@ export function timelineReadFields(summary, previous = {}) {
         fullRef: summary.fullRef || previous.fullRef || '',
         fullField: summary.fullField || previous.fullField,
         truncated: summary.truncated || previous.truncated || false,
+        ...(summary.toolCall?.fact === 'wait_ended' || previous.provisionalToolWait
+            ? { provisionalToolWait: summary.toolCall?.fact === 'wait_ended' } : {}),
         ...(summary.serviceStop ? { serviceStop: summary.serviceStop } : {}),
         childCause: cause && before && JSON.stringify(cause) === JSON.stringify(before) ? before : cause,
     };

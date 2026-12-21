@@ -945,6 +945,7 @@ def _make_timeout_result(
         "is_code_tool": is_code_tool,
         "trace_ref": trace_ref, "round_id": corr.get("round_id"),
         **invocation_fields(invocation),
+        "wait_ended": True,  # independent of saving the manifest; a handler timeout sets no such flag
         "result_meta": result_meta,
         "tool_result": tool_result,
     }

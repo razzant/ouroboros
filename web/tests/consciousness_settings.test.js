@@ -146,6 +146,52 @@ test('the facts beside the two levels name what really checks and who re-checks'
     assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: delegationOff }), settings), 'Off: Delegation is off in Agents');
 });
 
+test('a legacy mark reads where it runs as remote_placement does: @default is this computer\'s engine', () => {
+    const roster = (target_id) => ({ enabled: true, items: [{ subagent_id: 'checker', recommended_use: 'Checks flags.',
+        route: { kind: 'api_model', target_id }, delivery: 'packet', rechecks_flags: true }] });
+    const reason = (target_id, computers, extra = {}) => recheckFromSettings({ OUROBOROS_SUBAGENTS: roster(target_id),
+        ...(computers === undefined ? {} : { OUROBOROS_SUBAGENT_COMPUTERS: computers }), ...extra }).offReason;
+    const bad = ['{not json', 'null', '["lab"]', '{"other":"default"}', '{"checker":"Lab Box"}', '{"":"lab"}', { checker: 7 }];
+    // The built-in engine spelt either way reads the agent's own Engine, in either stored form, and nothing else.
+    for (const target of ['claudexor@default::codex=gpt-5.6', 'claudexor::codex=gpt-5.6']) {
+        assert.equal(reason(target), '', target);
+        assert.equal(reason(target, '{"checker":"lab"}'), 'remote_engine', target);
+        assert.equal(reason(target, { checker: 'lab' }), 'remote_engine', target);
+        assert.equal(reason(target, '{"checker":"this_computer"}'), 'remote_engine', 'a computer may be named this_computer');
+        for (const here of ['{"checker":"local"}', '{"checker":""}', '{"other":"lab"}', '{}', '']) assert.equal(reason(target, here), '', here);
+        for (const map of bad) assert.equal(reason(target, map), 'placement_unreadable', JSON.stringify(map));
+        assert.equal(reason(target, undefined, { OUROBOROS_NEW_SESSIONS_COMPUTER: 'lab' }), '', 'the Settings default never moves it');
+    }
+    // A target naming its engine needs no map; a key and a local lane never move, whatever the map says.
+    for (const map of [undefined, '{"checker":"local"}', '{not json']) assert.equal(reason('claudexor@lab::codex=gpt-5.6', map), 'remote_engine');
+    for (const target of ['openai::gpt-5.6', 'qwen3-8b (local)', 'claudexor@lab::codex=gpt-5.6 (local)']) {
+        for (const map of ['{"checker":"lab"}', '{not json']) assert.equal(reason(target, map), '', `${target} ${map}`);
+    }
+    // The host reads the agent's id and the map's keys trimmed (configured_subagents, remote_placement): so does this.
+    const placed = (extra, map) => recheckFromSettings({ OUROBOROS_SUBAGENTS: { enabled: true,
+        items: [{ ...roster('claudexor::codex=gpt-5.6').items[0], ...extra }] },
+        ...(map === undefined ? {} : { OUROBOROS_SUBAGENT_COMPUTERS: map }) }).offReason;
+    for (const map of ['{"checker":"lab"}', '{" checker ":"lab"}']) assert.equal(placed({ subagent_id: ' checker ' }, map), 'remote_engine', map);
+    assert.equal(placed({ subagent_id: ' checker ' }, '{"checker":"local"}'), '');
+    // An API row's route.engine: absent, null or empty leaves the map to decide. Any other value, a blank one too, the
+    // host's route grammar refuses (route_spec._engine), so the mark never runs: Off, never trimmed into a local check.
+    const routed = (engine) => ({ route: { kind: 'api_model', target_id: 'claudexor::codex=gpt-5.6', engine } });
+    for (const engine of [undefined, null, '']) {
+        assert.equal(placed(routed(engine)), '', String(engine));
+        assert.equal(placed(routed(engine), '{"checker":"lab"}'), 'remote_engine', String(engine));
+    }
+    for (const engine of ['lab', 'default', 'local', 'this_computer', ' ']) assert.equal(placed(routed(engine), '{"checker":"local"}'), 'remote_engine', JSON.stringify(engine));
+    const settings = { OUROBOROS_SUBAGENTS: roster('claudexor@default::codex=gpt-5.6') };
+    assert.match(secondCheckWords(recheckFromSettings(settings), settings), /\(from Agents\)$/);
+    const away = { ...settings, OUROBOROS_SUBAGENT_COMPUTERS: '{"checker":"lab"}' };
+    assert.equal(secondCheckWords(recheckFromSettings(away), away), 'Off: the legacy marked agent runs on a remote engine');
+    const unread = { ...settings, OUROBOROS_SUBAGENT_COMPUTERS: '{"checker":"default"}' };
+    assert.equal(secondCheckWords(recheckFromSettings(unread), unread), 'Off: engine placement map is unreadable');
+    // An explicit Second check choice speaks first, wherever the legacy mark would read.
+    const chosen = { ...away, OUROBOROS_MODEL_SAFETY_RECHECK: 'anthropic::claude-opus-5.5' };
+    assert.equal(secondCheckWords(recheckFromSettings(chosen), chosen), 'claude-opus-5.5');
+});
+
 test('secondCheckMore explains blind second opinion wherever the second check can run, the default Off included', () => {
     const unmarked = { enabled: true, items: FIXTURE.settings.OUROBOROS_SUBAGENTS.items.map((item) => ({ ...item, rechecks_flags: false })) };
     const more = 'Runs blind on the same masked call only when the Safety Supervisor flags an action '
