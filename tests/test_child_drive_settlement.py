@@ -808,6 +808,117 @@ def test_a_family_launch_the_pass_did_not_name_keeps_the_drive_until_its_files_a
     assert saved == {"before", "after"}, "the last bytes are in canonical custody, not only in the trash"
 
 
+class _StartsImport:
+    """This process's one import of inherited records, on its own thread as the server's start runs it, kept from
+    ending until ``finish()``. With ``landed``, its records are already in the ownership set while it still runs."""
+
+    def __init__(self, monkeypatch, data, *, landed=False):
+        self.data, self.thread, self.reached, self.release = data, None, threading.Event(), threading.Event()
+        real = owned_shutdown.import_inherited_records
+
+        def held(root):
+            records = real(root) if landed else None
+            self.reached.set()
+            assert self.release.wait(30), "the import was never let go"
+            return records if landed else real(root)
+
+        monkeypatch.setattr(owned_shutdown, "import_inherited_records", held)
+
+    def start(self):
+        self.thread = owned_shutdown.start_inherited_import(self.data)
+        assert self.thread is not None and self.reached.wait(30) and owned_shutdown.inherited_import_running()
+
+    def finish(self):
+        self.release.set()
+        if self.thread is not None:
+            self.thread.join(30)
+            assert not self.thread.is_alive() and not owned_shutdown.inherited_import_running()
+
+
+@pytest.mark.parametrize("door", ["pass", "free"])
+def test_a_read_taken_while_the_starts_import_runs_keeps_every_drive_and_publishes_nothing(tmp_path, monkeypatch, door):
+    """Until this process's one import of inherited records has ended, the ownership set does not name what an
+    older release left running. A pass whose read was taken meanwhile keeps every drive, also once the import
+    has ended (its read is older than those records), spends no settlement attempt and publishes nothing; the
+    next pass reads a set that names them. Here a command an older release left is indexed, writes its last bytes
+    and is stopped while that pass runs: the next pass saves them."""
+    from ouroboros import workspace_executor
+
+    data, drive = _finished_family(tmp_path, "task_drives")
+    later = _drive(data, "task_drives", "zeta")  # another finished work, next in the pass's order
+    write_task_result(data, "zeta", "completed", child_drive_root=str(later))
+    _process_table(monkeypatch)
+    notes = artifacts.task_artifact_dir_path(drive, TASK) / "notes.txt"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("before", encoding="utf-8")
+    record = _older_releases_command(data, monkeypatch, "sibling", 7_455_321)
+    importing = _StartsImport(monkeypatch, data)
+    real_look, looked = task_custody.drive_use_observation, []
+
+    def look(use, drive_root, task_id):
+        proof = real_look(use, drive_root, task_id)
+        looked.append(task_id)
+        if looked == [TASK]:  # once the first drive is judged: the import lands, its command writes and is stopped
+            importing.finish()
+            assert [entry["task_id"] for entry in owned_shutdown.owned_records(data)] == ["sibling"]
+            notes.write_text("after", encoding="utf-8")
+            workspace_executor._forget_process(record)
+            assert owned_shutdown.owned_records(data) == []
+        return proof
+
+    monkeypatch.setattr(task_custody, "drive_use_observation", look)
+    options = ({"budget": headless.DRIVE_SETTLEMENTS_PER_PASS, "after": "", "rested": {}, "rest": {}} if door == "pass"
+               else {"budget": None, "only": [TASK, "zeta"], "progress": lambda _report: None})
+    importing.start()
+    try:
+        report = headless.prune_task_drives(data, retention_days=0, live=not_live, guard=_queue_guard(), stop=lambda: False, **options)
+    finally:
+        importing.finish()
+
+    assert report["pruned"] == [] and looked == [TASK, "zeta"], report
+    assert report["skipped"] == [{"task_id": task, "reason": drive_use.PROCESS_PENDING} for task in (TASK, "zeta")]
+    assert report["cursor"] == "" and not {"custody_pending", "under_q_sec"} & report.keys(), "no attempt was spent"
+    assert not _canonical(data, "notes.txt").exists() and drive.is_dir() and later.is_dir(), "nothing was published"
+    report = headless.prune_task_drives(data, retention_days=0, live=not_live, guard=_queue_guard(), stop=lambda: False, **options)
+    assert [row["task_id"] for row in report["pruned"]] == [TASK, "zeta"], report
+    assert _canonical(data, "notes.txt").read_text(encoding="utf-8") == "after"
+
+
+@pytest.mark.parametrize(("kind", "door"), [("headless", "pass"), ("task_drives", "free")])
+def test_a_moves_read_taken_while_the_starts_import_runs_keeps_the_drive(tmp_path, monkeypatch, kind, door):
+    """The same holds for a read a move takes itself. The import indexes a command an older release left, the
+    command writes its last bytes into a file the move already published, and the owner stops it: its record is
+    gone again before any read could name it. The move's read was taken while the import ran, so the drive
+    stays, and the next look saves both versions."""
+    from ouroboros import workspace_executor
+
+    data, drive = _finished_family(tmp_path, kind)
+    _process_table(monkeypatch)
+    notes = artifacts.task_artifact_dir_path(drive, TASK) / "notes.txt"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("before", encoding="utf-8")
+    record = _older_releases_command(data, monkeypatch, "sibling", 7_455_321)
+    importing = _StartsImport(monkeypatch, data, landed=True)
+
+    def indexed_written_stopped():
+        assert _canonical(data, "notes.txt").read_text(encoding="utf-8") == "before", "the files were saved first"
+        importing.start()  # its record is in the set; the import's thread has not ended
+        assert [entry["task_id"] for entry in owned_shutdown.owned_records(data)] == ["sibling"]
+        notes.write_text("after", encoding="utf-8")
+        workspace_executor._forget_process(record)  # what a confirmed stop leaves: no record file, no entry in the set
+        assert owned_shutdown.owned_records(data) == []
+
+    guard = _queue_guard(lambda entry: entry == 1 and indexed_written_stopped())
+    try:
+        assert _through(door, data, kind, guard)[1] == {"task_id": TASK, "reason": drive_use.PROCESS_PENDING}
+    finally:
+        importing.finish()
+    assert drive.is_dir() and guard.entries == [1]
+    assert "path" in _through(door, data, kind)[1] and not drive.exists()
+    saved = {path.read_text(encoding="utf-8") for path in _canonical(data, "notes.txt").parent.glob("notes*")}
+    assert saved == {"before", "after"}, "the last bytes are in canonical custody, not only in the trash"
+
+
 @pytest.mark.parametrize("ended", [True, False])
 @pytest.mark.parametrize("door", ["pass", "free"])
 def test_a_hold_the_passs_read_names_is_asked_of_the_family_alone_before_it_keeps_a_drive(tmp_path, monkeypatch, door, ended):

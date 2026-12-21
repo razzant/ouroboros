@@ -259,6 +259,7 @@ class _LaunchUse(NamedTuple):
     ledgers: dict
     evaluated: set
     named: dict  # {owner: the ids of the launch rows and ownership records that name it in this read}
+    importing: bool  # taken while this process's import of inherited records ran: the set did not name them yet
 
 
 class DriveUse:
@@ -492,9 +493,11 @@ class DriveUse:
         """Read the existing custody union once; remember the inputs each owner actually used.
         ``owners`` (a move's family) are the only tasks whose launches and records are then observed."""
         from ouroboros.launch_custody import read_custody, retained_processes
+        from ouroboros.owned_shutdown import inherited_import_running
         from ouroboros.process_custody import custody_record_id
 
         stamps, common, ledgers, named = {}, set(), {}, defaultdict(set)
+        importing = inherited_import_running()  # asked before any carrier is read
 
         def watch(*paths, shared=False):
             for path in paths:
@@ -520,7 +523,8 @@ class DriveUse:
         for entry in custody.records:
             if owner := str(entry.get("owner_task") or entry.get("task_id") or ""):
                 named[owner].add(str(entry.get("record_id") or ""))
-        return _LaunchUse(_process_holds(found), stamps, common, inputs, ledgers, {id(row) for row in custody.rows}, named)
+        return _LaunchUse(_process_holds(found), stamps, common, inputs, ledgers, {id(row) for row in custody.rows}, named,
+                          importing)
 
     def _launch_sample(self, use):
         """The custody union this proof may use, and why no read of it stood (``""`` when one did).
@@ -544,22 +548,32 @@ class DriveUse:
         leaves no hold of its own. That read answers ``PROCESS_PENDING``; the next pass names the launch from its
         start and publishes what the drive holds then. One probe proves every work of a drive in turn, so the
         measure is the pass's read the probe was given (``for_move``), not a cache a work's own read replaces.
+
+        Until this process's one import of inherited records has ended (``owned_shutdown.inherited_import_running``,
+        asked before the carriers are read), the ownership set does not name what an older release left running,
+        and a record that import indexes can be stopped and gone again before any read names it. A read taken
+        meanwhile answers ``PROCESS_PENDING`` for every family: the pass's read for the whole pass, also once the
+        import has ended, and a move's own read for that move. A process that starts no import is not affected.
         """
         launches = self._launches.get("read")
         if launches is None and not self.moving:
             launches = self._launches["read"] = self._read_launches()
             self._drive_ledgers.clear()  # which rows the union covered may have changed
         known, reads = (self._known if self.moving else launches), 0
+        if known is not None and known.importing:
+            return known, PROCESS_PENDING  # the pass's read is older than what the start's import indexes
         if launches is not None and any(launches.holds.get(task) for task in use.stamps):
             launches = None  # the pass's read may clear a family, never keep one
         if not self.moving:
-            return (self._read_launches(use.stamps) if launches is None else launches), ""
+            if launches is None:
+                launches = self._read_launches(use.stamps)
+            return launches, PROCESS_PENDING if launches.importing else ""
         while True:
             if launches is None:
                 self._launches, self._drive_ledgers = {}, {}  # this probe's own from here on, never the pass's
                 launches, reads = self._read_launches(use.stamps), reads + 1
-                if known is not None and any(launches.named.get(task, _NO_LAUNCH) - known.named.get(task, _NO_LAUNCH)
-                                             for task in use.stamps):
+                if launches.importing or known is not None and any(
+                        launches.named.get(task, _NO_LAUNCH) - known.named.get(task, _NO_LAUNCH) for task in use.stamps):
                     return launches, PROCESS_PENDING
             # Other ledgers are rechecked only for the work that their ownership rows name.
             paths = launches.common.union(*(launches.inputs.get(task, ()) for task in use.stamps))
