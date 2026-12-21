@@ -189,10 +189,6 @@ def checkpoint_projection(state, ctx, call, spare):
     route.update(active_model=call.active_model, active_model_override=call.active_model,
                  active_use_local=call.active_use_local, active_use_local_override=call.active_use_local,
                  active_context_mode=call.active_context_mode, active_role_override=role)
-    if getattr(call, "overload_trial", False) and (trial := route["route_choice"].get("overload_trial")) and trial.get("cut"):
-        # Resume on the spare's own rows, even when the primary follows Main. The walk still excludes the spent trial.
-        route.update(route_choice={**route_choice.explicit("fallback"), "overload_trial": trial},
-                     _lead_role=role, _lead_return_from=None, _pending_handover_reason=None)
     if (primary := getattr(call, "fallback_is_primary", None)) is not None:
         route.update(route_choice=fallback_trial_choice(ctx, call), _route_facts_pending="",
                      _lead_role=role, _lead_cause=fallback_cause(call.fallback_entry_failure or {}),

@@ -132,8 +132,8 @@ def test_auto_never_pins_the_account_that_served_the_failed_request(main_call, m
     assert run.usage["primary_return_results"][0]["actual_binding"] == (MODEL, False, "")
 
 
-@pytest.mark.parametrize("remote", [False, True])
-def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monkeypatch, clock, remote):
+@pytest.mark.parametrize("remote,partial", [(False, False), (True, False), (False, True)])
+def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monkeypatch, clock, remote, partial):
     bind = observation.record_primary_return_request
 
     def change(*args, **kwargs):
@@ -143,10 +143,41 @@ def test_live_pin_change_after_selection_prevents_trial_dispatch(main_call, monk
         monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "new-pin", "fallback": ["account-b"]}))
 
     monkeypatch.setattr(observation, "record_primary_return_request", change)
+    row, state = _cut()
+    row["message"]["content"] = "spare fragment"
     run = _scripted_round(main_call, monkeypatch, [SIBLING], {
-        A: [_overload(), _says("unexpected")], B: [_step(clock, 400), _says("stayed")]})
+        A: [_overload(), _says("unexpected")], B: [_step(clock, 400), (row, state) if partial else _says("stayed")]})
     assert run.sent == [(A, "account-a"), (B, "account-b"), (B, "account-b")]
     assert run.usage["primary_return_results"][0]["status"] == "no_accepted_response"
+    if partial:
+        from ouroboros.observability import latest_llm_response_text
+
+        assert latest_llm_response_text(main_call[0].drive_root, "task-one") == "spare fragment"
+        assert not latest_llm_response_text(main_call[0].drive_root, "task-one", for_answer=True)
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_owner_choice_during_refused_trial_gets_the_next_send(main_call, monkeypatch, clock, before):
+    from ouroboros import owner_model
+    from ouroboros.owner_mailbox import KIND_OWNER_MODEL, write_owner_message
+
+    def switch():
+        monkeypatch.setattr(owner_model, "read_current", lambda _: {"owner_model": {"action": "set", "request_id": "new"},
+            "metadata": {"lead": {"model": THIRD, "use_local": False, "source": "owner"}}})
+        assert write_owner_message(main_call[0].drive_root, "owner_model", "task-one", msg_id="owner_model:new", kind=KIND_OWNER_MODEL)
+        return _overload()
+
+    if before:
+        original = observation.claim_return
+        def claim(call, reservation):
+            switch()
+            return original(call, reservation)
+        monkeypatch.setattr(observation, "claim_return", claim)
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload(), switch],
+        B: [_step(clock, 400), _says("unexpected")], C: [_says("selected")]}, served={C: "account-c"})
+    expected = [A, B, C] if before else [A, B, A, C]
+    assert run.models[:len(expected)] == expected and run.text == "selected" and B not in run.models[2:]
 
 
 def test_checkpoint_retains_delay_not_permission_to_override_a_control(clock):
@@ -285,7 +316,7 @@ def test_placement_is_visible_on_both_projections(main_call, monkeypatch, clock)
     assert all(str(payload["messages"]).count("[PROJECT_PLACEMENT moved]") == 1 for payload, _ in run.uploads[2:])
 
 
-@pytest.mark.parametrize("change", ["none", "words", "model"])
+@pytest.mark.parametrize("change", ["none", "words", "model", "yield"])
 def test_cut_checkpoint_resumes_spare_walk_without_replaying_primary(main_call, monkeypatch, clock, change):
     from ouroboros import loop_output_exhaustion as recovery
     from ouroboros import owner_model, working_checkpoint
@@ -317,8 +348,21 @@ def test_cut_checkpoint_resumes_spare_walk_without_replaying_primary(main_call, 
                 C: [_says("selected")]}
 
     monkeypatch.setattr(working_checkpoint, "save_model_call", watch)
+    if change == "yield":
+        from ouroboros import loop
+        from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted
+
+        original = loop._call_round_model
+        def interrupt(call):
+            if call.output_recovery_fallback:
+                monkeypatch.setattr(loop, "_call_round_model", original)
+                raise ModelWaitInterrupted(OWNER_WORDS_WAITING)
+            return original(call)
+        monkeypatch.setattr(loop, "_call_round_model", interrupt)
     run = _scripted_round(main_call, monkeypatch, [SIBLING], script, served={C: "account-c"})
     assert run.models == [A, B, A, B] and "_return_claim" not in saved[0]["usage"]
+    assert native in [r.get("nativeContinuation") for r in run.uploads[-1][0]["messages"]]
+    assert "length limit before any visible text" in str(run.uploads[-1][0]["messages"])
     assert saved[0]["route"]["active_model"] == SIBLING
     assert saved[0]["route"]["route_choice"]["source"] == "fallback"
     ctx, gateway, owner, events, *_ = main_call
@@ -340,6 +384,71 @@ def test_cut_checkpoint_resumes_spare_walk_without_replaying_primary(main_call, 
     assert text == "continued" and [payload["model"] for payload, _ in gateway.uploads[4:]] == [B]
     assert native in [r.get("nativeContinuation") for r in gateway.uploads[-1][0]["messages"]]
     assert "length limit before any visible text" in str(gateway.uploads[-1][0]["messages"])
+
+
+@pytest.mark.parametrize("after_refusal", [False, True])
+def test_pause_before_trial_resumes_from_spare_history(main_call, monkeypatch, clock, after_refusal):
+    from ouroboros import budget_pause, loop
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    class Parked(BaseException):
+        pass
+
+    ctx, gateway, owner, events, *_ = main_call
+    held = []
+    initial = loop._call_round_model
+    entering = budget_pause.enter_owner_pause
+    native = result()["message"]["nativeContinuation"]
+    native["route"] = {**SIBLING_C, "credentialProfileId": "account-b"}
+
+    def pause(call):
+        if (call.output_recovery_fallback if after_refusal else call.overload_trial):
+            monkeypatch.setattr(loop, "_call_round_model", initial)
+            held.append(call.tools._ctx)
+            raise ModelWaitInterrupted("owner_pause")
+        return initial(call)
+
+    def save(limit, *args, **kwargs):
+        if not held:
+            return entering(limit, *args, **kwargs)
+        held.append(limit)
+        raise Parked
+
+    def spare():
+        row, state = _step(clock, 400)()
+        row["message"]["nativeContinuation"] = native
+        return row, state
+
+    monkeypatch.setattr(loop, "_call_round_model", pause)
+    monkeypatch.setattr(budget_pause, "enter_owner_pause", save)
+    monkeypatch.setattr(budget_pause, "observe_task_runs", lambda *a, **k: {
+        "runs": [], "observed_at": 0.0, "custody_read": "ok", "coverage_basis": "test"})
+    with pytest.raises(Parked):
+        _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_overload(), _overload()], B: [spare, _says("continued")]})
+    inner, limit = held
+    monkeypatch.setattr(budget_pause, "enter_owner_pause", entering)
+    monkeypatch.setattr(budget_pause, "_hold_control_reason", lambda _: "")
+    budget_pause.begin_dispatch_fence("task-one")
+    try:
+        paused = budget_pause._exact_continuation_row(limit, inner, pause_id="pause", rail=budget_pause.RAIL_OWNER_PAUSE,
+            scope="root", reason_text="Owner pause", root_task_id="task-one", fault={},
+            local=budget_pause.local_producer_observation(inner, timeout_sec=0.0))
+    finally:
+        budget_pause.end_dispatch_fence("task-one")
+    saved = json.loads(read_actor_source_bytes(ctx.drive_root, "task-one", paused["source_ref"]))
+    assert saved["route"]["active_model"] == SIBLING and "_return_claim" not in saved["usage"]
+    assert ("overload_trial" if after_refusal else "overload_return") in saved["route"]["route_choice"]
+    fresh = _sibling_main(monkeypatch, ctx, owner, [SIBLING])
+    fresh._ctx.task_id = "task-one"
+    budget_pause.set_budget_pause(ctx.drive_root, "task-one", {**paused, "state": budget_pause.STATE_RESUME_GRANTED,
+        "grant": {"grant_id": "resume", "generation": 1, "paused_duration_sec": 1.0}})
+    fresh._ctx.budget_pause_resume = {"pause_id": "pause", "pause_generation": paused["pause_generation"],
+                                      "grant_id": "resume", "grant_generation": 1, "authority": "explicit_resume"}
+    text, usage, _, _ = _run_sibling_loop(ctx, fresh, events)
+    assert usage["budget_pause_resume"]["grant_id"] == "resume" and text == "continued"
+    assert [payload["model"] for payload, _ in gateway.uploads] == [A, B, A, B]
+    assert native in [r.get("nativeContinuation") for r in gateway.uploads[-1][0]["messages"]]
 
 
 def test_cut_after_engine_edit_uses_the_binding_that_was_sent(main_call, monkeypatch, clock):

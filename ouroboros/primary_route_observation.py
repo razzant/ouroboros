@@ -894,11 +894,21 @@ def request_due_return(limit, transport_wait) -> bool:
     return True
 
 
-def claim_return(usage, task_id, model, reservation):
+def claim_return(call, reservation):
     """The primary trial owns one reservation. Save before dispatch even if the request itself did not change."""
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.owner_model import waiting_wake
     from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
     from ouroboros.working_checkpoint import save_model_call
 
+    usage, task_id, model = call.accumulated_usage, call.task_id, call.active_model
+    role = call.tools._ctx.route_choice["overload_trial"]["role"]
+    waiter = current_model_wait()
+    if waiter and waiting_wake(waiter):
+        raise PhysicalDispatchInterrupted("owner_model")
+    if overload_account(call, role, waiter) is None:
+        raise PhysicalDispatchInterrupted("route_moved")
     if return_interrupted(usage, usage):
         raise PhysicalAttemptPreconditionFailed("primary return already claimed", attempt_id=reservation.attempt_id)
     usage["_return_claim"] = {"attempt_id": reservation.attempt_id, "ledger_root": str(reservation.drive_root),

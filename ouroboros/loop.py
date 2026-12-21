@@ -634,7 +634,7 @@ def _output_exhausted_notice(facts: Any) -> str:
     """
     facts = facts if isinstance(facts, dict) else {}
     if facts.get("trial_cut"):
-        return ("[SYSTEM NOTICE]\nThe primary's return trial reached its output limit. Its partial reply was not "
+        return (f"[SYSTEM NOTICE]\nThe reply during the return trial ended {facts['trial_cut']}. Its partial reply was not "
                 f"accepted. Tool calls NOT STARTED: {facts['not_started']}. Raw reply: {facts['raw_reply']}.")
     sent, reasoning = facts.get("sent_allowance_tokens"), facts.get("reasoning_tokens")
     return ("[SYSTEM NOTICE]\nThe provider ended your previous reply on its length limit before any "
@@ -945,7 +945,11 @@ def _ordinary_call(limit, plan, mode, preferred, episode):
         # A distinct binding may be the very same model on a different account. No spare replay goes there.
         limit.messages[:] = [{k: v for k, v in row.items() if k != "nativeContinuation"}
                              if "nativeContinuation" in row else row for row in limit.messages]
-        _, _, _, plan, mode = rebind_limit(limit, plan, mode, preferred)
+        try:
+            _, _, _, plan, mode = rebind_limit(limit, plan, mode, preferred)
+        except BaseException:
+            _restore_spare(limit, None)
+            raise
     trial = bool((ctx.route_choice or {}).get("overload_trial"))
     call = _RoundModelCallContext(
         llm=limit.llm, messages=limit.messages, tools=limit.tools, context_fit_plan=plan,
@@ -958,24 +962,62 @@ def _ordinary_call(limit, plan, mode, preferred, episode):
     return call
 
 
+def _restore_spare(limit, call, *, spent=False):
+    """Restore the same working frame before a Pause, a warm yield or the informed walk can see it."""
+    from ouroboros.route_choice import explicit
+
+    ctx = limit.tools._ctx
+    plan, rows, schemas, mode, model = limit.return_source
+    trial = ctx.route_choice["overload_trial"]
+    limit.messages[:], limit.tool_schemas[:] = rows, schemas
+    ctx.messages, ctx.context_fit_plan, ctx.active_context_mode = limit.messages, plan, mode
+    ctx.active_model = limit.active_model = model
+    ctx.active_use_local = limit.active_use_local = trial["spare"][1]
+    ctx.active_role_override = ctx.active_model_override = ctx.active_use_local_override = None
+    ctx._lead_return_from = ctx._pending_handover_reason = ctx._primary_return_requested = None
+    ctx._lead_role = trial["spare_role"]
+    ctx.route_choice = explicit("fallback")
+    ctx.route_choice["overload_trial" if spent else "overload_return"] = trial
+    if call is not None:
+        call.active_model, call.active_use_local = model, limit.active_use_local
+        call.context_fit_plan, call.active_context_mode, call.model_role = plan, mode, trial["spare_role"]
+    limit.return_source = None
+
+
 def _send_ordinary_call(limit, call):
     """The primary trial has a fresh live turn. A refusal leaves the spare's own turn and history together."""
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
     ctx = limit.tools._ctx
     spare = getattr(limit, "return_source", None)
     prior = ctx.model_turn_state
-    accepted = False
+    result = None
     if spare:
         ctx.model_turn_state = ModelTurnState()
     try:
         with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit):
             result = _call_round_model(call)
-            accepted = result[0] is not None
-            if spare and not accepted and output_recovery.ready_for_fallback(limit.accumulated_usage):
-                output_recovery.save_return_cut(call, spare)
+            if spare and result[0] is None and not round_provider_outcome_unknown(limit.accumulated_usage):
+                from ouroboros.owner_model import waiting_wake
+
+                usage, waiter = limit.accumulated_usage, getattr(ctx, "model_wait_context", None)
+                _restore_spare(limit, call, spent=True)
+                output_recovery.save_return_walk(call)
+                result = None, result[1], call.active_context_mode
+                if waiter and waiting_wake(waiter):
+                    raise ModelWaitInterrupted("owner_model")
         return result
+    except PhysicalDispatchInterrupted as exc:
+        from ouroboros.model_wait import propagate_model_control
+
+        if spare and exc.control_reason in {"owner_model", "route_moved"}:
+            propagate_model_control(exc, role=ctx.route_choice["overload_trial"]["role"])
+        raise
     finally:
-        if spare and not accepted:
+        if spare and (result is None or result[0] is None):
             ctx.model_turn_state = prior
+            if result is None and limit.return_source:
+                _restore_spare(limit, call)
 
 
 @avoid_profiles_scoped

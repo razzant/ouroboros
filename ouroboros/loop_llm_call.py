@@ -1145,6 +1145,13 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
     return usage.pop(LATER_OUTPUT_LIMIT_USAGE_KEY, "")
 
 
+def _rejected_return_cut(usage, msg, later_output_limit) -> bool:
+    """Stamp this response before persistence, independently of any later model choice."""
+    from ouroboros.loop_output_exhaustion import reply_cut
+
+    return bool(reply_cut(response_finish_reason(usage, msg)[1], later_output_limit, msg))
+
+
 def _own_capture(capture: Any, prior_attempt_id: Optional[str]) -> Any:
     """A pre-send refusal cannot borrow the capture left by the preceding call."""
     return capture if capture is not None and getattr(capture, "attempt_id", None) != prior_attempt_id else None
@@ -1276,7 +1283,7 @@ def call_llm_with_retry(
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,  # every send; candidate_predicate is first-attempt-only
     local_consideration: bool = False, letter_send: Any = None,
     processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
-    tools_optional: Callable = bool, continuation_retry=None, overload_trial: bool = False,
+    tools_optional: Callable = bool, continuation_retry=None, return_call=None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model with bounded retries and deadline-aware transport.
 
@@ -1303,6 +1310,7 @@ def call_llm_with_retry(
     if record and not record.get("state") and record.get("round_id") != round_id:
         accumulated_usage.pop(TIMEOUT_REPEAT_KEY, None)  # legacy, unrelated round
     context_fit_event_fields = _context_fit_event_fields(accumulated_usage) if physical_context is not None else {}
+    overload_trial = return_call is not None and return_call.overload_trial
     transient_budget = 1 if local_consideration or overload_trial or resume_send is not None else _attempt_loop_budget(max_retries, attempt_cap)
     if task_attempt is not None:
         accumulated_usage["_task_attempt"] = task_attempt
@@ -1401,7 +1409,7 @@ def call_llm_with_retry(
             strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=ordinary_resume,
                                                            prefer_alternating=ordinary_resume and not local_consideration))
                       if resume_send is not None else single_physical_send(lambda r: claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
-                      else single_physical_send(lambda r, target=model: claim_return(accumulated_usage, task_id, target, r)) if overload_trial
+                      else single_physical_send(lambda r: claim_return(return_call, r)) if overload_trial
                       else single_physical_send(lambda _reservation: None) if letter else contextlib.nullcontext())
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer
             attempts.prepared_messages(send_messages)
@@ -1434,13 +1442,9 @@ def call_llm_with_retry(
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)
             add_usage(accumulated_usage, usage)
             fold_retrieval_usage(accumulated_usage, usage)
-            from ouroboros.loop_output_exhaustion import KEY as output_episode
-            from ouroboros.loop_output_exhaustion import reply_cut
-
-            returning = accumulated_usage.get("_return_claim") or (accumulated_usage.get(output_episode) or {}).get("return_cut")
             response_ref = record_main_response(
                 drive_root, task_id=task_id, llm_call_id=llm_call_id,
-                rejected_cut=bool(returning and reply_cut(response_finish_reason(usage, msg)[1], later_output_limit, msg)),
+                rejected_cut=return_call is not None and _rejected_return_cut(usage, msg, later_output_limit),
                 msg=msg, usage=usage, accumulated_usage=accumulated_usage, call_ids=call_ids,
                 model=model, display_model=display_model, provider=provider, use_local=use_local,
                 request_ref=request_ref, physical=physical, host_route=host_route,

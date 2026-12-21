@@ -605,11 +605,16 @@ def fallback_answer(owner, msg, receipt):
     return receipt if msg is not None and not _reply_cut(owner, msg) else None
 
 
+def returning(ctx):
+    """Share the admission policy with the response writer, even for an unsent primary trial's alternatives."""
+    return (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial")
+
+
 def trial_result(ctx, result):
     """No cut tool batch or prose transfers authorship during a return, including the walk if refused."""
     msg, cost = result
     choice = getattr(ctx.tools._ctx, "route_choice", None) or {}
-    if not choice.get("overload_trial"):
+    if not returning(ctx):
         pending = choice.get("overload_return") or {}
         if (pending.get("awaiting_answer") and getattr(ctx, "fallback_is_primary", None) is None
                 and msg and not _reply_cut(ctx.tools._ctx, msg)):
@@ -618,37 +623,36 @@ def trial_result(ctx, result):
             if _request_binding(ctx.accumulated_usage.get("_last_llm_call_meta") or {}) == pending["spare"]:
                 pending.pop("awaiting_answer")
         return result
-    if not msg or not _reply_cut(ctx.tools._ctx, msg):
+    if not msg or not (finish := _reply_cut(ctx.tools._ctx, msg)):
         return result
     usage = ctx.accumulated_usage
     row = usage.get("_last_llm_call_meta") or {}
     row.update(failure_code=KIND, error="The reply during the return trial ended unfinished.", reply_returned=True)
     calls = [call["id"] for call in _whole_calls(msg)] if msg.get("tool_calls") else []
     usage.update(_last_llm_error_kind=KIND, _last_llm_failure=row, _last_llm_output_exhausted={
-        "trial_cut": True, "not_started": calls, "raw_reply": row.get("response_ref")})
+        "trial_cut": _unfinished_cause(finish), "not_started": calls, "raw_reply": row.get("response_ref")})
     return None, cost
 
 
-def save_return_cut(ctx, spare):
-    """The primary answered but was cut. A restart owes only the informed walk from the spare's projection."""
-    from dataclasses import replace
-
+def save_return_walk(ctx):
+    """A settled trial owes the same bounded walk as a cut. Keep its actual cause, not a synthetic output error."""
     usage = ctx.accumulated_usage
     trial = ctx.tools._ctx.route_choice["overload_trial"]
-    _, rows, schemas, mode, model = spare
-    _loop()._append_or_merge_user_message(rows, _loop()._output_exhausted_notice(usage[KEY]["first"]))
+    if ready_for_fallback(usage):
+        _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
+    else:
+        usage[KEY] = {"stage": "fallback", "tried": [trial["primary"]], "owner_revision": _owner_revision(ctx)}
     usage.pop("_return_claim", None)
-    trial["cut"] = True
-    usage[KEY]["return_cut"] = True
-    _save(replace(ctx, messages=rows, tool_schemas=schemas, active_context_mode=mode, active_model=model,
-                  active_use_local=trial["spare"][1], model_role=trial["spare_role"]))
+    trial["spent"] = True
+    usage[KEY]["return_walk"] = usage.get("_last_llm_error_kind") or "provider_unavailable"
+    _save(ctx)
 
 
 def call(ctx: Any, ordinary_call: Any) -> tuple:
     """Wrap the ordinary call; preserve transport, unknown and control ownership."""
     usage = ctx.accumulated_usage
     recovery = usage.get(KEY) or {}
-    if recovery.get("return_cut") and not recovery.get("pending"):
+    if recovery.get("return_walk") and not recovery.get("pending"):
         # A model act replaces the choice; newer words update the owed walk, including the candidate's claim.
         if (getattr(ctx.tools._ctx, "route_choice", None) or {}).get("overload_trial"):
             recovery["owner_revision"] = _owner_revision(ctx)
@@ -669,7 +673,7 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
     if record and record["stage"] == "smaller" and not fallback:
         return _send_smaller(ctx, None)
     if record and record["stage"] != "informed" and not fallback:
-        usage["_last_llm_error_kind"] = KIND
+        usage["_last_llm_error_kind"] = record.get("return_walk", KIND)
         return None, None, ctx.active_context_mode
     claimed = KEY if record else UNFINISHED_KEY if UNFINISHED_KEY in usage else ""  # an owed informed turn
     msg, cost, mode = (_invoke(ctx, lambda: ordinary_call(ctx), "fallback" if fallback else "informed", claimed)
@@ -689,8 +693,8 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
         usage[KEY] = {"stage": stage, "owner_revision": _owner_revision(ctx),
                       "tried": [trial["primary"] if trial else binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
-        _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
-        if stage != "fallback":  # a return saves the answering spare's projection in save_return_cut
+        if stage != "fallback":  # a return saves the answering spare's projection in save_return_walk
+            _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
             _save_step(ctx)
         return msg, cost, mode
     if fallback:
