@@ -525,7 +525,7 @@
     "id": "test_chat_history_replays_failed_task_summaries",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "const summary = taskTerminalSummary({ ...msg, task_id: taskId });"
+    "value": "const view = portals.summary(record, msg, taskTerminalSummary(msg));"
   },
   {
     "id": "test_chat_history_replays_task_summaries_into_live_cards",

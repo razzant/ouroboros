@@ -891,7 +891,7 @@ def _already_in_chat(root: Any, row: dict, *, since_ts: str = "") -> dict | None
     for entry in ds.iter_probes(root, "chat", [("task_id", task_id)], newest_first=True):
         if (entry.row.get("summary_id") == row["summary_id"]
                 and entry.row.get("terminal_projection_token") == row.get("terminal_projection_token")
-                and (row["summary_kind"] != "terminal_result_projection" or same_attempt_witness(
+                and (row.get("summary_kind") != "terminal_result_projection" or same_attempt_witness(
                     row["terminal_time"]["attempt"], (entry.row.get("terminal_time") or {}).get("attempt")))):
             return entry.row
     ds.require_imported(root, "chat")

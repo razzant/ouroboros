@@ -1,4 +1,4 @@
-# Ouroboros v7.14.5 — Architecture & Reference
+# Ouroboros v7.14.6-alpha.0 — Architecture & Reference
 
 I use my body map (BIBLE P6) to find each part's capability, address and choice-changing limits in its chapter opening. Before changing a part, read its chapter and §10 (invariants and closed roads); the Reference Atlas lists other books and specs.
 
@@ -28,7 +28,7 @@ Keep three layers current: **Structural** components, modules, endpoints, flows 
 
 ## Reference Atlas
 
-- [DEVELOPMENT.md](DEVELOPMENT.md) — authority, naming, size, governance delivery, review/commit, change classes, build & CI (`docs/development/`).
+- [DEVELOPMENT.md](DEVELOPMENT.md) — authority, naming, size, governance, review/commit, change classes, build & CI.
 - [DESIGN.md](DESIGN.md) — my UI and host widget design system (`web/ui.css`). Always read before UI, mockup or host-styled widget design in any folder (delegation: `context_requires_self_body_docs=True`).
 - [PERSISTENCE.md](PERSISTENCE.md) — data-root entities, schemas, writers, retention and deletion effects.
 - [CLIENT_CONTRACT.md](CLIENT_CONTRACT.md) — client rules beyond `GET /api/contract`: ordering, outcomes, identities, cards.
@@ -40,7 +40,7 @@ Keep three layers current: **Structural** components, modules, endpoints, flows 
 - [PASSIVE_QUOTA_READ.md](PASSIVE_QUOTA_READ.md) — passive subscription quota and resource reads.
 - [USAGE_STORE.md](USAGE_STORE.md) — `state/usage.sqlite`, the monetary authority.
 - [MODEL_SEND_OBSERVABILITY.md](MODEL_SEND_OBSERVABILITY.md) — every model-visible send is logged.
-- [IMAGE_GENERATION.md](IMAGE_GENERATION.md) — image creation and editing routes.
+- [Create/edit images](IMAGE_GENERATION.md); [video orders, recovery and cost](VIDEO_GENERATION.md).
 - [DEPLOYMENT.md](DEPLOYMENT.md) — roots/ports, headless first run, containers, hosted UIs, deployment policy.
 - [ANDROID_INSTALL.md](ANDROID_INSTALL.md) and [ANDROID_RECOVERY.md](ANDROID_RECOVERY.md) — experimental Android host.
 - [inventories/UI_CONTROL_TEXT_INVENTORY.md](inventories/UI_CONTROL_TEXT_INVENTORY.md) — generated UI control text.

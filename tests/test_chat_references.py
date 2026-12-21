@@ -69,7 +69,8 @@ def test_web_reply_quotes_a_passage_of_a_saved_agent_note(tmp_path, monkeypatch,
     assert echoes[-1]["reply_to"] == quoted
     queued = bridge._inbox.get_nowait()
     reference = queued["task_metadata"]["reply_reference"]
-    assert reference == {**quoted, "text": text}
+    # The live carrier adds the source's words and its canonical author, captured at acceptance; the row stays compact.
+    assert reference == {**quoted, "text": text, "source_author": quoted["author_label"]}
     kind = "late_result" if late else "agent_note"
     assert reference["program_source"] == kind
     target = reply_target(tmp_path, reference)

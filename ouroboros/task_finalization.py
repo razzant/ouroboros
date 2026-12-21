@@ -1258,40 +1258,43 @@ def rescued_files_sentence(fact: Dict[str, Any]) -> str:
     return f"Files rescued: unknown — a task artifact store could not be listed{seen} (hashes not computed)."
 
 
-def _plan_ask_address(meta: Any) -> tuple | None:
-    """The ask a saved plan_task call concerns: its number and its ledger record id, or None when it names no such ask."""
-    ask, record = (meta.get("plan_ask_id"), meta.get("plan_ask_record")) if isinstance(meta, dict) else (None, None)
-    return (ask, record) if isinstance(ask, str) and ask and isinstance(record, str) and record else None
+def _quota_effect_address(tool: str | None, meta: Any) -> str | tuple | None:
+    """Distinct exact addresses: a video attempt, or a Plan ask number and its ledger record id."""
+    if not isinstance(meta, dict):
+        return None
+    if tool in ("generate_video", "recover_video"):
+        attempt = meta.get("video_attempt_id")
+        return attempt if isinstance(attempt, str) and attempt else None
+    ask, record = meta.get("plan_ask_id"), meta.get("plan_ask_record")
+    return (ask, record) if tool == "plan_task" and all(isinstance(v, str) and v for v in (ask, record)) else None
 
 
 def _prior_tool_allows_quota_continue(call: Any, proven: Any = frozenset()) -> bool:
-    """A returned tool can leave its external outcome unconfirmed; ``proven`` names the Plan asks whose every operation
-    the task's plan record proved at the finish (``_prior_tools_allow_quota_continue``), the only proof for a Plan call's."""
-    if not isinstance(call, dict) or not call.get("tool"):
+    """Tool return is not external settlement; ``proven`` holds only the effects corroborated by the trace walk."""
+    if not isinstance(call, dict) or not (tool := call.get("tool")):
         return False
     status = call.get("status")
-    if not status or status in ("unknown", "executor_error"):
-        return False
     code, result_status = call.get("tool_result_code"), call.get("tool_result_status")
-    if code in ("EXECUTOR_ERROR", "IMAGE_OUTCOME_UNKNOWN"):
+    if not status or status in ("unknown", "executor_error") or code in ("EXECUTOR_ERROR", "IMAGE_OUTCOME_UNKNOWN"):
         return False
     meta = call.get("tool_result_meta", {})
-    if not isinstance(meta, dict) or meta.get("owner_pause_not_started") is False or meta.get("backend_settled") is False:
-        return False
-    # Older Restart receipts already name the lost ACK. Older MCP timeouts did not
-    # distinguish joined cleanup from a closing transport in their no-send bit.
-    if meta.get("restart_status") == "unconfirmed":
+    # Older Restart receipts already name the lost ACK.
+    if (not isinstance(meta, dict) or meta.get("owner_pause_not_started") is False
+            or meta.get("backend_settled") is False or meta.get("restart_status") == "unconfirmed"):
         return False
     if "timeout" in (status, result_status) or code == "MCP_TIMEOUT":
+        # Older MCP timeouts did not distinguish joined cleanup in the no-send bit alone.
         return (status == result_status == "timeout" and code == "MCP_TIMEOUT"
                 and meta.get("mcp_call_not_sent") is True
                 and meta.get("operation_outcome") == "completed_no_effect")
-    if call["tool"] == "finish_task":
-        return meta.get("operation_outcome") == "completed_no_effect"
-    if "operation_outcome" in meta:
-        return meta["operation_outcome"] in ("completed", "completed_no_effect") or (
-            call["tool"] == "plan_task" and meta["operation_outcome"] == "unknown" and _plan_ask_address(meta) in proven)
-    if call["tool"] == "plan_task" and call.get("tool_result_status", status) == "ok":
+    outcome = meta.get("operation_outcome")
+    if tool == "finish_task":
+        return outcome == "completed_no_effect"
+    if "operation_outcome" in meta or code in ("VIDEO_GENERATION_PENDING", "VIDEO_RATE_LIMITED",
+                                               "VIDEO_RECIPIENT_UNPROVEN"):
+        return outcome in ("completed", "completed_no_effect") or (
+            outcome == "unknown" and _quota_effect_address(tool, meta) in proven)
+    if tool == "plan_task" and call.get("tool_result_status", status) == "ok":
         # Only a read or a revision sends nothing: an ask or continuation saved without its stamped outcome proves no dispatch.
         return meta.get("plan_effect", call.get("plan_effect")) in ("read", "write")
     # A saved trace can predate the operation_outcome stamp but still carry its producer's facts.
@@ -1329,18 +1332,19 @@ def _recorded_plan_asks(at: Any, asks: set) -> bool:
 
 
 def _prior_tools_allow_quota_continue(calls: List[Any], plan_record_at: Any = None) -> bool:
-    """The whole saved trace. A Plan ask or continuation saved with its dispatch outcome unknown is proven only by the
-    task's plan record (``plan_record_at``), read once and only when nothing else in the trace stands in the way: under
-    the ask's number and ledger record id, every operation of that ask settled or started under its receipt — an answer
-    that arrived with no further call and no new send. A call naming no such ask, or another ask, proves nothing."""
-    asks: set = set()
-    for call in calls:
-        if _prior_tool_allows_quota_continue(call):
-            continue
-        address = _plan_ask_address(call.get("tool_result_meta") if isinstance(call, dict) else None)
-        if address is None or not _prior_tool_allows_quota_continue(call, {address}):
+    """Only a later typed recovery of the same video attempt can settle a prior outstanding take here.
+    An unknown Plan dispatch still needs the task's addressed plan record, read once if no other effect blocks."""
+    asks, videos = set(), set()
+    for call in reversed(calls):
+        tool, meta = (call.get("tool"), call.get("tool_result_meta")) if isinstance(call, dict) else (None, None)
+        address = _quota_effect_address(tool, meta)
+        if _prior_tool_allows_quota_continue(call, videos):
+            if tool == "recover_video" and address and meta.get("operation_outcome") in ("completed", "completed_no_effect"):
+                videos.add(address)
+        elif isinstance(address, tuple) and _prior_tool_allows_quota_continue(call, {address}):
+            asks.add(address)
+        else:
             return False
-        asks.add(address)
     return not asks or (plan_record_at is not None and _recorded_plan_asks(plan_record_at, asks))
 
 

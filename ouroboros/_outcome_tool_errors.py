@@ -238,11 +238,79 @@ _ROOT_WRITE_TOOLS = frozenset({"write_file", "edit_text", "apply_patch", "edit_b
 # the command itself succeeded, so it credits a recovery and counts as an effect like any other
 # (a record written while the note was a refusal carries `is_error` and never reaches these reads).
 _OK_TOOL_STATUSES = frozenset({"", "ok", "ok_autocorrected", "untyped", "artifact_output_undeclared"})
-# Typed ok answers that applied nothing and say what they returned instead, for the
-# caller to inspect and decide with a later call (an apply that answered with its
-# fresh capture, #1969): never a failure, never an effect, and never in a partition
-# above, since the classifier walks only calls that failed.
-_NON_EFFECT_OBSERVATION_STATUSES = frozenset({"inspection_required"})
+# Typed observations, not failures or proof of a reviewable effect: a fresh capture
+# before apply (#1969), or an accepted job whose clip is not yet available.
+_NON_EFFECT_OBSERVATION_STATUSES = frozenset({"inspection_required", "video_generation_pending"})
+_VIDEO_JOB_TOOLS = frozenset({"generate_video", "recover_video"})
+_VIDEO_CREATE_NOT_SENT = frozenset({
+    "TOOL_ARG_ERROR", "VIDEO_INPUT_INVALID", "VIDEO_ROUTE_UNAVAILABLE", "VIDEO_TASK_REQUIRED",
+    "VIDEO_NOT_DISPATCHED", "VIDEO_POLICY_UNSUPPORTED",
+})
+_VIDEO_CREATE_REFUSALS = frozenset({"VIDEO_PROVIDER_REJECTED", "VIDEO_RATE_LIMITED"})
+
+
+def _video_request_id(args: Any) -> str | None:
+    """A recovery selects one order; a listing cursor never identifies a take."""
+    if not isinstance(args, dict) or args.get("after_request_id"):
+        return None
+    request_id = args.get("request_id")
+    if isinstance(request_id, str) and request_id and not any(c.isspace() for c in request_id):
+        return request_id
+    return None
+
+
+def _video_attempt_id(call: Dict[str, Any]) -> str | None:
+    meta = call.get("tool_result_meta")
+    attempt = meta.get("video_attempt_id") if isinstance(meta, dict) else None
+    return attempt if isinstance(attempt, str) and attempt else None
+
+
+def _video_create_refusal_proven(call: Dict[str, Any]) -> bool:
+    meta = call.get("tool_result_meta")
+    return (call.get("tool_result_code") in _VIDEO_CREATE_REFUSALS and isinstance(meta, dict)
+            and meta.get("video_create_rejected") is True)
+
+
+def _video_wait_ended_invocation(call: Dict[str, Any]) -> str | None:
+    if call.get("tool_result_code") != "TOOL_TIMEOUT":
+        return None  # the same code from a handler has no outer wait-end evidence
+    watch = call.get("late_watch")
+    invocation = watch.get("invocation_id") if isinstance(watch, dict) else call.get("wait_ended_invocation_id")
+    return invocation if isinstance(invocation, str) and invocation else None
+
+
+def _video_recovered(item: Dict[str, Any], later: Dict[str, Any], pending_creates: set[str],
+                     ended_create_waits: set[str], refusal_proven: bool) -> bool:
+    """Credit the original take, or a corrected create when the first produced no order."""
+    collected = later.get("tool_result_meta")
+    if (later.get("tool") not in _VIDEO_JOB_TOOLS or not isinstance(collected, dict)
+            or collected.get("artifact_registered") is not True):
+        return False
+    attempt = _video_attempt_id(later)
+    if attempt is None:
+        return False
+    previous_attempt = _video_attempt_id(item)
+    code, tool = item.get("tool_result_code"), item.get("tool")
+    created = later["tool"] == "generate_video"
+    origin = collected.get("video_origin_invocation_id")
+    follows_ended_create = isinstance(origin, str) and origin in ended_create_waits
+    if attempt != previous_attempt and (created or attempt in pending_creates or follows_ended_create):
+        if tool == "generate_video" and code in _VIDEO_CREATE_NOT_SENT:
+            return True
+        if previous_attempt and (
+                (tool == "recover_video" and code == "VIDEO_NOT_DISPATCHED")
+                or (code in _VIDEO_CREATE_REFUSALS and refusal_proven)):
+            return True
+    if created:
+        return False  # a new order cannot repair a paid or unknown original
+    if previous_attempt:
+        return attempt == previous_attempt
+    invocation = _video_wait_ended_invocation(item)
+    if invocation is None:
+        return False
+    if tool == "generate_video":
+        return invocation == origin
+    return _video_request_id(item.get("args")) == attempt
 
 
 def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
@@ -302,6 +370,19 @@ def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
         return "", recorded
     if tool.startswith("ext_") or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return None  # no historical declaration of the destination
+    if tool in _VIDEO_JOB_TOOLS and "[REDACTED_PRIVATE_KEY]" in recorded:
+        return None
+    if tool == "generate_video":
+        # Validate the same selector spelling as the producer, never resolve the current route at replay.
+        from ouroboros.video_routes import _selector
+
+        try:
+            _selector(args.get("model"))
+        except ValueError:
+            return None
+        return "", recorded
+    if tool == "recover_video":
+        return ("", recorded) if _video_request_id(args) else None
     # Enclosing root, cwd or repo alone never identifies an action. An integer GitHub target is an address too.
     targets = (args.get(key) for key in ("path", "cmd", "script", "name", "outputs", "task_id", "target"))
     if any(type(part) in (str, int) and str(part).strip() for target in targets
@@ -462,9 +543,27 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
         recovered_by: int | None = None
         held = status in SAFETY_HELD_STATUSES
         held_identity = _held_call_identity(item) if held else None
+        video_error = tool in _VIDEO_JOB_TOOLS and not held
+        video_attempt = _video_attempt_id(item) if video_error else None
+        refusal_proven = video_error and _video_create_refusal_proven(item)
+        pending_creates: set[str] = set()
+        ended_create_waits: set[str] = set()
         for later_idx, later in enumerate(calls[idx + 1:], start=idx + 2):
             later_tool = str(later.get("tool") or "")
             later_status = str(later.get("status") or "ok")
+            if (video_error and later_tool == "generate_video" and later_status == "video_generation_pending"
+                    and later.get("tool_result_code") == "VIDEO_GENERATION_PENDING" and not later.get("is_error")):
+                # Pending proves only that this later create placed an order. Credit waits for its own clip.
+                if (attempt := _video_attempt_id(later)) is not None:
+                    pending_creates.add(attempt)
+                continue
+            if video_error and later.get("is_error"):
+                # An error can carry evidence without itself delivering a clip.
+                if later_tool == "recover_video" and video_attempt and _video_create_refusal_proven(later):
+                    refusal_proven |= _video_attempt_id(later) == video_attempt
+                if later_tool == "generate_video" and later_status == "timeout":
+                    if (invocation := _video_wait_ended_invocation(later)) is not None:
+                        ended_create_waits.add(invocation)
             # The typed per-call fact that the mind's repeat let this call past Safety over a DANGEROUS reading
             # (``safety_overridden``) retires the hold whatever the tool then answered: a later failure or an unknown
             # delivery stays that call's own record. A SUSPICIOUS repeat carries no such fact.
@@ -492,7 +591,10 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
             # trace preview — the same typed signal turn_has_reviewable_effects uses, so
             # the marker is never re-derived from prose on this layer (C9.5).
             artifact_registered = bool(later.get("artifact_registered"))
-            if status in ("artifact_output_error", "artifact_output_undeclared"):
+            if video_error:
+                # An empty path signature or a different take cannot clear a paid attempt's failure.
+                recovered = _video_recovered(item, later, pending_creates, ended_create_waits, refusal_proven)
+            elif status in ("artifact_output_error", "artifact_output_undeclared"):
                 recovered = artifact_registered and (same_path or not target_paths)
             elif held:
                 recovered = later_tool == tool and held_identity is not None and held_identity == _held_call_identity(later)

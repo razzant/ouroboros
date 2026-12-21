@@ -121,7 +121,7 @@ def test_failed_quiz_transaction_retry_leaves_readable_evidence(publication, mon
 
 def test_main_retry_keeps_one_row_with_original_nonempty_timestamp(owed, monkeypatch):
     from ouroboros.terminal_projection import settle_terminal_projection
-    from supervisor import events_chat_delivery as handler, message_bus as bus
+    from supervisor import events_chat_delivery as handler, message_bus as bus, terminal_delivery as delivery
     first_ts = owed.event.get('ts')
     assert first_ts
     context, frames = _sender(owed.root, monkeypatch)
@@ -129,6 +129,7 @@ def test_main_retry_keeps_one_row_with_original_nonempty_timestamp(owed, monkeyp
     monkeypatch.setattr(bus, 'get_bridge', lambda: SimpleNamespace(send_message=lambda *_a, **_kw: (False, 'offline')))
     monkeypatch.setattr(bus, 'utc_now_iso', lambda: '2098-01-01T00:00:00+00:00')
     handler._handle_send_message({**owed.event, 'format': ''}, context)
+    delivery.replay_pending_deliveries(owed.root)  # the sweep hands the transport retry to its canonical clock
     _due(owed.root)
     settle_terminal_projection(owed.root, 'root')
     monkeypatch.setattr(bus, 'get_bridge', lambda: real_bridge)

@@ -441,7 +441,8 @@ def test_a_stop_projection_change_during_first_presence_handoff(pool, monkeypatc
             terminal = bus.get_nowait()
             assert terminal["type"] == "task_done" and terminal["task_id"] == tid and bus.empty()
             ctx = SimpleNamespace(DRIVE_ROOT=pool.root, RUNNING=workers.RUNNING, WORKERS=workers.WORKERS,
-                                  append_jsonl=append_jsonl, persist_queue_snapshot=lambda **kw: None)
+                                  append_jsonl=append_jsonl, bridge=SimpleNamespace(push_log=lambda _frame: None),
+                                  persist_queue_snapshot=lambda **kw: None)
             if armed:
                 assert not execution.initial.done() and not execution.result.done() and not released
                 events._handle_task_done(terminal, ctx)
@@ -763,6 +764,7 @@ def test_a_presence_turn_whose_carrier_ended_unreported_settles_at_its_published
     (tmp_path / "memory" / "owner_mailbox").mkdir(parents=True)
     metadata = {"source": "presence", "presence": {"binding_id": "b"}}
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, WORKERS={}, append_jsonl=append_jsonl,
+                          bridge=SimpleNamespace(push_log=lambda _frame: None),
                           persist_queue_snapshot=lambda reason="": None)
     registry, released = PresenceTurnExecutions(), []
 

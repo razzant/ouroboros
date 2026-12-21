@@ -240,8 +240,11 @@ def test_the_loop_publishes_one_monotonic_stamp_per_tick_phase():
     assert re.findall(r'loop_phase_facts\(liveness, (\w+|"\w+")\), time\.(\w+)\(\)', helper) == [
         ("phase", "monotonic"), ('"startup"', "monotonic")], helper
     # The bounded drain receives the loop's own liveness list; what it observes there is the lag test's.
+    # The loop hands it to the foreground pass, which passes the same list on to the worker-event drain.
     _, bound, tick = source.partition("event_q = get_event_q()")
-    assert bound and re.search(r"drain_worker_events\(\s*event_q, _event_ctx, _loop_liveness,", tick), source
+    assert bound and re.search(r"_drain_foreground\(\s*event_q, _event_ctx, _loop_liveness,", tick), source
+    foreground = inspect.getsource(server_liveness.drain_foreground)
+    assert re.search(r"drain_worker_events\(\s*event_q, ctx, liveness,", foreground), foreground
 
 
 def _run_custody_tick(monkeypatch, *, failing_step=None):
