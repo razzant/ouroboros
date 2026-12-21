@@ -9,8 +9,12 @@ A witness of the family itself that moved holds the drive. The installation's
 process ledger, ownership set and pending copies are moved by every task's
 launch and exit, so when only they moved the mover leaves Q and proves the
 family again, a bounded number of times (``SHARED_MOVED``). A launch of the
-family that a move's read names and the pass's read did not was registered
-after publication: it holds the drive for the next pass, which publishes again.
+family that a move's read names and the pass's read did not was first seen
+after the pass's read, so it may have written since the files were saved (a
+read cannot tell when): it holds the drive for the next pass, which publishes
+again. So does any read taken before this process's one import of inherited
+records ended: until then the ownership set does not name what an older
+release left running.
 """
 from __future__ import annotations
 
