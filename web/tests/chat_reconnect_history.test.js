@@ -2990,23 +2990,44 @@ const toolRow = (r, task = 'agg') => walkCard(r.messages, task)?.querySelector('
 const rowTitle = row => row?.querySelector('.chat-live-line-title')?.textContent || '';
 const cardMeta = (r, task = 'agg') => walkCard(r.messages, task)?.querySelector('[data-live-meta]')?.innerHTML || '';
 
-for (const gap of [false, true]) test(`first open ${gap ? 'after leaving a painted room marks the gap' : 'with continuous viewing keeps the exact count'}`, async t => {
+for (const journal of ['continuous', 'failed', 'whole']) test(`first open ${journal === 'continuous'
+    ? 'with continuous viewing keeps the exact count' : `after leaving a painted room marks the gap (${journal} invocation read)`}`, async t => {
+    const gap = journal !== 'continuous';
+    const exact = /(?<![≥\d])2 tool calls\b/;
+    const minimum = /≥2 tool calls\b/;
     const r = makeReconnectRoom(t, { chatId: 2, firstOpen: true, timelineText: true, initialRows: [evidenceRow(2)] });
     await until(() => r.instance.hasPaintedHistory());
-    assert.match(rowTitle(toolRow(r)), /(?<!≥)2 tool calls/);
-    if (gap) { r.instance.leave(); r.ws.pause(); r.instance.stay(); r.ws.resume(); }
+    const row = toolRow(r);
+    assert.match(rowTitle(row), exact);
+    assert.match(cardMeta(r), exact);
+    if (gap) {
+        r.instance.leave(); r.ws.pause(); r.instance.stay(); r.ws.resume();
+        // A progress projection failure does not determine the coverage of the independently read tool journal.
+        // Both responses return the same two invocations. A malformed journal line leaves those calls readable.
+        const replayed = evidenceRow(2);
+        if (journal === 'failed') replayed.tool_evidence.coverage.gaps = ['malformed_jsonl'];
+        r.rows[0] = replayed;
+        r.pushAssistant(3);
+        r.setWindow({ complete: false, truncated_by: ['progress_projection_failed'],
+            latest_message: { history_id: 'chat:3', out_of_order: false } });
+        r.setAfterCursor(false);
+    }
     const release = r.hold('newest');
     t.after(release);
-    if (gap) r.setWindow({ complete: false, truncated_by: ['progress_projection_failed'] });
     r.firstConnect();
     await quiet();
-    const expected = gap ? /≥2 tool calls/ : /(?<!≥)2 tool calls/;
-    assert.match(rowTitle(toolRow(r)), expected);
-    assert.match(cardMeta(r), expected);
+    assert.equal(toolRow(r), row);
+    assert.match(rowTitle(row), gap ? minimum : exact);
+    assert.match(cardMeta(r), gap ? minimum : exact);
     assert.deepEqual(r.reads.map(read => read.reason), gap ? ['open', 'reconnect'] : ['open']);
+    assert.equal(r.shown().includes('chat:3'), false, 'the held response has not painted');
     release();
+    if (gap) await until(() => r.shown().includes('chat:3'));
     await quiet();
-    assert.match(rowTitle(toolRow(r)), expected, 'failed coverage cannot turn a known minimum into an exact count');
+    const recovered = journal === 'failed' ? minimum : exact;
+    assert.equal(toolRow(r), row);
+    assert.match(rowTitle(row), recovered, 'the invocation read determines count certainty, independently of the room window');
+    assert.match(cardMeta(r), recovered);
     assert.equal(r.reads.length, gap ? 2 : 1);
 });
 
