@@ -388,7 +388,7 @@ def test_cli_watch_caps_sse_wait_by_timeout(monkeypatch):
 
     with pytest.raises(cli.TaskTimeoutCLIError):
         cli._watch_task(FakeClient(), "abc123", jsonl=False, quiet=True, timeout_sec=0.5)
-    assert calls[0][2]["wait"] == 0
+    assert calls[0][2]["wait"] == 1  # fractional time still follows; zero would take a snapshot
     assert calls[0][1] <= 1.5
 
 

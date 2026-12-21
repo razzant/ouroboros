@@ -5,8 +5,8 @@ effects and the Project receipt retains Main disposition after readiness retires
 A separate short-lived projection
 lock serializes callbacks, never holding the result lock across reentrant IO.
 The chat row's token heals append/receipt-write crashes. Main retains its exact addressed event and retry schedule in readiness until
-the strict sender acknowledges it. The existing bounded outbox remains a
-transport cache; its eviction/retry limits never discharge canonical debt.
+the strict sender acknowledges it or records an unconfirmed first send. The bounded
+outbox remains a transport cache; its eviction/retry limits never discharge canonical debt.
 External send/register crash gaps remain at-least-once.
 
 The same rows are the source of a memory page's host stamp (``stamp_facts``,
@@ -29,7 +29,7 @@ from ouroboros.task_results import (
     is_reconciled_presence_placeholder, load_task_result, resolve_task_lineage, task_result_path, write_task_result,
 )
 from ouroboros.terminal_outbox import (
-    InvalidAnswerSource, matches_recovered_receipt, read_emitted_answer, recovered_answer_identity,
+    FIRST_SEND_UNCONFIRMED, InvalidAnswerSource, matches_recovered_receipt, read_emitted_answer, recovered_answer_identity,
 )
 from ouroboros.utils import utc_now_iso
 from ouroboros.store import StoreError
@@ -92,15 +92,30 @@ def _publication_lock(root: Any, tid: str):
             release_exclusive_file_lock(path, fd)
 
 
-def _delivery_disposition(root: Any, tid: str) -> dict:
+def _delivery_disposition(root: Any, tid: str, *, unregistered_id: str = "") -> dict:
     """One outbox read for a publication decision. Its task-wide state gates
     publication while ANY terminal message is owed. Its individual receipts
     identify which answer a reader can describe. The send acknowledgement
     re-enters settlement, so a held card follows its answer without a sweep.
     """
-    from supervisor.terminal_delivery import terminal_answer_receipts
+    from supervisor import terminal_delivery
 
-    receipts = terminal_answer_receipts(root, tid)
+    if unregistered_id:
+        from supervisor.progress_delivery import _disposition
+
+        exact = ""
+
+        def snapshot():
+            nonlocal exact
+            data = terminal_delivery._read_registry(root)
+            exact, _ = _disposition(data, {"delivery_id": unregistered_id})
+            return data
+
+        receipts = terminal_delivery.terminal_answer_receipts(root, tid, registry=snapshot)
+        receipts["_unregistered_closed"] = (receipts.get("registry") != "unreadable"
+                                              and exact in {"delivered", "exhausted", "superseded"})
+    else:
+        receipts = terminal_delivery.terminal_answer_receipts(root, tid)
     if receipts.get("state") == "unknown" and receipts.get("registry") != "unreadable":
         return {**receipts, "state": ""}  # no terminal message known
     return receipts
@@ -442,7 +457,7 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
     """The current answer's delivery at an already bound destination, else its ordinary lineage chat. ``rooms``: a
     history page (``project_completion_facts.PageRooms``), which reads and hashes the pinned answer once."""
     from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
-    from ouroboros.project_completion_facts import PageRooms, current_answer, projected_delivery, recorded_attempt
+    from ouroboros.project_completion_facts import PageRooms, current_answer, exhausted_delivery, projected_delivery, recorded_attempt
     from ouroboros.store_hot_facts import admitted_chat
     from supervisor.terminal_delivery import lineage_chat_id
 
@@ -474,7 +489,8 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
     unconfirmed = {"state": "unknown"}
     if receipts.get("registry") == "unreadable":
         unconfirmed["registry"] = "unreadable"
-    unknown = "registry" in unconfirmed or recovery_binding and recovery.get("answer") == "delivered"
+    unknown = ("registry" in unconfirmed or receipts.get("_unregistered_unconfirmed") is True
+               or recovery_binding and recovery.get("answer") == "delivered")
     exhausted = receipts.get("exhausted", ())
     if not (exhausted or receipts.get("owed") or receipts.get("delivered") or retained or sent):
         return unconfirmed if unknown else {}
@@ -521,8 +537,7 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
             match = _matches_answer(receipt, answer_id, chat, attempt, exact)
             if match is True:
                 if state == "exhausted":
-                    return {"state": state, "delivery_id": receipt["delivery_id"], "chat_id": chat,
-                            "preserved_path": _answer_copy(root, tid, receipt, exhausted, receipt.get("text"))}
+                    return exhausted_delivery(root, tid, receipt, exhausted, chat)
                 return {"state": state}
             unbound |= state == "exhausted" and (match is None or (
                 lent and _matches_answer(receipt, None, chat, attempt, exact) is None))
@@ -544,6 +559,7 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
         if fact.get("scope") != "task" and (match is True or same_revision):
             if state == "exhausted":
                 return {**{key: fact[key] for key in ("state", "delivery_id", "chat_id") if fact.get(key) is not None},
+                        **({"reason": FIRST_SEND_UNCONFIRMED} if match is True and fact.get("reason") == FIRST_SEND_UNCONFIRMED else {}),
                         "preserved_path": _answer_copy(root, tid, fact, exhausted, text)}
             if (state == "delivered" and not recovery_binding and match is True) or (state == "owed" and not unknown):
                 return {"state": state}
@@ -557,8 +573,8 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
 def _prepare(root: Any, tid: str, task: dict, event: dict) -> tuple[dict, bool]:
     """Durably record readiness from canonical terminal authority, before IO.
 
-    Returns ``(stored, minted)``: ``minted`` says THIS call recorded the readiness,
-    so no chat row can carry its token yet and the duplicate scan is skipped.
+    Returns ``(stored, minted)``. Only this call's new token skips the duplicate scan: no row can carry it yet.
+    A recovery's real task_done may show Finalizing; its readiness then owns a repaint on closure without an ACK.
     """
     from ouroboros.install_identity import require_owned_root, require_task_roots
     require_owned_root(root)
@@ -571,29 +587,25 @@ def _prepare(root: Any, tid: str, task: dict, event: dict) -> tuple[dict, bool]:
         effective = {**task, **current}
         if not _lineage(tid, effective)["is_root_task"]:
             return None
-        ready = current.get("canonical_terminal_projection_ready")
-        if (not isinstance(ready, dict)
-                and current.get("canonical_terminal_projection_origin") != "terminal_transition"):
-            # Terminal status alone is historical, not proof of new debt.
-            # Existing readiness remains eligible across protocol upgrades.
+        ready, marker = current.get("canonical_terminal_projection_ready"), current.get("canonical_terminal_projection")
+        attempt = _attempt(current)
+        live_recovery = event.get("_live_task_done") is True and bool(current.get("finalization_recovery"))
+        if isinstance(ready, dict) and ready.get("attempt") == attempt:
+            if live_recovery and not ready.get("live_recovery") and (
+                    not isinstance(marker, dict) or marker.get("token") != ready.get("token")):
+                return {"status": current["status"], "canonical_terminal_projection_ready": {**ready, "live_recovery": True}}
             return None
-        marker = current.get("canonical_terminal_projection")
-        if isinstance(ready, dict) and ready.get("attempt") == _attempt(current):
+        if not _recorded_card_debt(current):
             return None
-        if isinstance(marker, dict) and not isinstance(ready, dict):
-            # Pre-protocol Project receipts belonged to the legacy Main sender.
-            # Do not replay those historical rows after delivered IDs age out.
-            if "attempt" not in marker or marker["attempt"] == _attempt(current):
-                return None
         chat_id = effective.get("chat_id")
         if chat_id is None:
             chat_id = event.get("chat_id", 0)
         minted = True
         return {"status": current["status"], "canonical_terminal_projection_ready": {
             "summary_id": f"task-terminal:{tid}", "token": uuid.uuid4().hex,
-            "attempt": _attempt(current), "task_done_ts": utc_now_iso(),
-            "terminal_time": terminal_time_fact(current),
-            "chat_id": int(chat_id or 0),
+            "attempt": attempt, "task_done_ts": utc_now_iso(),
+            "terminal_time": terminal_time_fact(current), "chat_id": int(chat_id or 0),
+            **({"live_recovery": True} if live_recovery else {}),
         }}
 
     # Absence is not a terminal authority, and must never create a completed row.
@@ -677,7 +689,7 @@ def _live_finish_delivery(root: Any, view: dict, row: dict) -> dict:
 def live_terminal_event(root: Any, event: dict, row: dict) -> dict:
     """Refresh a recovered ending, or an author's finish's stated sending, at the original push; compare stored
     revisions on the client."""
-    from ouroboros.project_completion_facts import _card_role_facts, recorded_attempt
+    from ouroboros.project_completion_facts import _card_role_facts, live_answer_held_ending, recorded_attempt
     from ouroboros.project_facts import resolve_project_id
     from ouroboros.project_placement import card_role_meta
 
@@ -688,6 +700,8 @@ def live_terminal_event(root: Any, event: dict, row: dict) -> dict:
         role_meta = _card_role_facts(merged, None, root)
         role_meta = {k: v for k, v in role_meta.items() if k in {"convertible_to_project", "main_message_sent"}}
     view = {**provider_completion_fields(row), **event, **role_meta}
+    if view.get("task_phase") == "finalizing" and view.get("outcome_final") is False:
+        return live_answer_held_ending(root, view, row)
     recovery = row.get("finalization_recovery")
     if not isinstance(recovery, dict) or row.get("reason_code") != "finalization_incomplete":
         return _live_finish_delivery(root, view, row)
@@ -770,8 +784,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
                 "terminal_projection_token": ready["token"], "terminal_time": ready["terminal_time"],
                 "presence_recovery": retained_turn_facts(row, tid),
                 **presence_provenance_fields(row)}
-    delivery = {key: value for key, value in (delivery or {}).items()
-                if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope", "registry")}
+    delivery = terminal_delivery_card_fields(delivery)
     # Honest delivery state (owner 20:48): an exhausted or unknown delivery is a
     # ROW-LEVEL warning — the same objective.warning the browser reads for its
     # pill — never a durable change to the task's own axes (the registry may be
@@ -855,6 +868,14 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     return result
 
 
+def terminal_delivery_card_fields(delivery) -> dict:
+    """The saved card and a live repaint keep the same bounded delivery facts."""
+    return {key: value for key, value in (delivery or {}).items()
+            if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope", "registry")
+            or (key == "reason" and value == FIRST_SEND_UNCONFIRMED and delivery.get("state") == "exhausted"
+                and delivery.get("scope") != "task")}
+
+
 def _already_in_chat(root: Any, row: dict, *, since_ts: str = "") -> dict | None:
     """The task's earlier publication by summary id and readiness token.
 
@@ -869,45 +890,17 @@ def _already_in_chat(root: Any, row: dict, *, since_ts: str = "") -> dict | None
         raise ValueError("a terminal projection must name its task")
     for entry in ds.iter_probes(root, "chat", [("task_id", task_id)], newest_first=True):
         if (entry.row.get("summary_id") == row["summary_id"]
-                and entry.row.get("terminal_projection_token") == row.get("terminal_projection_token")):
+                and entry.row.get("terminal_projection_token") == row.get("terminal_projection_token")
+                and (row["summary_kind"] != "terminal_result_projection" or same_attempt_witness(
+                    row["terminal_time"]["attempt"], (entry.row.get("terminal_time") or {}).get("attempt")))):
             return entry.row
     ds.require_imported(root, "chat")
     return None
 
 
-def delivered_answer_address(root: Any, row: dict, *, answer: str = "") -> str:
-    """The saved address of the one chat row that delivered an authored answer of ``row``'s task, else ``""``: the row
-    whose ``delivery_id`` is the answer's own id. The answer is the task's current one (``current_answer``) if the
-    model wrote it, an adopted recovery too, whatever the status (a Stop receipt or host text is none), or ``answer``,
-    the trimmed text a Main copy kept (``projects_registry.mirrored_answer``), by its bytes' id as the task's one final.
-    Two saved rows leave it unknown; one, or none, while the store still imports raises."""
-    from ouroboros import dialogue_store as ds
-    from ouroboros.chat_chain import format_address, row_address
-    from ouroboros.project_completion_facts import current_answer, recorded_attempt
-    from supervisor.terminal_delivery import delivery_id_for
-
-    tid = str(row.get("task_id") or "")
-    answer_id = tid and (answer or row.get("terminal_origin") == "model_final") and (
-        delivery_id_for(tid, answer) if answer else current_answer(root, row, recorded_attempt(row))[0])
-    if not answer_id or answer_id.startswith(("cancel:", "cascade:")):
-        return ""
-    key = f"final:{tid}:" if answer else answer_id  # a kept copy's: the task's finals, of which it must be the one
-    with ds.transaction(root, write=False) as conn:
-        # An answer's own rows only: its custody notice and retained work extend its id (``bundled_rows``).
-        found = conn.execute("SELECT seq, json_extract(body, '$.delivery_id') FROM dialogue INDEXED BY dialogue_task WHERE "
-                             "stream='chat' AND task_id=? AND substr(json_extract(body, '$.delivery_id'), 1, ?)=? "
-                             "AND instr(substr(json_extract(body, '$.delivery_id'), ?), ':')=0 LIMIT 2",
-                             (tid, len(key), key, len(key) + 1)).fetchall()
-        # Judged in this same snapshot (``dialogue_store.owner_exchange``): another final, or this id's second
-        # delivery, may wait in a pending segment. Two rows saved already are two whatever still imports.
-        missing = "" if len(found) > 1 else ds._unimported(conn, root, "chat", 0, ds._bound(None))
-    ds._raise_unimported(missing)
-    seq = found[0][0] if len(found) == 1 and found[0][1] == answer_id else None
-    return "" if seq is None else format_address(row_address(ds.rows_at(root, "chat", [seq])[seq].row))
-
-
 def _append_project(root: Any, tid: str, task: dict, event: dict, *,
-                    stored: dict | None = None, minted_now: bool = False, receipts: dict | None = None) -> bool:
+                    stored: dict | None = None, minted_now: bool = False, receipts: dict | None = None,
+                    may_save=None) -> bool:
     from ouroboros import project_dialogue as dialogue
     from ouroboros.project_completion_facts import recorded_attempt, sent_room
 
@@ -921,7 +914,7 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
     marker = stored.get("canonical_terminal_projection")
     if isinstance(marker, dict) and (not ready or marker.get("token") == ready.get("token")):
         return False
-    delivery = {}
+    delivery = event.get("terminal_delivery") or {}
     if is_root:
         if not ready:
             return False
@@ -936,15 +929,16 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
     clock = ready.get("terminal_time") or terminal_time_fact(stored)
     row = _project_row(tid, effective, {key: event[key] for key in ("ts", "chat_id") if key in event},
                        {**ready, "terminal_time": clock}, delivery=delivery, sent_to=sent_to)
-    appended = False
     # A readiness minted in this very call has no row yet: nothing to scan for.
-    existing_row = None if minted_now or not is_root else _already_in_chat(root, row)
+    retryable = is_root or event.get("_resume_child_projection") is True
+    existing_row = None if minted_now or not retryable else _already_in_chat(root, row)
     if existing_row:
         row = existing_row  # append/receipt crash: retain actual publication time
     else:
-        # A child mints no readiness, so nothing settles it again: its row waits in the retry buffer.
-        appended = dialogue.append_canonical_task_summary(root, row, **({} if is_root else {"retained": True}))
-        if not appended:
+        if may_save is not None and not may_save():
+            return False
+        # An ordinary child has no readiness; a Restart continuation is owned by its outbox receipt.
+        if not dialogue.append_canonical_task_summary(root, row, **({} if retryable else {"retained": True})):
             return False
 
     def receipt(current: dict, _patch: dict):
@@ -962,19 +956,42 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
             **({"answer_sent_to": sent_to, "task_attempt": recorded_attempt(stored)} if sent_to is not None else {}),
         }}
 
+    if may_save is not None and not may_save():
+        return not existing_row  # the chat source survived; do not start the receipt write past grace
     written = write_task_result(root, tid, stored["status"], strict_existing_dict=True, _field_projector=receipt)
-    if (sent_to is not None and not minted_now and isinstance(written, dict)
-            and (written.get("canonical_terminal_projection") or {}).get("summary_id") == row["summary_id"]):
-        # A publication its task_done already pushed past (a debt held it): the open card learns the sending it
-        # states now. A readiness minted in this call is task_done's own, and its push reads this marker.
+    # ACK repaints a bound recovery; a live task_done's mint rides its frame, an unframed recovery pass repaints itself.
+    if (is_root and row.get("type") == "task_summary" and row.get("quiet_effective") is not True
+            and not (minted_now and event.get("_live_task_done")) and isinstance(written, dict)
+            and (written.get("canonical_terminal_projection") or {}).get("summary_id") == row["summary_id"]
+            and (not isinstance(recovery := written.get("finalization_recovery"), dict) or (
+                ready.get("live_recovery") and recovery.get("delivery_bound") is not True and not event.get("_live_task_done")))):
         _refresh_card(root, {**written, "task_id": tid}, recorded_attempt(written))
-    return appended
+    return not existing_row
 
 
-def append_terminal_projection(root: Any, tid: str, task: dict, event: dict, *, result: dict | None = None) -> bool:
+def append_terminal_projection(root: Any, tid: str, task: dict, event: dict, *, result: dict | None = None,
+                               may_save=None) -> bool:
+    if may_save is not None and not may_save():
+        return False
     with _publication_lock(root, tid) as acquired:
         if not acquired:
             return False
+        if may_save is not None:  # a known child's view, never a new lifecycle
+            from ouroboros.store import LOCK_NAME, StoreBusy, busy as sqlite_busy
+
+            carried = result if isinstance(result, dict) and _settled(result) else None
+            try:
+                stored = load_task_result(root, tid, strict=True) or {}
+            except StoreBusy as error:
+                if (carried is None or error.reason != "contention" or not (error.lock_name == LOCK_NAME or
+                        error.lock_name is None and getattr(error.__cause__, "store_phase", None) == "acquire"
+                        and sqlite_busy(error.__cause__, exact=True))):
+                    raise
+                stored = carried  # task_done validated this attempt's result before the notice
+            if (not _settled(stored) or _lineage(tid, {**task, **stored})["is_root_task"]
+                    or carried is not None and (_witness(stored), stored.get("result")) != (_witness(carried), carried.get("result"))):
+                return False
+            return _append_project(root, tid, task, event, stored=stored, may_save=may_save)
         # Compatibility callers may hand over the first terminal observation.
         # Persist it before readiness/effects; never overwrite existing authority.
         if result and _settled(result) and load_task_result(root, tid, strict=True) is None:
@@ -1026,43 +1043,61 @@ def claim_main_delivery(root: Any, event: dict) -> bool:
     if not token:
         return True
     tid = str(event.get("task_id") or "")
+    stored = load_task_result(root, tid, strict=True) or {}
+    ready = stored.get("canonical_terminal_projection_ready")
+    delivery = ready.get("main_delivery") if isinstance(ready, dict) else None
+    if (not isinstance(delivery, dict) or ready.get("token") != token
+            or delivery.get("event", {}).get("delivery_id") != event.get("delivery_id")):
+        return False
+    attempts = int(delivery.get("attempts") or 0)
+    if attempts:
+        from ouroboros.terminal_outbox import _read_registry
+        from supervisor.progress_delivery import _disposition, delivery_key, first_send_unconfirmed
+
+        # A busy result writer or Restart can leave the exact first-send close in the transport registry alone.
+        state, row = _disposition(_read_registry(root), event)
+        if isinstance(row.get("emitted"), dict):
+            return False  # the existing receipt repair owns a returned send
+        if state == "exhausted" and row.get("reason") == FIRST_SEND_UNCONFIRMED:
+            if row.get("task_id") == tid and type(row.get("chat_id")) is int and row["chat_id"] == 1:
+                acknowledge_main_delivery(root, row["delivery_id"], task_id=tid, chat_id=1,
+                                          publication_token=token, disposition=FIRST_SEND_UNCONFIRMED)
+            return False
+        if first_send_unconfirmed(delivery_key(root, event), event):
+            return False  # the handler still owes the exact close to the outbox
+    last = str(delivery.get("last_attempt_at") or "")
+    if last:
+        stamped = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        if stamped.tzinfo is None:
+            stamped = stamped.replace(tzinfo=timezone.utc)
+        delay = min(3600, 60 * 2 ** min(max(attempts - 1, 0), 6))
+        if (datetime.now(timezone.utc) - stamped).total_seconds() < delay:
+            return False
     claimed = False
 
     def claim(current, _patch):
         nonlocal claimed
-        ready = current.get("canonical_terminal_projection_ready")
-        delivery = ready.get("main_delivery") if isinstance(ready, dict) else None
-        if (not isinstance(delivery, dict) or ready.get("token") != token
-                or delivery.get("event", {}).get("delivery_id") != event.get("delivery_id")):
+        if current.get("canonical_terminal_projection_ready") != ready:
             return None
-        attempts = int(delivery.get("attempts") or 0)
-        last = str(delivery.get("last_attempt_at") or "")
-        if last:
-            stamped = datetime.fromisoformat(last.replace("Z", "+00:00"))
-            if stamped.tzinfo is None:
-                stamped = stamped.replace(tzinfo=timezone.utc)
-            delay = min(3600, 60 * 2 ** min(max(attempts - 1, 0), 6))
-            if (datetime.now(timezone.utc) - stamped).total_seconds() < delay:
-                return None
         claimed = True
         return {"status": current["status"], "canonical_terminal_projection_ready": {
             **ready, "main_delivery": {**delivery, "attempts": attempts + 1,
                                       "last_attempt_at": utc_now_iso()}}}
 
-    stored = load_task_result(root, tid, strict=True) or {}
-    if stored:
-        write_task_result(root, tid, stored["status"], strict_existing_dict=True, _field_projector=claim)
+    write_task_result(root, tid, stored["status"], strict_existing_dict=True, _field_projector=claim)
     return claimed
 
 
-def main_delivery_recorded(root: Any, delivery_id: str, *, task_id: Any, publication_token: Any = None) -> bool:
+def main_delivery_recorded(root: Any, delivery_id: str, *, task_id: Any, publication_token: Any = None,
+                           include_unconfirmed: bool = False) -> bool:
     """Canonical receipt outlives the bounded delivered-id registry; the caller names the task
     (the event's typed ``task_id``), never the outbox parsing an id."""
     if not str(task_id or ""):
         return False
     row = load_task_result(root, str(task_id), strict=True) or {}
     marker = row.get("canonical_terminal_projection")
-    return (isinstance(marker, dict) and marker.get("main_disposition") == "delivered"
+    return (isinstance(marker, dict) and (marker.get("main_disposition") == "delivered"
+            or include_unconfirmed and marker.get("main_disposition") == FIRST_SEND_UNCONFIRMED)
             and marker.get("main_delivery_id") == delivery_id
             and (publication_token is None or marker.get("token") == publication_token))
 
@@ -1072,14 +1107,16 @@ def main_delivery_current(root: Any, task_id: str, publication_token: str) -> bo
     row = load_task_result(root, task_id, strict=True) or {}
     ready = row.get("canonical_terminal_projection_ready")
     current = ready if isinstance(ready, dict) else row.get("canonical_terminal_projection")
-    return isinstance(current, dict) and current.get("token") == publication_token
+    return (isinstance(current, dict) and current.get("token") == publication_token
+            and current.get("main_disposition") != FIRST_SEND_UNCONFIRMED)
 
 
 def acknowledge_main_delivery(root: Any, delivery_id: str, *, task_id: Any, chat_id: Any = None,
-                              publication_token: Any = None) -> None:
-    """Retire canonical debt only after the strict sender returned successfully."""
+                              publication_token: Any = None, disposition: str = "delivered") -> None:
+    """Retire the exact debt after a strict send return or its recorded unconfirmed first attempt."""
     tid = str(task_id or "")
-    if not tid or chat_id not in (None, 1) or not publication_token:
+    if not tid or chat_id not in (None, 1) or not publication_token or (
+            disposition != "delivered" and (disposition != FIRST_SEND_UNCONFIRMED or type(chat_id) is not int)):
         return
     stored = load_task_result(root, tid, strict=True) or {}
     if not stored:
@@ -1088,14 +1125,18 @@ def acknowledge_main_delivery(root: Any, delivery_id: str, *, task_id: Any, chat
     def acknowledge(current, _patch):
         ready, marker = current.get("canonical_terminal_projection_ready"), current.get("canonical_terminal_projection")
         delivery = ready.get("main_delivery") if isinstance(ready, dict) else None
-        if (not isinstance(delivery, dict) or not isinstance(marker, dict)
-                or marker.get("token") != ready.get("token")
-                or ready.get("token") != publication_token
-                or delivery.get("event", {}).get("delivery_id") != delivery_id):
+        if not isinstance(marker, dict) or marker.get("token") != publication_token:
+            return None
+        if isinstance(delivery, dict):
+            if ready.get("token") != publication_token or delivery.get("event", {}).get("delivery_id") != delivery_id:
+                return None
+        elif (ready is not None or disposition != "delivered" or marker.get("main_disposition") != FIRST_SEND_UNCONFIRMED
+              or marker.get("main_delivery_id") != delivery_id or not same_attempt_witness(_attempt(current), marker.get("attempt"))):
             return None
         return {"status": current["status"], "canonical_terminal_projection_ready": None,
-                "canonical_terminal_projection": {**marker, "main_disposition": "delivered",
-                    "main_delivery_id": delivery_id, "main_delivered_at": utc_now_iso(), "main_chat_id": 1}}
+                "canonical_terminal_projection": {**marker, "main_disposition": disposition,
+                    "main_delivery_id": delivery_id, "main_chat_id": 1,
+                    **({"main_delivered_at": utc_now_iso()} if disposition == "delivered" else {})}}
 
     write_task_result(root, tid, stored["status"], strict_existing_dict=True, _field_projector=acknowledge)
 
@@ -1126,17 +1167,124 @@ def clear_terminal_projection_obligation(root: Any, tid: str, expected: dict, di
     return cleared
 
 
+def _unregistered_id(tid: str, stored: dict) -> str | None:
+    """An exact unregistered ID, None while the exception's producer owes a decision, else ''."""
+    from ouroboros.task_finalization import UNREGISTERED_FINAL_DELIVERY
+
+    marker = stored.get(UNREGISTERED_FINAL_DELIVERY)
+    if not isinstance(marker, dict):
+        return ""
+    from ouroboros.project_completion_facts import recorded_attempt
+
+    attempt, did = marker.get("task_attempt"), marker.get("delivery_id", "")
+    if type(attempt) is not int or attempt != recorded_attempt(stored):
+        return ""
+    if did is None:
+        return None
+    if isinstance(did, str) and did.startswith(f"final:{tid}:") and did.count(":") == 2:
+        return did
+    return ""
+
+
+def _unregistered_answer_live(root: Any, tid: str, delivery_id: str | None) -> bool:
+    """Only the serving supervisor can rule out live custody; each stage hands on to the next.
+
+    A producer can still own an unqueued answer (selected publication, buffered
+    nonblocking return). The bus keeps the id through dispatch, then a local
+    fence can own it until its registry handoff. Read the registry AFTER these
+    observations: an older empty snapshot plus a just-cleared fence proves nothing.
+    """
+    from ouroboros.store import acquisition_budget
+    from ouroboros.unanswered_owner_mail import producer_may_send
+    from supervisor import progress_delivery, queue, workers
+    from supervisor.event_observation import delivery_outstanding
+
+    if not queue.owns_live_queue(root):
+        return True  # a worker or maintenance child cannot see the serving process's fences
+    with acquisition_budget(0):
+        if producer_may_send(tid):
+            return True
+    try:
+        bus = workers.get_event_q(create=False)
+    except RuntimeError:
+        return True  # no current bus witness, including a lost generation
+    # The producer may have sent F before the refused result write could record its exact id.
+    family = delivery_id is None
+    key = f"final:{tid}" if delivery_id is None else delivery_id
+    return (delivery_outstanding(bus, key, family=family) is not False
+            or progress_delivery.holds_answer(root, key, family=family))
+
+
+def terminal_answer_publication_pending(root: Any, tid: str, row: dict) -> bool:
+    """The foreground's local hold; settlement reads the durable disposition separately."""
+    from supervisor import progress_delivery
+
+    return (row.get("status") in ("completed", "failed") and progress_delivery.has_held()
+            and progress_delivery.holds_task_terminal(root, tid))
+
+
+def terminal_answer_page_view(root: Any, *, held=None, registry=None):
+    """One live snapshot and one lazy outbox read for a page or detail: a root's open card or a child's exact answer."""
+    from functools import cache
+    from ouroboros.project_completion_facts import child_answer_debts, publication_for_attempt, recorded_attempt
+    from ouroboros.task_finalization import quiet_finish
+    from supervisor.progress_delivery import held_terminal_answers
+    from supervisor.terminal_delivery import _read_registry, terminal_answer_receipts
+
+    registry = registry or cache(lambda: _read_registry(root))
+    custody = cache(lambda: held_terminal_answers(root)) if held is None else lambda: held
+    kept = cache(lambda: child_answer_debts(registry))  # the child answers the outbox owes, one pass per page
+
+    def pending(tid, row):
+        if row.get("status") not in ("completed", "failed") or not _settled(row) or quiet_finish(row):
+            return False
+        ready = row.get("canonical_terminal_projection_ready")
+        current = isinstance(ready, dict) and ready.get("attempt") == _attempt(row) and bool(ready.get("token"))
+        if (published := publication_for_attempt(row)) and (not current or published.get("token") == ready["token"]):
+            return False  # this attempt's canonical publication outranks an earlier live snapshot
+        if (tid, recorded_attempt(row)) in custody():
+            return True
+        if not _lineage(tid, row)["is_root_task"]:  # a child owes its exact answer: held now, or kept over a Restart
+            return (tid, recorded_attempt(row)) in kept()
+        # The transition owes the card before readiness; its unregistered send may still be with the producer or bus.
+        return _recorded_card_debt(row) and (_unregistered_id(tid, row) != "" or
+            terminal_answer_receipts(root, tid, registry=registry).get("state") == "owed")
+
+    return pending
+
+
 def _publication_inputs(root: Any, tid: str, task: dict | None, stored: dict,
                         receipts: dict | None = None) -> tuple[str, dict]:
-    """Check readiness before reading the outbox, unless this decision's binding already read it (``receipts``).
-    Reuse those receipts for the Project row."""
+    """Check readiness, then obtain the delivery facts this Project or Main publication may state."""
     if _open(stored):
         return "synthesis_open", {}
     if not _settled(stored):
         return "not_settled", {}
     if not _files_ready(root, tid, stored, task=task):
         return "child_files", {}
-    receipts = _delivery_disposition(root, tid) if receipts is None else receipts
+    if terminal_answer_publication_pending(root, tid, stored):
+        return "live_terminal_answer", {}
+    did = _unregistered_id(tid, stored)
+    if did != "":
+        live = _unregistered_answer_live(root, tid, did)
+        if did is None:
+            if live:
+                return "live_terminal_answer", {}
+            # It may have chosen a final since `stored`. No absence from here can speak for a changed result.
+            from ouroboros.store import acquisition_budget
+            with acquisition_budget(0):
+                current = load_task_result(root, tid, strict=True) or {}
+            if current.get("updated_at") != stored.get("updated_at") or _unregistered_id(tid, current) is not None:
+                return "live_terminal_answer", {}
+        receipts = _delivery_disposition(root, tid, unregistered_id=did or "")
+        if receipts.get("state") != "owed" and not receipts.get("_unregistered_closed"):
+            if live:
+                return "live_terminal_answer", receipts
+            # For example: a successor supervisor has no producer, bus frame or fence after a crash.
+            # The attempt's result may be shown, with no claim that its unregistered answer reached anyone.
+            receipts["_unregistered_unconfirmed"] = True
+    elif receipts is None:
+        receipts = _delivery_disposition(root, tid)
     return ("terminal_delivery" if receipts.get("state") == "owed" else ""), receipts
 
 
@@ -1156,7 +1304,8 @@ def rest_deferral(rest: Any, task_id: str, waits: dict) -> None:
     """Rest a projection member on the cause ``settle_terminal_projection`` recorded in WAITS
     (``obligations.DutyRest``); a deferral without one (a held lock, an owed Main delivery this
     call re-queued, a failure) is examined again by the next pass."""
-    if rest is not None and waits.get("on"):
+    # An uninsured fence or bus owner can disappear without a result/registry write.
+    if rest is not None and waits.get("on") not in (None, "", "live_terminal_answer"):
         rest.wait(task_id, waits["on"], inputs=("terminal_deliveries",) if waits["on"] == "terminal_delivery" else ())
 
 
@@ -1189,11 +1338,10 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
 
     ``prepare=False`` is the delivery lanes' word (a delivery acknowledged or given
     up on): readiness is task_done's to mint, so the settle only proceeds when an
-    earlier terminal transition already recorded it. ``waits`` receives ``on``, the
-    cause of a deferral only a change of the row (or of the delivery registry, for
-    ``terminal_delivery``) can lift, for a duty's rest (``rest_deferral``).
-    Each decision reads the outbox once: a recovered answer, or a card's unconfirmed ordinary send, binds from
-    the receipts that decision publishes from (``_bound_from_snapshot``), never from an earlier or later read.
+    earlier terminal transition already recorded it. ``waits`` receives ``on``:
+    result and registry dependencies can rest (``rest_deferral``), but a live answer can leave without a write.
+    A recovered answer or a card's late confirmation binds from its own outbox snapshot (``_bound_from_snapshot``).
+    An uninsured answer's publication check reads again after observing custody; it cannot publish from an old snapshot.
     """
     from ouroboros import project_dialogue as dialogue
 
@@ -1261,8 +1409,8 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
                     receipts=receipts)
             if clear_terminal_projection_obligation(drive_root, tid, stored, disposition):
                 return SETTLEMENT_SETTLED
-            # Owed remains discoverable until the strict sender acknowledges it.
-            if main_delivery_recorded(drive_root, f"project-completion:{tid}", task_id=tid):
+            if main_delivery_recorded(drive_root, f"project-completion:{tid}", task_id=tid,
+                                      publication_token=ready["token"], include_unconfirmed=True):
                 return SETTLEMENT_SETTLED
             return SETTLEMENT_DEFERRED
     except StoreForeign:
@@ -1283,17 +1431,18 @@ def terminal_projection_owed(task_id: str, row: dict) -> bool:
 
 def _card_owed(task_id: str, row: dict) -> bool:
     """A root's card for this attempt is owed and not yet published: ready now, or once its open synthesis closes."""
-    if not row or not _settled(row):
+    return bool(row) and _settled(row) and _recorded_card_debt(row) and _lineage(task_id, row)["is_root_task"]
+
+
+def _recorded_card_debt(row: dict) -> bool:
+    if isinstance(row.get("canonical_terminal_projection_ready"), dict):
+        return True  # existing readiness remains eligible across protocol upgrades
+    if row.get("canonical_terminal_projection_origin") != "terminal_transition":
         return False
-    ready = row.get("canonical_terminal_projection_ready")
-    if (not isinstance(ready, dict)
-            and row.get("canonical_terminal_projection_origin") != "terminal_transition"):
-        return False
+    # Terminal status alone is historical, not proof of new debt. Pre-protocol Project receipts belong to the
+    # legacy Main sender; do not replay those historical rows after delivered IDs age out.
     marker = row.get("canonical_terminal_projection")
-    if isinstance(marker, dict) and not isinstance(ready, dict):
-        if "attempt" not in marker or marker["attempt"] == _attempt(row):
-            return False
-    return _lineage(task_id, row)["is_root_task"]
+    return not isinstance(marker, dict) or (attempt := _attempt(row)) != marker.get("attempt", attempt)
 
 
 def reconcile_terminal_projections(drive_root: Any) -> int:
@@ -1301,8 +1450,8 @@ def reconcile_terminal_projections(drive_root: Any) -> int:
 
     Never re-enter synthesis or infer debt from historical terminal status. Read
     each authority strictly: one bad sibling must not stall others or quarantine
-    unknown bytes via a tolerant scan. A member whose deferral has a recorded cause
-    rests (``rest_deferral``) until its row or the delivery registry changes.
+    unknown bytes via a tolerant scan. Durable deferrals rest (``rest_deferral``)
+    on their recorded inputs; memory-only custody is rechecked by the next pass.
     """
     from ouroboros.obligations import DutyRest, result_rows
     from ouroboros.install_identity import StoreForeign, rest_foreign_member

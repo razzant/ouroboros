@@ -411,6 +411,8 @@ def test_room_final_result_reaches_only_its_live_text_turns_once(tmp_path, monke
         monkeypatch.setattr(mail, "write_task_message", lambda root, text, tid, **kw:
                             False if tid == recipients[1] else write(root, text, tid, **kw))
     elif retry == "transport_refused":
+        # A named producer registers its outbox debt before queueing the original.
+        assert td.register_pending_delivery(tmp_path, event)
         monkeypatch.setattr(bridge, "send_message", lambda *a, **kw: (False, "synthetic refusal"))
     if retry != "duplicate":
         assert not delivery._handle_send_message(dict(event), supervisor)
@@ -423,11 +425,26 @@ def test_room_final_result_reaches_only_its_live_text_turns_once(tmp_path, monke
         else:
             assert not frames
             assert all(not mail.drain_owner_entries(tmp_path, tid) for tid in recipients)
+            [refused] = td.pending_deliveries(tmp_path)
+            assert (refused["delivery_id"], refused["text"]) == (event["delivery_id"], answer)
+            assert refused.get("transport_failed") is True and not refused.get("emitted")
+            assert td._dispatch_attempts(refused) == 0
+            assert [(row["chat_id"], row["text"]) for row in chat_rows(tmp_path)] == [(alpha, answer)]
         monkeypatch.setattr(mail, "write_task_message", write)
         monkeypatch.setattr(bridge, "send_message", send)
 
-    assert delivery._handle_send_message(dict(event), supervisor)
-    assert delivery._handle_send_message(dict(event), supervisor)
+    if retry == "transport_refused":
+        from tests.test_delivery_replay_membership import _age
+
+        # Only the ordered replay owns the next send after a registered refusal.
+        assert not delivery._handle_send_message(dict(event), supervisor)
+        assert td.replay_pending_deliveries(tmp_path, event_queue=_bus) == []
+        assert not frames
+        _age(tmp_path)
+        assert td.replay_pending_deliveries(tmp_path, event_queue=_bus) == [event["delivery_id"]]
+    else:
+        assert delivery._handle_send_message(dict(event), supervisor)
+        assert delivery._handle_send_message(dict(event), supervisor)
     assert len(frames) == 1 and frames[0]["chat_id"] == alpha
     assert td.pending_deliveries(tmp_path) == []
     assert [(row["chat_id"], row["text"]) for row in chat_rows(tmp_path)] == [(alpha, answer)]

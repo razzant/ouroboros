@@ -1,13 +1,16 @@
 """A relay's authority follows exact retained owner rows, independently of lane."""
 import json
 import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.owner_relay import held_owner_messages, quote_rows, write_relay, select_return
-from ouroboros import dialogue_store
+from ouroboros import dialogue_store, store
 from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.owner_mailbox import drain_owner_entries
 from tests import _dialogue as dialogue_test
@@ -501,10 +504,14 @@ def test_a_held_row_names_its_source_by_the_words_its_checksum_covers(tmp_path, 
 
 
 def test_a_relay_answer_is_owed_before_the_queue_and_survives_a_failed_send(tmp_path, monkeypatch):
-    """F4: the named return is owed in the terminal outbox under a stable id before the queue sees it; a
-    send that fails after enqueue leaves it owed (deferred), and the receipt never claims it was sent."""
-    from supervisor import events_chat_delivery as delivery, terminal_delivery
+    """F4: the named return is owed in the terminal outbox under a stable id before the queue sees it; a send
+    the sender reports failed after its durable append (``MessageTransportError``) stays owed (deferred) on the
+    existing retry clock, and the receipt never claims it was sent. A send with an unknown outcome closes (next test)."""
+    from supervisor import events_chat_delivery as delivery, progress_delivery, terminal_delivery
+    from supervisor.message_bus import MessageTransportError
     from ouroboros.tools.control_runtime import _send_user_message
+    monkeypatch.setattr(progress_delivery, "_fences", {})  # the refusal leaves a volatile retry continuation
+    monkeypatch.setattr(progress_delivery, "_unconfirmed", {})
     row, handle = source(tmp_path)
     q = queue.Queue()
     recipient = context(tmp_path)
@@ -518,10 +525,51 @@ def test_a_relay_answer_is_owed_before_the_queue_and_survives_a_failed_send(tmp_
     def owed():
         return {row["delivery_id"]: row for row in terminal_delivery.pending_deliveries(tmp_path)}["relay-return:once:recipient"]
     assert owed()["text"] == "Response after relay" and owed()["chat_id"] == 1
+
+    def outage(*_a, **_k):
+        raise MessageTransportError("injected sender outage")
+
     failing = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=lambda *a, **k: None,
-                              send_with_budget=lambda *a, **k: (_ for _ in ()).throw(OSError("injected sender outage")))
+                              send_with_budget=outage)
     assert delivery._handle_send_message(queued, failing) is False
     assert owed().get("delivery_deferred") is True and owed()["system_type"] == "relay_reply"
+    assert owed().get("transport_failed") is True and not owed().get("emitted")
+
+
+def test_a_relay_answer_whose_first_send_has_no_known_outcome_is_closed_without_replay(tmp_path, monkeypatch):
+    """#3739: a bare sender exception proves neither a refusal before any effect nor a delivery. The first send
+    closes in the outbox as unconfirmed and is never sent again: not by the handler, and not by a direct call whose
+    process no longer remembers it (a direct call names no claim key; the outbox row under its root still answers)."""
+    from ouroboros.terminal_outbox import FIRST_SEND_UNCONFIRMED
+    from ouroboros.tools.control_runtime import _send_user_message
+    from supervisor import events_chat_delivery as delivery, progress_delivery, terminal_delivery
+    monkeypatch.setattr(progress_delivery, "_fences", {})
+    monkeypatch.setattr(progress_delivery, "_unconfirmed", {})
+    _row, handle = source(tmp_path)
+    q = queue.Queue()
+    recipient = context(tmp_path)
+    recipient.task_id, recipient.event_queue = "recipient", q
+    recipient._open_relays = {"unsure": {"relay_id": "unsure",
+                                         "source": {"chat_id": 1, "address": handle, "label": "Main"}}}
+    _send_user_message(recipient, "Response after relay", reply_to_relay="unsure")
+    queued = q.get_nowait()
+    did, sends, logged = queued["delivery_id"], [], []
+    assert did == "relay-return:unsure:recipient"
+
+    def outage(*args, **_k):
+        sends.append(args)
+        raise OSError("injected sender outage")
+
+    failing = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, send_with_budget=outage,
+                              append_jsonl=lambda _path, row, **_k: logged.append(row))
+    assert delivery._handle_send_message(dict(queued), failing) is False and len(sends) == 1
+    assert did not in {row["delivery_id"] for row in terminal_delivery.pending_deliveries(tmp_path)}
+    assert terminal_delivery._read_registry(tmp_path)["exhausted"][did]["reason"] == FIRST_SEND_UNCONFIRMED
+    assert delivery._handle_send_message(dict(queued), failing) is False and len(sends) == 1
+    progress_delivery._unconfirmed.clear()  # a successor only has the durable record
+    logged.clear()
+    assert delivery._send_message(dict(queued), failing) is False and len(sends) == 1
+    assert [row for row in logged if row.get("type") == "send_message_event_error"] == []  # refused, not crashed
 
 
 def test_pending_text_replay_merges_late_consciousness_origin(tmp_path, monkeypatch):
@@ -689,6 +737,446 @@ def test_carried_files_respect_the_birth_copy_selection(tmp_path, boundary, went
         assert copied.read_bytes() == b"owner evidence"
     else:
         assert not copied.exists()
+
+
+def _name_tier(root, monkeypatch):
+    """The dialogue on its name tier, as ``tests/test_progress_intake.py::readers`` selects it: under kernel locks SQLite
+    lets a reader past an uncommitted write, so only the name lock shows that a reader met a held writer."""
+    probed_tier = dialogue_store.probed_tier
+    monkeypatch.setattr(dialogue_store, "probed_tier", lambda at: store.TIER_NAME if at == root else probed_tier(at))
+    dialogue_store.create(root)
+    assert dialogue_store.header_tier(root) == store.TIER_NAME
+
+
+@contextmanager
+def _held_dialogue_writer(root, monkeypatch):
+    """Hold the dialogue's real name lock through an in-transaction progress COMMIT, as a stalled writer does."""
+    assert dialogue_store.header_tier(root) == store.TIER_NAME
+    commit_started, release = threading.Event(), threading.Event()
+    insert, commit = dialogue_store.insert_row, store.commit
+    progress_conn = None
+    row = {"chat_id": 1, "direction": "out", "task_id": "root", "text": "A progress step",
+           "ts": "2026-01-01T00:00:00+00:00"}
+
+    def observe_insert(conn, stream, seq, record, *args, **kwargs):
+        nonlocal progress_conn
+        insert(conn, stream, seq, record, *args, **kwargs)
+        if stream == "progress" and record == row:
+            progress_conn = conn
+
+    def hold_commit(conn):
+        nonlocal progress_conn
+        if conn is progress_conn:
+            progress_conn = None  # the cutover check also commits; hold only the progress transaction
+            assert conn.in_transaction
+            commit_started.set()
+            assert release.wait(5), "the held dialogue writer was never released"
+        return commit(conn)
+
+    with monkeypatch.context() as held, ThreadPoolExecutor(max_workers=1) as pool:
+        held.setattr(dialogue_store, "insert_row", observe_insert)
+        held.setattr(store, "commit", hold_commit)
+        step = pool.submit(dialogue_store.append_progress, root, row)
+
+        def assert_still_held():
+            assert not step.done(), "the writer already left the gate; the reader was not tested under contention"
+            with pytest.raises(store.StoreBusy) as blocked, dialogue_store.transaction(
+                    root, write=False, wait_sec=0, existing_only=True):
+                pytest.fail("the genuine dialogue name lock should exclude this reader")
+            assert (blocked.value.store_phase, blocked.value.lock_name, blocked.value.reason) == (
+                "acquire", dialogue_store.LOCK_NAME, "contention")
+
+        try:
+            if not commit_started.wait(5):
+                if step.done():
+                    step.result()  # surface an early writer failure instead of a bare event timeout
+                pytest.fail("the writer never reached its in-transaction COMMIT")
+            assert_still_held()
+            yield
+            assert_still_held()
+        finally:
+            release.set()
+        assert step.result(timeout=5).row["text"] == row["text"]
+
+
+@contextmanager
+def _dialogue_lock_waits(monkeypatch):
+    """The timeout of every dialogue name-lock acquisition this thread makes, at the contended lock itself."""
+    waits, name_lock, reader = [], store.name_lock, threading.get_ident()
+
+    def observed(root, filename, *, timeout_sec, **kwargs):
+        if filename == dialogue_store.LOCK_NAME and threading.get_ident() == reader:
+            waits.append(timeout_sec)
+        return name_lock(root, filename, timeout_sec=timeout_sec, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "name_lock", observed)
+        yield waits
+
+
+@pytest.mark.parametrize("boundary", ["later", "birth"])
+def test_a_held_writer_leaves_carried_files_pending_until_a_drain_reads_them(tmp_path, monkeypatch, boundary):
+    """AK6: while a progress commit holds the dialogue, a carried correction with a file reaches a helper (an empty
+    selection still owns later files) at the next drain without waiting: its words show once, the file is named
+    pending, nothing is copied and the entry is acknowledged. The duty rides the held row, not the mailbox: a drain
+    that still cannot read keeps it, and the first drain that reads decides once, without the words again: a later
+    row stages its copy and shows the delivery, a birth row gets the birth receipt. Only that drain asks one round
+    for the decision (``agent_note``), which is no arrival of my human's. The carried fact records the
+    decision: the frame's header quoted in the transcript does not stand for it, and a stale copy of the duty (an
+    unlanded write-back, a restored record) merged in either order never reopens it. A further drain reads nothing."""
+    import copy
+
+    from ouroboros.chat_uploads import NOT_GIVEN, claim_refs, store_upload
+    from ouroboros.loop_messages import _extract_plain_text_from_content as plain
+    from ouroboros.owner_held_state import (ATTACHMENT_SELECTION_UPPER, FILES_UNDECIDED, PENDING_COPY, files_undecided,
+                                            merge_row)
+    from ouroboros.owner_relay import owner_quote, owner_row_address
+    from ouroboros.store_import import ensure_current_store
+
+    _name_tier(tmp_path, monkeypatch)
+    ensure_current_store(tmp_path)  # boot imports the data root before any producer; no drain is its first touch
+    _, ref = store_upload(b"owner evidence", "evidence.txt", data_dir=tmp_path)
+    claim_refs([ref], tmp_path)
+    row, _ = source(tmp_path)
+    before = dialogue_store.stream_end(tmp_path, "chat")
+    stored = dialogue_store.append(tmp_path, "chat", {**row, "client_message_id": "owner-file", "attachments": [ref]})
+    row, address = stored.row, owner_row_address(stored.row)
+    child = tmp_path / "child"
+    child.mkdir()
+    _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))
+    helper = _helper(child)
+    helper.budget_drive_root = tmp_path
+    helper.task_contract = {"inherited_attachment_paths": []}
+    helper.task_metadata[ATTACHMENT_SELECTION_UPPER] = (
+        before if boundary == "later" else dialogue_store.stream_end(tmp_path, "chat"))
+    copied = child / "task_results/artifacts/helper/attachments" / ref["upload"]
+    messages, seen = [{"role": "user", "content": "Your assignment."}], set()
+
+    def drain():
+        return _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=helper)
+
+    with _held_dialogue_writer(tmp_path, monkeypatch), _dialogue_lock_waits(monkeypatch) as waits:
+        assert drain()["owner_carried_addressed"] == [address]
+        assert waits and set(waits) == {0}  # the boundary was asked for and never waited for
+        [_, shown] = messages
+        words = plain(shown["content"])
+        assert row["text"] in words and PENDING_COPY in words
+        assert NOT_GIVEN not in words and "[Host attachment delivery]" not in words
+        assert not copied.exists() and not drain_owner_entries(child, "helper")  # no new rights; the words are read
+        assert held_owner_messages(helper)[address]["carried"][FILES_UNDECIDED] is True
+        stale = copy.deepcopy(held_owner_messages(helper)[address])  # the duty as a record not yet rewritten keeps it
+        asked = len(waits)
+        still = drain()  # still unreadable: the duty stays, the words stay once, no round is asked for
+        assert not still.get("owner_carried_addressed") and not still.get("agent_note")
+        assert len(waits) > asked and set(waits) == {0} and len(messages) == 2 and not copied.exists()
+        assert held_owner_messages(helper)[address]["carried"][FILES_UNDECIDED] is True
+
+    header = f"[Host fact: the files of the row {address}, pending under its words, are decided]"
+    messages.append({"role": "user", "content": f"Quoted from another work: {header}"})  # text, not the fact
+    controls = drain()  # the decision is new material for a round before any final; my human wrote nothing new
+    assert controls.get("agent_note") is True and not controls.get("owner_carried_addressed")
+    [_, _, _, decided] = messages
+    frame = plain(decided["content"])
+    assert header in frame and "Quoted from another work" not in frame
+    held = held_owner_messages(helper)
+    assert row["text"] not in frame and held[address]["carried"][FILES_UNDECIDED] is False
+    if boundary == "later":
+        assert "[Host attachment delivery]" in frame and copied.read_bytes() == b"owner evidence"
+    else:
+        assert "evidence.txt" in frame and NOT_GIVEN in frame and not copied.exists()
+    assert not any(files_undecided(merge_row(*pair)) for pair in ((stale, held[address]), (held[address], stale)))
+    held[address] = merge_row(stale, held[address])  # as a resumed or write-back merge joins them
+    with _dialogue_lock_waits(monkeypatch) as waits:
+        assert not drain().get("agent_note")
+    assert waits == [] and len(messages) == 4  # decided once: no second read, no second frame, no second round
+
+
+@pytest.mark.parametrize("boundary", ["later", "birth", "legacy"])
+@pytest.mark.parametrize("view", ["restored-context", "starting-words"])
+def test_a_held_writer_keeps_the_file_duty_of_words_already_in_view(tmp_path, monkeypatch, view, boundary):
+    """AK6 for words already in view: a restored transcript's context row, or a helper's pinned starting words, is
+    now addressed to this work while a progress commit holds the dialogue. The words never show again and the host
+    fact says the row was addressed; the entry is acknowledged, so the files' duty rides the held row. The first
+    drain that reads the cut decides once: a later row stages its copy, a birth row is named under the explicit
+    selection that left it out (nothing copied), and only that drain asks one round, no arrival of my human's. A
+    selection recorded with no cut (``legacy``) reads nothing behind the writer and owes nothing, as before."""
+    from ouroboros.chat_uploads import NOT_GIVEN, claim_refs, store_upload
+    from ouroboros.loop_messages import _extract_plain_text_from_content as plain
+    from ouroboros.owner_held_state import ATTACHMENT_SELECTION_UPPER, FILES_UNDECIDED
+    from ouroboros.owner_relay import owner_quote, owner_row_address, owner_row_identity
+    from ouroboros.store_import import ensure_current_store
+
+    _name_tier(tmp_path, monkeypatch)
+    ensure_current_store(tmp_path)
+    _, ref = store_upload(b"owner evidence", "evidence.txt", data_dir=tmp_path)
+    claim_refs([ref], tmp_path)
+    row, _ = source(tmp_path)
+    before = dialogue_store.stream_end(tmp_path, "chat")
+    stored = dialogue_store.append(tmp_path, "chat", {**row, "client_message_id": "owner-file", "attachments": [ref]})
+    row, address = stored.row, owner_row_address(stored.row)
+    child = tmp_path / "child"
+    child.mkdir()
+    helper = _helper(child)
+    helper.budget_drive_root = tmp_path
+    helper.task_contract = {"inherited_attachment_paths": []}
+    if boundary != "legacy":  # an older selection recorded no cut
+        helper.task_metadata[ATTACHMENT_SELECTION_UPPER] = (
+            before if boundary == "later" else dialogue_store.stream_end(tmp_path, "chat"))
+    copied = child / "task_results/artifacts/helper/attachments" / ref["upload"]
+    messages, seen = [{"role": "user", "content": "Your assignment."}], set()
+
+    def drain():
+        return _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=helper)
+
+    if view == "restored-context":
+        _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address), went_to="sibling")
+        assert not drain().get("owner_carried_addressed") and row["text"] in plain(messages[-1]["content"])
+        helper._restore_accepted_owner_mail = True  # recovered: the transcript's producer stamps say what it shows
+    entry, _ = _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))
+    if view == "starting-words":
+        helper._historical_author_inputs = {"task_id": "helper", "anchors": [{
+            "position": "first", "status": "captured", "physical_source_status": "observed_projection",
+            "source_ref": "context_checkpoints/first",
+            "helper_owner_rows": {owner_row_identity(entry["owner_rows"][0])["row_sha256"]: "context"}}]}
+        messages.insert(0, {"role": "system", "content": row["text"]})
+    location = "context" if view == "restored-context" else "starting words"
+    shown = len(messages)
+    with _held_dialogue_writer(tmp_path, monkeypatch):
+        controls = drain()
+        assert controls["owner_carried_addressed"] == [address] and not controls.get("agent_note")
+        assert len(messages) == shown + 1 and not copied.exists()
+        assert f"the row {address} in your {location} was addressed to this work" in plain(messages[-1]["content"])
+        assert not drain_owner_entries(child, "helper")  # acknowledged: the mailbox no longer holds the files
+        duty = held_owner_messages(helper)[address]["carried"].get(FILES_UNDECIDED)
+        assert duty is (None if boundary == "legacy" else True)
+    controls = drain()
+    if boundary == "legacy":  # no cut to read: nothing pending, nothing decided, no round asked
+        assert not controls.get("agent_note") and len(messages) == shown + 1 and not copied.exists()
+        return
+    assert controls.get("agent_note") is True and not controls.get("owner_carried_addressed")
+    frame = plain(messages[-1]["content"])
+    assert f"[Host fact: the files of the row {address}, pending under its words, are decided]" in frame
+    assert held_owner_messages(helper)[address]["carried"][FILES_UNDECIDED] is False
+    if boundary == "later":
+        assert "[Host attachment delivery]" in frame and copied.read_bytes() == b"owner evidence"
+    else:
+        assert "evidence.txt" in frame and NOT_GIVEN in frame and not copied.exists()
+    assert not drain().get("agent_note") and len(messages) == shown + 2
+    assert sum(row["text"] in plain(message["content"]) for message in messages) == 1  # the words, once
+
+
+def test_a_file_decided_by_the_closing_drain_holds_the_final_once(tmp_path, monkeypatch):
+    """AK6 at the close: the words were shown with their file pending behind a held writer and the model answered;
+    the delivery's own drain now reads the cut. The decided file stands after the provisional answer and the final
+    is held once (``agent_note``): one round's context, no owner directive, no revision; the next drain owes nothing."""
+    from ouroboros import loop
+    from ouroboros.chat_uploads import claim_refs, store_upload
+    from ouroboros.loop_delivery import _no_tool_final_answer
+    from ouroboros.loop_messages import _extract_plain_text_from_content as plain
+    from ouroboros.owner_held_state import ATTACHMENT_SELECTION_UPPER, FILES_UNDECIDED, PENDING_COPY
+    from ouroboros.owner_relay import owner_quote, owner_row_address
+    from ouroboros.store_import import ensure_current_store
+
+    _name_tier(tmp_path, monkeypatch)
+    ensure_current_store(tmp_path)
+    _, ref = store_upload(b"owner evidence", "evidence.txt", data_dir=tmp_path)
+    claim_refs([ref], tmp_path)
+    row, _ = source(tmp_path)
+    before = dialogue_store.stream_end(tmp_path, "chat")
+    stored = dialogue_store.append(tmp_path, "chat", {**row, "client_message_id": "owner-file", "attachments": [ref]})
+    row, address = stored.row, owner_row_address(stored.row)
+    child = tmp_path / "child"
+    child.mkdir()
+    _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))
+    helper = _helper(child)
+    helper.budget_drive_root = tmp_path
+    helper.task_contract = {"inherited_attachment_paths": []}
+    helper.task_metadata[ATTACHMENT_SELECTION_UPPER] = before
+    agent = SimpleNamespace(_busy=True, _current_task_id="helper", _accepting_owner_messages=True)
+    helper.owner_message_admission_lock, helper.owner_message_admission_agent = threading.RLock(), agent
+    messages, seen, held = [{"role": "user", "content": "Your assignment."}], set(), []
+    with _held_dialogue_writer(tmp_path, monkeypatch):
+        _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=helper)
+    assert PENDING_COPY in plain(messages[-1]["content"])
+    assert held_owner_messages(helper)[address]["carried"][FILES_UNDECIDED] is True
+    limit = SimpleNamespace(messages=messages, task_id="helper", drive_root=child, drive_logs=child,
+                            event_queue=None, accumulated_usage={})
+    monkeypatch.setattr("ouroboros.loop_delivery._prepare_delivery_candidate", lambda content, *_a, **_k: (True, content))
+    monkeypatch.setattr("ouroboros.loop_delivery._unread_review_updates", lambda *_a, **_k: ([], False))
+    monkeypatch.setattr("ouroboros.loop_delivery.observe_completion_hold", lambda *args: held.append(args[3]))
+    for name in ("_enforce_plan_gate", "_compute_subagent_handoff", "_maybe_inject_finalization_nudges",
+                 "_finalize_task_services", "_project_child_result_dispositions"):
+        monkeypatch.setattr(loop, name, lambda *_a, **_k: None)
+    for name in ("_plan_gate_disclosure", "_forced_orphan_note"):
+        monkeypatch.setattr(loop, name, lambda *_a, **_k: "")
+    monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", lambda *_a, **_k: False)
+    answer = "Answered before the file could be read."
+    assert _no_tool_final_answer(answer, limit, {}, SimpleNamespace(_ctx=helper), queue.Queue(), seen,
+                                 lambda _: None) is None
+    assert held == ["agent_note"] and agent._accepting_owner_messages is True and helper._owner_directives == []
+    [*_, provisional, decided] = messages
+    assert provisional == {"role": "assistant", "content": answer}
+    frame = plain(decided["content"])
+    assert "[Host attachment delivery]" in frame and row["text"] not in frame
+    assert (child / "task_results/artifacts/helper/attachments" / ref["upload"]).read_bytes() == b"owner evidence"
+    assert not _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen,
+                                        owner_ctx=helper).get("agent_note")
+
+
+def _helper_loop_with_held_files(tmp_path, monkeypatch, opens):
+    """A helper's real loop (scripted model) whose first drain shows my human's carried correction with its file
+    pending: the cut read answers ``None``, as ``files_after_cut`` does behind the real held writer (the tests above
+    hold the real lock), until ``opens(turn)`` says the writer has gone; from then on the real read decides. Returns
+    the turn, the decision's header and the path of the file's copy."""
+    from ouroboros import owner_held_state
+    from ouroboros.chat_uploads import claim_refs, store_upload
+    from ouroboros.owner_relay import owner_quote, owner_row_address
+    from ouroboros.store_import import ensure_current_store
+    from tests.test_completion_hold_observation import runner
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    ensure_current_store(tmp_path)
+    _, ref = store_upload(b"owner evidence", "evidence.txt", data_dir=tmp_path)
+    claim_refs([ref], tmp_path)
+    row, _ = source(tmp_path)
+    before = dialogue_store.stream_end(tmp_path, "chat")
+    stored = dialogue_store.append(tmp_path, "chat", {**row, "client_message_id": "owner-file", "attachments": [ref]})
+    row, address = stored.row, owner_row_address(stored.row)
+    _carried_entry(tmp_path, tmp_path, "helper", owner_quote(tmp_path, row, address=address))
+    turn = runner(tmp_path, monkeypatch, task_id="helper")
+    ctx = turn.registry._ctx
+    ctx.is_direct_chat = False
+    ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "root", "parent_task_id": "root",
+                         owner_held_state.ATTACHMENT_SELECTION_UPPER: before}
+    ctx.task_contract = {"inherited_attachment_paths": []}
+    ctx.owner_message_admission_lock = threading.Lock()
+    ctx.owner_message_admission_agent = SimpleNamespace(_busy=True, _current_task_id="helper",
+                                                        _accepting_owner_messages=True)
+    read = owner_held_state.files_after_cut
+    monkeypatch.setattr(owner_held_state, "files_after_cut", lambda *args: read(*args) if opens(turn) else None)
+    return (turn, f"[Host fact: the files of the row {address}, pending under its words, are decided]",
+            tmp_path / "task_results/artifacts/helper/attachments" / ref["upload"])
+
+
+def test_a_finish_chosen_before_its_files_were_decided_is_held_at_the_next_round_top_once(tmp_path, monkeypatch):
+    """AK6 after ``finish_task``: the author saw the words with their file pending and chose a finish; the writer went
+    while it thought. The round-top drain decides the file (its one-shot ``agent_note``), and the selection the tool
+    tail would close is held there once and cleared: no closing drain could see that note again, and no later round
+    may deliver the stale answer. The next round reads the file; its own finish is delivered and asks nothing more."""
+    from ouroboros.loop_messages import _extract_plain_text_from_content as plain
+    from ouroboros.owner_held_state import PENDING_COPY
+    from tests.test_completion_hold_observation import facts, finish, holds, sha
+
+    turn, header, copied = _helper_loop_with_held_files(tmp_path, monkeypatch, lambda turn: bool(turn.calls))
+    text, _usage, _trace = turn.run([finish("Answer before the file"), finish("Answer after the file")])
+
+    assert text == "Answer after the file" and len(turn.calls) == 2
+    assert [facts(held) for held in holds(tmp_path)] == [
+        (1, "selection", "agent_note", None, sha("Answer before the file"))]
+    first, second = ([plain(m.get("content")) for m in call] for call in turn.calls)
+    assert any(PENDING_COPY in row for row in first) and not any(header in row for row in first)
+    decided = [i for i, row in enumerate(second) if header in row]
+    notice = [i for i, row in enumerate(second) if "Completion held: context arrived" in row]
+    assert decided and notice and decided[0] <= notice[0] and copied.read_bytes() == b"owner evidence"
+    assert not [m for m in turn.calls[1] if m.get("role") == "assistant"
+                and plain(m.get("content")) == "Answer before the file"]  # no prose turn is made up for the hold
+
+
+@pytest.mark.parametrize("decided_at", ["stop_drain", "closing_drain", "never"])
+def test_an_authored_stop_waits_one_round_for_files_decided_after_it(tmp_path, monkeypatch, decided_at):
+    """AK6 for ``finish_task(action="stop")``: the file shown pending is decided by the stop's own drain after its batch
+    (the writer went while the author thought) or only by the delivery's closing drain (the writer held until that
+    last attempt). My human's file is read before the stop is published: held once (``agent_note``), the next
+    round reads it and its stop is published. At the stop's drain the held selection gets a notice and no made-up
+    prose turn; at the closing drain the stop's words stay where they were said, before the file. A writer held past
+    that last attempt leaves the file pending: the stop goes out at once, as before, with no wait and no new call."""
+    from ouroboros.loop_messages import _extract_plain_text_from_content as plain
+    from tests.test_completion_hold_observation import facts, finish, holds, sha
+
+    def opens(turn):
+        if decided_at != "closing_drain":
+            return decided_at == "stop_drain" and bool(turn.calls)
+        return turn.registry._ctx.owner_message_admission_agent._accepting_owner_messages is False  # the close
+
+    turn, header, copied = _helper_loop_with_held_files(tmp_path, monkeypatch, opens)
+    text, _usage, trace = turn.run([finish("Partial", action="stop", rationale="Unfinished"),
+                                    finish("Partial", action="stop", rationale="Unfinished")])
+
+    assert text == "Partial" and trace["task_completion"]["action"] == "stop"
+    if decided_at == "never":
+        assert len(turn.calls) == 1 and holds(tmp_path) == [] and not copied.exists()
+        return
+    assert len(turn.calls) == 2
+    assert [facts(held) for held in holds(tmp_path)] == [(1, "selection", "agent_note", None, sha("Partial"))]
+    second = turn.calls[1]
+    said = [i for i, m in enumerate(second) if m.get("role") == "assistant" and plain(m.get("content")) == "Partial"]
+    shown = [i for i, m in enumerate(second) if header in plain(m.get("content"))]
+    assert shown and copied.read_bytes() == b"owner evidence"
+    if decided_at == "stop_drain":
+        later = [plain(m.get("content")) for m in second[shown[0]:]]
+        assert not said and any("Completion held: context arrived" in row for row in later)
+    else:
+        assert said and said[-1] < shown[0]
+
+
+def test_a_hard_rail_met_at_the_stops_drain_keeps_its_forced_end_over_files_decided_there(tmp_path, monkeypatch):
+    """The stop's drain decides the file while a hard rail is met at the same drain (here the authored completion's
+    budget): the rail's forced end stands as before, with no hold and no further model call."""
+    from ouroboros import loop, loop_budget
+    from tests.test_completion_hold_observation import finish, holds
+
+    turn, _header, copied = _helper_loop_with_held_files(tmp_path, monkeypatch, lambda turn: bool(turn.calls))
+    fallback, rails = loop._forced_fallback_result, []
+
+    def record_rail(*args, **kwargs):
+        rails.append(kwargs["source"])
+        return fallback(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "_forced_fallback_result", record_rail)
+    monkeypatch.setattr(loop_budget, "authored_completion_budget_exhausted", lambda *a: True)
+    turn.run([finish("Partial", action="stop", rationale="Unfinished")])
+    assert len(turn.calls) == 1 and rails == ["authored_stop_at_hard_rail"] and holds(tmp_path) == []
+    assert copied.read_bytes() == b"owner evidence"  # decided by that very drain
+
+
+@pytest.mark.parametrize("slot, chosen, controls, pending, expect", [
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, False, ("selection", "awaiting_control")),
+    ("_completion_selected", {"action": "finish"}, {"agent_note": True}, True, ("resume", "awaiting_control")),
+    ("_completion_selected", {"action": "stop"}, {"agent_note": True}, False, None),
+    ("_completion_selected", {"action": "stop"}, {"agent_note": True, "files_decided": True}, False,
+     ("selection", "awaiting_control")),
+    ("_completion_request", {"action": "finish"}, {"agent_note": True, "owner_carried_addressed": ["row"]}, False,
+     ("selection", "owner_revision_required")),
+    ("_completion_request", {"action": "finish", "reply_later": True}, {"agent_note": True}, False, None),
+    ("_completion_selected", {"action": "finish"}, {}, False, None),
+], ids=["finish-note", "resumed-finish-note", "stop-note", "stop-files", "staged-finish-note-and-row", "reply-later",
+        "nothing-shown"])
+def test_round_top_mail_holds_a_ready_selection_only_for_context_it_showed(tmp_path, monkeypatch, slot, chosen,
+                                                                          controls, pending, expect):
+    """The round-top drain's hold alone: context it showed (an agent's note, my human's files decided now) holds a
+    ready selection, selected or staged, once: both are cleared, a notice and a fresh selection control follow, one
+    ``agent_note`` hold is observed. A stop stands for an agent's note and waits for my human's files; my human's
+    carried row beside them asks the owner revision's control; a reply_later staging is not ready; nothing shown
+    holds nothing."""
+    from ouroboros.loop_completion_schema import drain_before_completion
+
+    held, armed = [], []
+    monkeypatch.setattr("ouroboros.loop_delivery.observe_completion_hold",
+                        lambda _tools, _ctx, origin, reason, *_: held.append((origin, reason)))
+    monkeypatch.setattr("ouroboros.loop_delivery._arm_delivery_control",
+                        lambda *_a, control="awaiting_control", **_k: armed.append(control))
+    live = _helper(tmp_path)
+    setattr(live, slot, chosen)
+    limit = SimpleNamespace(messages=[], incoming_messages=queue.Queue(), drive_root=tmp_path, task_id="helper",
+                            event_queue=None, owner_msg_seen=set(), llm_trace={})
+    assert drain_before_completion(SimpleNamespace(_ctx=live), limit, pending_candidate=pending,
+                                   drain=lambda *_a, **_k: dict(controls)) == controls
+    if expect is None:
+        assert getattr(live, slot) is chosen and held == armed == [] and limit.messages == []
+        return
+    assert getattr(live, "_completion_selected", None) is None and getattr(live, "_completion_request", None) is None
+    assert held == [(expect[0], "agent_note")] and armed == [expect[1]]
+    assert limit.messages[-1]["content"].startswith("[SYSTEM NOTICE] Completion held: context arrived")
 
 
 @pytest.mark.parametrize("selection", ["none", "exact", "changed", "different-upload"])

@@ -36,6 +36,7 @@ owner-control path is imported BEFORE conflict markers land in the live tree
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import pathlib
@@ -46,6 +47,8 @@ from supervisor.state import append_jsonl
 from ouroboros.host_notice import STEPS, carried, fields, fixed_source, phrase, with_notice
 from ouroboros.consciousness_authority import wake_cause
 from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, admitted_opening
+from ouroboros.task_finalization import (TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, host_operation_reply_kwargs,
+                                         register_final_answer_owed, unregistered_exception_answer)
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -985,6 +988,7 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     budget's refusal before the body as the turn's own end (its ``task_done``, from the row it stored): the carrier
     returns it like a refusal and stays alive; None when the exception unwinds (recovery's to settle)."""
     from ouroboros.budget_pause import budget_pause_row, death_returns_to_pause
+    from ouroboros.terminal_time import source_task_attempt
 
     task_id = str(task.get("id") or "")
     try:
@@ -1007,14 +1011,16 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     correlation = _host_operation_failure(metadata).get("progress_meta", {})
     origin = {"origin_message_ref": correlation["origin_message_ref"]} if "origin_message_ref" in correlation else {}
     notice: Dict[str, Any] = {}
+    attempt = source_task_attempt(task)
+    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
+    delivery_fields = functools.partial(unregistered_exception_answer, task, will_enqueue=not quiet and event_queue is not None)
     try:
         if held:
             text = hold_text()
-            record_held_task(agent.env.drive_root, task, text, **origin)
+            record_held_task(agent.env.drive_root, task, text, **origin, **attempt_field, **delivery_fields(text))
         elif stopped or exhausted:
             from ouroboros.consciousness_authority import is_own_clock_wake
             from ouroboros.outcomes import infra_failed_axes
-            from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
             from ouroboros.subagents import effort_result_fields
             from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
 
@@ -1055,14 +1061,13 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
                 outcome_axes=axes, **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
                 **({"cancel_origin": cancel} if cancel else {}),
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
-                **origin, **effort_result_fields(task))
+                **origin, **effort_result_fields(task), **attempt_field, **delivery_fields(text))
         else:
             from ouroboros.agent import _task_exception_terminal
-            from ouroboros.task_finalization import exception_notice
 
             notice = exception_notice(exc, "turn")
             text = notice["text"]
-            _task_exception_terminal(agent.env, task, exc, agent.env.drive_path("logs"), keep_terminal=True)
+            _task_exception_terminal(agent.env, task, exc, agent.env.drive_path("logs"), keep_terminal=True, answer_delivery=delivery_fields(text))
     except Exception:
         log.warning("Terminal of turn %s was not recorded", task_id, exc_info=True)
         return
@@ -1072,19 +1077,17 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
               "outcome_axes": stored.get("outcome_axes") or {}}] if exhausted else None
     if quiet:  # a wake's failure is the clock's and the supervisor's to report, never a chat final
         return ended
-    progress_meta = {"task_terminal_status": "cancelled" if stopped else "failed"}
-    if "origin_message_ref" in correlation:  # an explicit key: the outbound contract scan vouches for the set
-        progress_meta["origin_message_ref"] = correlation["origin_message_ref"]
-    if "transport" in correlation:
-        progress_meta["transport"] = correlation["transport"]
-    if metadata.get("initiator"):
-        progress_meta["initiator"] = str(metadata["initiator"])
-    if notice.get("notice"):  # its step and raw error beside the phrase (DESIGN principle 7)
-        progress_meta["notice"] = notice["notice"]
     try:  # the owner reads the failure once, keyed to the turn: the carrier's frame, the supervisor's send
-        event_queue.put({"type": "send_message", "task_id": task_id, "chat_id": int(task.get("chat_id") or 0),
-                         "text": text, "progress_meta": progress_meta, "role": "system",
-                         "system_type": "task_not_started" if stopped or exhausted or held else "task_error"})
+        final = {"type": "send_message", "task_id": task_id, "chat_id": int(task.get("chat_id") or 0),
+                 "text": text, "role": "system", "ts": utc_now_iso(),
+                 "system_type": "task_not_started" if stopped or exhausted or held else "task_error",
+                 "progress_meta": _exception_reply_meta(correlation, metadata, notice, stopped),
+                 **_in_app(task.get("admission_author"))}
+        if task_id and final["chat_id"]:  # one named owner reply: owe before put, even if registration is refused
+            final["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
+            final.update(attempt_field)
+            register_final_answer_owed(task, final, env_drive_root=pool_drive_root)
+        event_queue.put(final)
     except Exception:
         log.debug("keyed final of turn %s failed", task_id, exc_info=True)
     return ended
@@ -1254,8 +1257,6 @@ def _budget_spent_notice() -> Dict[str, Any]:
 def _host_operation_failure(metadata: Optional[dict], *, status: str = "failed") -> dict:
     """A refusal's correlation: the owner submission it answers (only that ``Sending...`` settles) and, for the
     host's preaccepted skill messages, their correlation with the reply's ``status`` (empty: an acknowledgement)."""
-    from ouroboros.task_finalization import host_operation_reply_kwargs
-
     meta = metadata or {}
     source = meta.get("origin_message_ref") if meta.get("_host_operation") else None
     return host_operation_reply_kwargs(source, status, str(meta.get("client_message_id") or ""),
@@ -1272,6 +1273,19 @@ def _prestart_stop_notice(technical: bool) -> tuple[str, dict]:
                         "A restart or shutdown stopped this chat turn before it started; no work was done." if technical else
                         "The owner stopped this chat turn before it started; no work was done.")
     return f"⏹ {text}", said
+
+
+def _exception_reply_meta(correlation, metadata, notice, stopped):
+    progress_meta = {"task_terminal_status": "cancelled" if stopped else "failed"}
+    if "origin_message_ref" in correlation:  # an explicit key: the outbound contract scan vouches for the set
+        progress_meta["origin_message_ref"] = correlation["origin_message_ref"]
+    if "transport" in correlation:
+        progress_meta["transport"] = correlation["transport"]
+    if metadata.get("initiator"):
+        progress_meta["initiator"] = str(metadata["initiator"])
+    if notice.get("notice"):  # its step and raw error beside the phrase (DESIGN principle 7)
+        progress_meta["notice"] = notice["notice"]
+    return progress_meta
 
 
 def _rejected_rows(manifest: Any) -> list:
@@ -1362,8 +1376,6 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException, *, inl
     stopped = (getattr(e, "before_task_start", False)
                and getattr(e, "control_reason", "") in {"cancelled", "finalize_requested"})
     exhausted = getattr(e, "before_task_start", False) and getattr(e, "control_reason", "") == "budget_exhausted"
-    from ouroboros.task_finalization import exception_notice
-
     refused = isinstance(e, ConversationAdmissionUnconfirmed)
     before_start_reply = refused or inline_start_withdrawn
     if stopped:
@@ -1402,20 +1414,11 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException, *, inl
                                  phase="preparing" if before_start_reply else "thinking")
         # The keyed final concludes its own turn and linked Sending; it keeps only the host-operation source.
         correlation = _host_operation_failure(task_metadata).get("progress_meta", {})
-        progress_meta = {"task_terminal_status": "cancelled" if stopped else "failed"}
-        if "origin_message_ref" in correlation:
-            progress_meta["origin_message_ref"] = correlation["origin_message_ref"]
-        if "transport" in correlation:
-            progress_meta["transport"] = correlation["transport"]
-        if initiator := str((task_metadata or {}).get("initiator") or ""):
-            progress_meta["initiator"] = initiator
-        if notice.get("notice"):  # its step and raw error beside the phrase (DESIGN principle 7)
-            progress_meta["notice"] = notice["notice"]
         _pool().send_with_budget(
             chat_id,
             err_msg,
             task_id=failed_task_id,
-            progress_meta=progress_meta,
+            progress_meta=_exception_reply_meta(correlation, task_metadata or {}, notice, stopped),
             role="system",
             system_type="task_not_started" if stopped or exhausted or before_start_reply else "task_error", **in_app)
     except Exception:

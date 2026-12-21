@@ -255,21 +255,26 @@ _PLACED_ATTACHMENTS = ("[Host fact: the attachments named above are retained by 
 
 
 def projected_reply(quote: dict, root: Any) -> dict:
-    """Pass-local source view for both the placement decision and its frame; never edits the retained owner row."""
+    """Pass-local source view for both the placement decision and its frame; never edits the retained owner row.
+    The optional source read never waits behind a held progress commit (``acquisition_budget(0)``): a busy
+    dialogue reads the target as unavailable, the frame keeps its ``unread`` marker, and the existing completing
+    protocol delivers the source once a later read stands (``completing``). A free lock reads exactly as before."""
     from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
     from ouroboros.owner_relay import with_reply_source
     from ouroboros.reply_source import session_target
+    from ouroboros.store import acquisition_budget
 
     row = quote["owner_row"]
     target = row.get("_owner_reply_target") or row.get("reply_to")
     if not isinstance(target, dict) or not target:
         return quote
-    if target.get("excerpt"):
-        shown = with_reply_source(row, root, again=True).get("_owner_reply_target") or target
-    else:
-        if proof := quote.get(AUTHORED_SOURCE):
-            target = {**target, AUTHORED_SOURCE: proof}
-        shown = session_target(target, row.get("_owner_source_root") or root)
+    with acquisition_budget(0):
+        if target.get("excerpt"):
+            shown = with_reply_source(row, root, again=True).get("_owner_reply_target") or target
+        else:
+            if proof := quote.get(AUTHORED_SOURCE):
+                target = {**target, AUTHORED_SOURCE: proof}
+            shown = session_target(target, row.get("_owner_source_root") or root)
     return {**quote, "projected_reply": shown}
 
 

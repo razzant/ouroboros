@@ -23,9 +23,115 @@ _REGISTRY_CAP = 512
 # newest pending rows and retain older ones under their exhausted disposition.
 PENDING_CAP = 64
 
+# The three families a task's terminal MESSAGE takes: the model final, the Stop/reap
+# salvage receipt (``cancel:<tid>:<request_id>``, CF-04) and a cascade root's digest
+# (``cascade:<root>:<request_id>``). Exactly three parts, so a ``:custody_notice`` /
+# ``:terminal_incident`` suffix, the Main mirror (``project-completion:``) and every
+# other row are never the answer. The Done gate reads debt through THIS family set.
+TERMINAL_MESSAGE_ID = re.compile(r"(?:final|cancel|cascade):(?P<task>[^:]+):(?P<episode>[^:]+)")
+FIRST_SEND_UNCONFIRMED = "first_send_unconfirmed"
+
 
 class InvalidAnswerSource(ValueError):
     """A ref or its readable bytes disagree with the sender's exact receipt."""
+
+
+def stop_withdrawn(root: Any, event: dict) -> bool:
+    """The completed task won against this provisional Stop, not against its sent receipt."""
+    did, task = str(event.get("delivery_id") or ""), str(event.get("task_id") or "")
+    if not task or not did.startswith(f"cancel:{task}:") or did.count(":") != 2:
+        return False
+    from ouroboros.store import acquisition_budget, published_transactions
+    from ouroboros.task_results import load_task_result
+
+    with acquisition_budget(0), published_transactions():  # also used under the outbox lock
+        result = load_task_result(root, task, strict=True) or {}
+    receipt = result.get("cancel_receipt")
+    if receipt is not None and not isinstance(receipt, dict):
+        raise ValueError("Malformed Stop receipt")
+    return result.get("status") == "completed" and (receipt or {}).get("delivery_id") != did
+
+
+def _stop_episode_delivery_id(drive_root: Any, task_id: str) -> str:
+    """CF-04: retain ``cancel:<tid>:<request_id>`` across settle and delivery.
+
+    Replay may clear pending before publication; the retained task receipt or
+    outcome keeps that episode. No recorded Stop keeps the ordinary fallback.
+    """
+    tid = str(task_id or "")
+    try:
+        from ouroboros.cancel_intents import active_intent
+
+        rid = str((active_intent(pathlib.Path(drive_root), tid) or {}).get("request_id") or "")
+        if rid:
+            return f"cancel:{tid}:{rid}"
+    except Exception:
+        log.debug("stop-episode intent read failed for %s", tid, exc_info=True)
+    try:
+        data = _read_registry(drive_root)
+        prefix = f"cancel:{tid}:"
+        owed = [
+            (str(row.get("registered_at") or ""), did)
+            for did, row in _mapping_rows(data, "pending").items()
+            if isinstance(row, dict) and did.startswith(prefix)
+        ]
+        if owed:
+            return max(owed)[1]
+    except Exception:
+        log.debug("stop-episode owed-row read failed for %s", tid, exc_info=True)
+    try:
+        from ouroboros.task_results import load_task_result
+
+        stored = load_task_result(pathlib.Path(drive_root), tid, strict=True) or {}
+        receipt = stored.get("cancel_receipt")
+        did = str(receipt.get("delivery_id") or "") if isinstance(receipt, dict) else ""
+        if did.startswith(f"cancel:{tid}:"):
+            return did
+        origin = stored.get("cancel_origin")
+        rid = str(origin.get("request_id") or "") if isinstance(origin, dict) else ""
+        if rid:
+            return f"cancel:{tid}:{rid}"
+    except Exception:
+        log.debug("stop-episode retained identity read failed for %s", tid, exc_info=True)
+    return ""
+
+
+def withdraw_stop_episode(drive_root: Any, task_id: str) -> bool:
+    """Completion won: the Stop's provisional ``cancel:`` salvage is no longer owed.
+
+    Running custody owes its salvage before the terminal write; when the monotonic
+    guard keeps the worker's own completed row instead, that undelivered row (and
+    its undelivered receipt block) would hold the Done card and later replay a
+    false "was stopped" message. A delivered id is history and stays.
+    """
+    from ouroboros.task_store import patch_document
+
+    tid = str(task_id or "")
+    did = _stop_episode_delivery_id(pathlib.Path(drive_root), tid)
+    if not did.startswith(f"cancel:{tid}:"):
+        return True
+
+    def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        delivered = _delivered_rows(current, strict=True)
+        pending = _mapping_rows(current, "pending", strict=True)
+        if did not in pending or did in delivered:
+            return None
+        pending.pop(did)
+        return _registry_document(current, delivered, pending)
+
+    def _drop_receipt(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        receipt = row.get("cancel_receipt") if isinstance(row, dict) else None
+        if not isinstance(receipt, dict) or receipt.get("delivery_id") != did or "delivered_chat_id" in receipt:
+            return None
+        return {key: value for key, value in row.items() if key != "cancel_receipt"}
+
+    try:
+        update_json_locked(_registry_path(drive_root), _mutate, strict_existing_dict=True)
+        patch_document(pathlib.Path(drive_root), tid, _drop_receipt)
+        return True
+    except Exception:
+        log.warning("stop-episode withdrawal failed for %s", did, exc_info=True)
+        return False
 
 
 def model_answer_receipt_identity(receipt: dict) -> tuple[str, str, str, int] | None:
@@ -223,7 +329,17 @@ def matches_recovered_receipt(item: dict, identity: tuple[str, str, str, int], r
             and (pending is None or pending.get("ref") == item.get("source_ref")))
 
 
-def reconcile_recovered_answer_bindings(root: Any, bindings: dict[str, dict]) -> None:
+def recovered_final_already_sent(row: dict, event: dict) -> bool:
+    """Use the saved current-attempt receipt even after outbox eviction; neither another room nor an unknown is proof."""
+    from ouroboros.project_completion_facts import projected_delivery
+
+    sent = projected_delivery(row)
+    return (isinstance(sent, dict) and sent.get("state") == "delivered"
+            and type(sent.get("chat_id")) is int and sent["chat_id"] > 0
+            and sent["chat_id"] == event.get("chat_id") and sent.get("delivery_id") == event["delivery_id"])
+
+
+def reconcile_recovered_answer_bindings(root: Any, bindings: dict[str, dict], *, may_send=None) -> None:
     """Apply already-sent evidence without needing publication readiness or re-entering the sender: a recovered
     answer's binding, or the sending an author's finish's card states (``finish_receipt_owed``, #3418). A receipt is
     retired once applied or checked inapplicable; a reading that failed now keeps it for the next pass."""
@@ -238,6 +354,15 @@ def reconcile_recovered_answer_bindings(root: Any, bindings: dict[str, dict]) ->
         if not isinstance(receipt, dict) or not (tid := receipt.get("task_id")):
             continue  # malformed debt is not proof or authority to remove it
         try:
+            if isinstance(child := receipt.get("child_completion"), dict):
+                from supervisor.events_task_done import complete_saved_child_ending
+                from supervisor.progress_delivery import follow_saved_ending
+
+                follow_saved_ending(root, did, receipt, closed=True)  # the ancestors it names wait until it publishes
+                disposition = {} if receipt.get("task_attempt") == child.get("task_attempt") else {"state": "unknown"}
+                if complete_saved_child_ending(root, tid, child, disposition, may_send=may_send):
+                    applied[did] = receipt
+                continue  # this receipt binds a child's projection, not a recovered root answer
             current = load_task_result(root, tid, strict=True) or {}
             if not _settled(current):
                 continue  # normal finalization or adoption may still write the terminal result
@@ -259,6 +384,104 @@ def reconcile_recovered_answer_bindings(root: Any, bindings: dict[str, dict]) ->
             retire_answer_bindings(root, applied)
         except Exception:
             log.debug("Recovered answer binding retirement deferred", exc_info=True)
+
+
+def exhausted_answer_disposition(root: Any, did: str, row: Dict[str, Any], registry: Any = None) -> Dict[str, Any]:
+    """A child's retained give-up as the root's ``exhausted_delivery`` states it. A pointer is weighed against the
+    task's other retained answers (``registry``: an outbox already read) and names at most that one copy file."""
+    from ouroboros.project_completion_facts import exhausted_delivery
+    from supervisor.terminal_delivery import terminal_answer_receipts
+
+    tid = str(row.get("task_id") or "")
+    receipt, others = {**row, "delivery_id": did}, []
+    if row.get("preserved_path"):
+        receipts = terminal_answer_receipts(root, tid, registry=None if registry is None else lambda: registry)
+        others = [item for item in receipts["exhausted"] if item["delivery_id"] != did]
+    return exhausted_delivery(root, tid, receipt, [receipt, *others], row.get("chat_id"))
+
+
+def reconcile_retired_child_endings(root: Any, closed, *, may_send=None) -> None:
+    """An exhausted/superseded F from a Restart still owns its exact child's summary."""
+    from ouroboros.store import bounded_wait
+    from supervisor.events_task_done import complete_saved_child_ending
+    from supervisor.progress_delivery import follow_saved_ending
+
+    applied = {}
+    for state, did, row in closed:
+        child = row["child_completion"]
+        try:
+            follow_saved_ending(root, did, row, closed=True)  # the ancestors it names wait until it publishes
+            disposition = {"state": "unknown"}
+            if state == "exhausted" and row.get("task_attempt") == child.get("task_attempt"):
+                disposition = exhausted_answer_disposition(root, did, row)
+            if complete_saved_child_ending(root, row["task_id"], child, disposition, may_send=may_send):
+                applied[state, did] = row
+        except Exception:
+            log.debug("Child summary for closed delivery %s remains owed", did, exc_info=True)
+    if not applied:
+        return
+
+    def retire(current):
+        kept = {state: _mapping_rows(current, state, strict=True) for state, _ in applied}
+        changed = False
+        for (state, did), row in applied.items():
+            if kept[state].get(did) == row:
+                kept[state][did] = {key: value for key, value in row.items() if key != "child_completion"}
+                changed = True
+        if changed:
+            return _registry_document(current, _delivered_rows(current, strict=True),
+                                      _mapping_rows(current, "pending", strict=True), **kept)
+        return None
+
+    try:
+        update_json_locked(_registry_path(root), retire, strict_existing_dict=True, timeout_sec=bounded_wait(4.0))
+    except Exception:
+        log.debug("Closed child projection receipt retirement deferred", exc_info=True)
+
+
+def child_binding(base: dict, child: dict, frame: Any) -> dict:
+    """F's answer binding beside its child-ending locator. A sender's receipt that names no attempt (a host one,
+    ``exact_sender_fields``) lends the locator its ``frame``'s attempt as ``final_attempt``: after Restart
+    ``follow_saved_ending`` orders the named ancestors by it as by a model receipt's own, while the card's delivery
+    proof still reads the receipt alone (``child_delivery_disposition``). A binding without a receipt gains none."""
+    attempt = frame.get("task_attempt") if isinstance(frame, dict) else None
+    if (base.get("basis") == "send_handler_returned" and "task_attempt" not in base
+            and type(attempt) is int and attempt >= 0):
+        child = {**child, "final_attempt": attempt}
+    return {**base, "child_completion": child}
+
+
+def keep_closed_child_ending(root: Any, did: str, task_id: str, child: dict, *, frame: dict | None = None) -> None:
+    """Ordinary exit after F's own send closed, before its exact child's ending published: the locator stays
+    beside the closed F as a Restart-lent one does (``register_delivery``), on its answer binding (built from its
+    receipt and the held ``frame``, ``child_binding``) or its exhausted or superseded row. A pending F, a kept
+    locator or a malformed entry stays as it is."""
+    from ouroboros.store import bounded_wait
+
+    def keep(current: dict) -> dict | None:
+        delivered, pending = _delivered_rows(current, strict=True), _mapping_rows(current, "pending", strict=True)
+        bindings = _mapping_rows(current, "answer_bindings", strict=True)
+        if did in pending:
+            return None  # the handoff transfers a pending F's own locator
+        if did in delivered or did in bindings:
+            binding = bindings[did] if did in bindings else _mapping_rows(current, "receipts", strict=True).get(did)
+            if did in bindings and (not isinstance(binding, dict) or "child_completion" in binding):
+                return None
+            base = binding if isinstance(binding, dict) else {"task_id": task_id}
+            bindings[did] = child_binding(base, child, frame)
+            return _registry_document(current, delivered, pending, answer_bindings=bindings)
+        for state in ("exhausted", "superseded"):
+            rows = _mapping_rows(current, state, strict=True)
+            row = rows.get(did)
+            if isinstance(row, dict) and not row.get("terminal_projection_token") and "child_completion" not in row:
+                rows[did] = {**row, "child_completion": child}
+                return _registry_document(current, delivered, pending, **{state: rows})
+        return None
+
+    try:
+        update_json_locked(_registry_path(root), keep, strict_existing_dict=True, timeout_sec=bounded_wait(4.0))
+    except Exception:  # the volatile ending still tries to publish before exit
+        log.debug("Child ending locator beside closed delivery %s not saved", did, exc_info=True)
 
 
 def _registry_path(drive_root: Any) -> pathlib.Path:
@@ -372,6 +595,68 @@ def _exhausted_row(row: Dict[str, Any], *, reason: str) -> Dict[str, Any]:
     return {**row, "exhausted_at": utc_now_iso(), "reason": reason,
             "attempts": _dispatch_attempts(row) if "dispatch_attempts" in row else None,
             "attempts_basis": "recorded_replay_dispatch_entries", "preserved_path": ""}
+
+
+def owe_bundled_rows(event: dict, delivered, pending, exhausted, superseded) -> None:
+    """Transfer independent card rows under their own ids in the parent's locked disposition."""
+    from supervisor.events_chat_delivery import bundled_rows
+
+    for row in bundled_rows(event)[1]:
+        did = row.get("delivery_id")
+        if did and did not in delivered and not any(did in marks for marks in (pending, exhausted, superseded)):
+            pending[did] = owed_row(row)
+
+
+def retain_unconfirmed_first(root: Any, event: dict) -> tuple[bool, dict | None, list[dict]]:
+    """Close the spent first send and owe its independent rows in the same registry write."""
+    from ouroboros.store import bounded_wait
+
+    did, token = event["delivery_id"], event.get("terminal_projection_token")
+    mark, evicted = None, []
+
+    def mutate(current):
+        nonlocal mark
+        mark = None
+        evicted.clear()
+        delivered = _delivered_rows(current, strict=True)
+        pending, exhausted, superseded = (_mapping_rows(current, key, strict=True)
+                                         for key in ("pending", "exhausted", "superseded"))
+        if any(did in rows and not isinstance(rows[did], dict) for rows in (pending, exhausted, superseded)):
+            raise ValueError("Malformed terminal delivery")
+        row = pending.get(did, exhausted.get(did, superseded.get(did)))
+        if row is not None and (row.get("terminal_projection_token") != token or row.get("emitted")
+                                or row.get("reason") == FIRST_SEND_UNCONFIRMED):
+            return None  # a different publication, positive send evidence, or the same recorded disposition
+        if not token and (did in delivered or did in superseded):
+            return None
+        payload = pending.pop(did, row or owed_row(event))
+        if coverage := answer_coverage_update(event, payload):
+            payload = {**payload, **coverage}
+        mark = exhausted[did] = _exhausted_row(payload, reason=FIRST_SEND_UNCONFIRMED)
+        owe_bundled_rows({**payload, **event}, delivered, pending, exhausted, superseded)
+        evicted.extend(evict_over_cap(pending, exhausted))
+        return _registry_document(current, delivered, pending, exhausted=exhausted)
+
+    try:
+        update_json_locked(_registry_path(root), mutate, strict_existing_dict=True, timeout_sec=bounded_wait(4.0))
+    except Exception:
+        log.warning("Unconfirmed first delivery %s could not be recorded", did, exc_info=True)
+        return False, None, []
+    return True, {**mark, "delivery_id": did} if mark is not None else None, evicted
+
+
+def answer_coverage_update(event: dict, existing: dict) -> dict:
+    """One producer's later stamp can supplement its registered words, not a different delivery's words."""
+    incoming = event.get("progress_meta")
+    if (not isinstance(incoming, dict) or "answers_owner_rows" not in incoming
+            or not event.get("task_id") or event.get("is_progress") or event.get("role") == "system"
+            or any(event.get(key) != existing.get(key) for key in ("task_id", "chat_id", "text"))):
+        return {}
+    meta = existing.get("progress_meta") or {}
+    if not isinstance(meta, dict) or "answers_owner_rows" in meta:
+        return {}
+    stamp = incoming["answers_owner_rows"]
+    return {"progress_meta": {**meta, "answers_owner_rows": stamp}} if stamp is None or isinstance(stamp, list) else {}
 
 
 def owed_row(event: Dict[str, Any]) -> Dict[str, Any]:

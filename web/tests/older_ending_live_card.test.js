@@ -94,6 +94,12 @@ const markup = (card) => {
     return nodes(card).map(node => `${node.innerHTML || ''}|${node.textContent || ''}`).join('\n');
 };
 
+// The two ways a card can state a terminal delivery the host could not confirm (terminalDeliveryClause,
+// log_events.js). An answer-scoped gap names the answer; a task-scoped one leaves the affected answer
+// unknown. A negative assertion reading only the older wording lets the task-scoped sentence through.
+const answerScopedGap = /Delivery attempts ran out|Delivery of this final answer is unconfirmed/i;
+const taskScopedGap = /could not be confirmed\. The affected answer is unknown\./i;
+
 test('a late PASS owns the finished card: the delayed older task_done changes nothing', async () => {
     await withChat(async (log, _chat, card) => {
         await log(doneFrame(2, T2, SECOND, { rounds: 4, tool_calls: 5, duration_sec: 37 }));
@@ -248,8 +254,9 @@ test('late answer delivery repaints only the shown ending of the same attempt, w
         assert.ok(markup(answer).includes(SECOND));
 
         const prior = markup(mounted);
-        const deliveryWarning = /Delivery attempts ran out|Delivery of this final answer is unconfirmed/i;
-        assert.match(prior, deliveryWarning);
+        // This row names its own answer's delivery id, so the card must attribute the gap to that answer.
+        assert.match(prior, answerScopedGap, 'the gap is stated for the answer the row names');
+        assert.doesNotMatch(prior, taskScopedGap, 'a gap naming its answer is not demoted to the task scope');
         const other = update(2, R3);
         for (const rejected of [update(1, R3), update(2, T1), {
             ...other, task_id: 'other-card', current_outcome: { ...other.current_outcome, task_id: 'other-card' },
@@ -266,7 +273,8 @@ test('late answer delivery repaints only the shown ending of the same attempt, w
         assert.ok(progressRow(), 'the saved work line is still in the timeline');
         const done = markup(mounted);
         assert.match(done, /The answer was delivered/);
-        assert.doesNotMatch(done, deliveryWarning);
+        assert.doesNotMatch(done, answerScopedGap);
+        assert.doesNotMatch(done, taskScopedGap, 'the settled card keeps no delivery warning of either wording');
         await log(update(2, R3));
         await log(delayedFailed);
         assert.ok(card() === mounted && mounted.isConnected);
@@ -289,8 +297,67 @@ test('late answer delivery repaints only the shown ending of the same attempt, w
         await log(delayedFailed);
         assert.equal(card(), mounted);
         assert.equal(chip.textContent, 'Done');
-        assert.doesNotMatch(markup(mounted), /Delivery attempts ran out|Delivery of this final answer is unconfirmed/i);
+        assert.doesNotMatch(markup(mounted), answerScopedGap);
+        assert.doesNotMatch(markup(mounted), taskScopedGap,
+            'a task-scoped sentence cannot appear on this answer\'s card after the delayed ending');
     });
+});
+
+// terminalDeliveryClause keeps a task-scoped gap free of any answer attribution, and names a saved copy
+// only for the answer whose pointer the host verified. Both must hold on the card the room painted, not
+// only in the pure projection (terminal_delivery_card.test.js). The page holds this attempt's saved work
+// line, so the card is titled and its collapsed activity line states the recorded cause.
+test('a recovered card states a task-scoped gap without a copy, and an answer-scoped one only for a verified pointer', async () => {
+    const path = '/data/observability/salvaged/root-card.undelivered.txt';
+    const deliveryId = `final:${TASK}:0123456789abcdef`;
+    const ending = (delivery) => saved(doneFrame(2, T2, SECOND, {}, {
+        terminal_delivery: delivery,
+        outcome_axes: { ...AXES, objective: { warning: 'terminal_delivery_exhausted' } },
+    }), 'terminal');
+    const work = { role: 'assistant', task_id: TASK, task_attempt: 2, ts: T1, history_id: 'progress',
+        is_progress: true, narration: true, text: 'Checking the trail map.' };
+    const unconfirmed = 'Sending the final answer was not confirmed after the delivery attempts ran out';
+    const cases = [
+        [{ state: 'exhausted', scope: 'task', preserved_path: path },
+            'a task-scoped gap names no answer and claims no copy',
+            'Delivery of a terminal message from this task could not be confirmed. The affected answer is unknown.',
+            (shown) => {
+                assert.match(shown, /affected answer is unknown/i);
+                assert.ok(!shown.includes(path), 'a copy of an unidentified answer is not offered as the reader\'s answer');
+                assert.doesNotMatch(shown, /copy of the answer/i);
+            }],
+        [{ state: 'exhausted', delivery_id: deliveryId, preserved_path: path },
+            'a verified pointer is named for the answer it belongs to',
+            `${unconfirmed}; a copy of the answer is saved at ${path}.`, (shown) => {
+                assert.ok(shown.includes(path), 'the card says where the saved copy is');
+                assert.doesNotMatch(shown, /affected answer is unknown/i);
+            }],
+        [{ state: 'exhausted', delivery_id: deliveryId, preserved_path: null },
+            'an unverified pointer claims no location',
+            `${unconfirmed}; the saved copy for this answer could not be verified.`, (shown) => {
+                assert.ok(!shown.includes(path), 'an unverified copy must not be printed as a location');
+                assert.match(shown, /could not be verified/i);
+            }],
+        [{ state: 'exhausted', delivery_id: deliveryId },
+            'a delivery that saved nothing says so',
+            `${unconfirmed}; no copy of the answer could be saved.`, (shown) => {
+                assert.ok(!shown.includes(path));
+                assert.match(shown, /no copy of the answer could be saved/i);
+            }],
+    ];
+    for (const [delivery, name, sentence, check] of cases) {
+        await withChat(async (_log, _chat, card, { read }) => {
+            await read([work, ending(delivery)]);
+            const mounted = card();
+            assert.ok(mounted, `${name}: the ending keeps its card`);
+            assert.equal(mounted.querySelector('[data-live-phase]').textContent, 'Done with warnings', name);
+            assert.equal(mounted.querySelector('[data-live-activity]').textContent, sentence, name);
+            mounted.querySelector('[data-live-disclosure]').click();
+            assert.equal(mounted.dataset.expanded, '1', name);
+            assert.equal(mounted.querySelector('[data-live-activity]').textContent, sentence, `${name}: expanded`);
+            check(markup(mounted));
+        });
+    }
 });
 
 test('Load older keeps the selected result, duration and counts, including with a legacy carrier', async () => {
