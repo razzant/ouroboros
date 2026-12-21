@@ -333,7 +333,7 @@ function enterMain(how = 'return', offerRead = true) {
     // unread return instead, as #2911 alone did; a window shown again keeps its place either way.
     const lands = how === 'land' || how === 'notification';
     if (!lands) void mainChat?.resume?.(unread);
-    else if (unread || how === 'notification') void mainChat?.showLatest?.({ arrive: unread });
+    else if (unread || how === 'notification') void mainChat?.showLatest?.({ arrive: unread, automatic: true });
     // Its read is offered only while Main is the room on screen. Back from away, its return read is still out: a paint
     // now would decide before what came is drawn, so the read waits for its reader at the newest message (chat.js).
     if (shown && offerRead) void acknowledgeMainAfterPaint();
@@ -694,8 +694,8 @@ function closeNotificationReaders() {
     for (const inst of projectInstances.values()) inst.closeTransient?.();
 }
 
-mainChat = initChat({ ...ctx, ws: roomSocket(ws) });
-// The start's opening ends at the reader's own first move in Main's feed or its ↓: a key, wheel, touch or press (DESIGN "Unread").
+// Main's first gesture or explicit navigation (including both ways to a question) beats a late read cursor.
+mainChat = initChat({ ...ctx, ws: roomSocket(ws), onNavigate: () => { mainOpening = false; } });
 for (const id of ['chat-messages', 'chat-scroll-bottom']) for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) document.getElementById(id)?.addEventListener(type, () => { mainOpening = false; }, { passive: true });
 // Ctrl+F or Cmd+F searches the room in front (chat_search.js): Main while the focus is in it, else the open Project,
 // else Main while it is the page shown. Any other page, the drawer, a dialog or a menu keeps the key.
