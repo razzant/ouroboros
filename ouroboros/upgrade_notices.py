@@ -440,8 +440,9 @@ def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[st
         return ""
     return _line("model_cap_notice", "⚙️",
             '"Requests at once per model" held 3 on this install, the number earlier versions saved by themselves. '
-            "It now reads as not set: Ouroboros no longer limits API models (the provider's own limits still apply), "
-            "and the built-in local model and your own server, once it has said it is a local engine and the app "
+            "It now reads as not set: Ouroboros allows two requests per key at once for GLM-5.4 on the direct Z.ai "
+            "Coding Plan and sets no limit for other APIs. Provider limits still apply. By default, "
+            "the built-in local model and your own server, once it has said it is a local engine and the app "
             "reaches it directly, take one request at a time. If 3 was your choice, enter it again in Settings → "
             "Models → More.", said=said)
 

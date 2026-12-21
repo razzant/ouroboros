@@ -5,7 +5,7 @@ root, ports and mock provider): the field is edited in Settings › Models › M
 real gateway, read back from ``settings.json`` and from a fresh page load, and the runtime's own reader
 (``model_concurrency._cap``) is pointed at that very document. The field of an untouched install is empty and says
 "Not set" (one for the built-in model and for an own server that stated itself a local engine and that the app reaches
-directly, no limit for API models); 0 (no limit for any), 3 and 7, an earlier saved 5 and the blank itself must all
+directly, two for direct Z.ai Coding Plan GLM-5.4, no limit for other API models); 0 (no limit for any), 3 and 7, an earlier saved 5 and the blank itself must all
 round-trip; an unrelated
 save must leave a saved 0 alone. An install whose document was
 written by an earlier release holds the 3 that release saved by itself and no format marker: the field loads it as
@@ -132,7 +132,7 @@ class _Run:
         page = self.open_settings("light", DESKTOP)
         assert page.input_value(FIELD) == ("" if untouched else str(left_by_earlier_pass))
         assert page.get_attribute(FIELD, "placeholder") == "Not set"
-        if untouched:  # no number of the owner's: an API route is not queued here, the built-in server admits one
+        if untouched:  # no number of the owner's: an ordinary API route is not queued here, the built-in server admits one
             assert (self.runtime_cap(), self.runtime_cap(True)) == (0, 1) and self.runtime_enabled() is False
         self.shot(page, "light-1232-factory" if untouched else "light-1232-opening")
         for saved in (5, 0, 7, 3, ""):
@@ -291,11 +291,11 @@ def test_concurrency_field(direct_server_with_data, monkeypatch):
         assert desktop["labelText"] == "Requests at once per model"
         words = desktop["helpText"]
         assert "counted per model, key and server" in words
-        assert ("Not set: 1 for the built-in model and for your own server once it has said it is a local engine "
-                "(llama.cpp, vLLM, LM Studio, Ollama) and the app reaches it directly, no limit for API models. "
-                "0 or less: no limit for any.") in words
-        assert ("On a local engine the app reaches directly, your own turn goes first: when every slot is taken "
+        assert "Not set: 2 for GLM-5.4 on the direct Z.ai Coding Plan, 1 per local engine, no limit for other APIs." in words
+        assert "0 or less: no limit." in words
+        assert "(llama.cpp, vLLM, LM Studio, Ollama) and that the app reaches directly" in words
+        assert ("On a local engine, your own turn goes first: when every slot is taken "
                 "(always, with Not set), a background request already running gives the model up and runs again "
                 "after it.") in words
         assert "waits in line until a slot frees" in words and "never sent elsewhere for waiting" in words
-        assert "Routes your subscriptions serve are not limited here" in words
+        assert "Claudexor manages its own queues" in words

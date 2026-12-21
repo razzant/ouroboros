@@ -1,7 +1,7 @@
 """Fair physical-call admission shared by the processes of one installation.
 
-The owner's limit (``settings_scales.MODEL_CAP_KEY``: not chosen is one for a local engine and no limit
-for any other route; <=0 disables) belongs to one model on a resolved provider, credential and endpoint,
+The owner's limit (``settings_scales.MODEL_CAP_KEY``: blank uses one for a local engine and
+``llm_routing.default_api_concurrency`` elsewhere; <=0 disables) belongs to one model on a resolved provider, credential and endpoint,
 across roles and every process of the installation. A local engine is the built-in model or the person's
 own server that stated itself one (``stated_local_engine``): its queue is its server's,
 every model, role and surface it serves, since they share its one computation; an unstated private
@@ -159,16 +159,18 @@ def _chosen_cap() -> int | None:
     return model_cap_value(entry_setting(MODEL_CAP_KEY, "", environ={MODEL_CAP_KEY: process_launch_value(MODEL_CAP_KEY, "")}))
 
 
-def _cap(engine: bool = False) -> int:
+def _cap(engine: bool = False, route: dict | None = None) -> int:
+    from ouroboros.llm_routing import default_api_concurrency
     from ouroboros.settings_scales import MODEL_CAP_LOCAL
 
     cap = _chosen_cap()
-    # Not chosen: a provider's API keeps its own limit; a local engine computes only what its slots allow.
-    return (MODEL_CAP_LOCAL if engine else 0) if cap is None else cap
+    if cap is not None:
+        return cap
+    return MODEL_CAP_LOCAL if engine else default_api_concurrency(route)
 
 
-def enabled(engine: bool = False) -> bool:
-    return _cap(engine) > 0
+def enabled(engine: bool = False, route: dict | None = None) -> bool:
+    return _cap(engine, route) > 0
 
 
 def stated_local_engine(target, *, include_capacity: bool = True) -> bool:
@@ -232,8 +234,7 @@ def model_has_stated_local_engine(model: str, settings: dict, *, use_local: bool
 def _local_engine(use_local: bool, route: dict | None) -> bool:
     """The built-in model, or a route to a server that stated itself a local engine and that this process reaches
     directly (``net_transport.reaches_directly``, by the send's own no-proxy setting where its check recorded one,
-    ``llm_ollama._gate``, else this process's): only such a send can be cut, so elsewhere a blank limit keeps no queue,
-    as before. Read once per slot."""
+    ``llm_ollama._gate``, else this process's): only such a send can be cut. Read once per slot."""
     if use_local or not stated_local_engine(route):
         return use_local
     if str(route.get("provider") or "").strip().lower() == "local":
@@ -300,6 +301,12 @@ def _route_digest(model: str, use_local: bool, route: dict | None, engine: bool 
     if _local_engine(use_local, route) if engine is None else engine:
         identity = ["local_engine", engine_address(endpoint)]  # every model, role and surface the engine serves
     else:
+        from ouroboros.llm_routing import default_api_concurrency
+
+        # A named connection to the same limited API on the same key is not another pool.
+        # Keep this identity even across a live change between a default and a chosen number.
+        if default_api_concurrency(route):
+            model = route["resolved_model"]
         account = {key: str(route.get(key) or "") for key in ("api_key", "user", "password", "credential_profile_id")}
         identity = [provider, str(route.get("source") or ""), endpoint, account, str(model or "")]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -324,6 +331,7 @@ class _Waiter:
         self.cancel_event = cancel_event
         deadlines = [float(deadline) for deadline in (_DEADLINE.get(), deadline_ts) if deadline is not None]
         self.model, self.use_local = str(model or ""), bool(use_local)
+        self.route = route
         self.engine = _local_engine(use_local, route) if engine is None else bool(engine)
         self.started = time.monotonic()
         # No clock of its own: only the caller's deadline bounds the wait (None: until a slot, Stop or Pause).
@@ -343,7 +351,7 @@ class _Waiter:
 
     def remaining(self):
         if self.cancel_event is not None and self.cancel_event.is_set():
-            raise ModelSlotCancelled(f"Local model slot wait cancelled before dispatch{self._subject()}; the request was not sent")
+            raise ModelSlotCancelled(f"Model slot wait cancelled before dispatch{self._subject()}; the request was not sent")
         if self.check is not None:
             self.check()
             from ouroboros.owner_pause import RAIL_OWNER_PAUSE, scope_fence
@@ -360,7 +368,7 @@ class _Waiter:
             # The install's own per-model slot, never a provider: the raw llm_api_error row used to read
             # "Provider capacity" for waits no provider ever saw. Only observed facts: no slot was acquired
             # within the measured wait, and the caller's deadline ended it.
-            raise ModelSlotTimeout(f"Local model slot wait expired before dispatch{self._subject()}; no slot was acquired "
+            raise ModelSlotTimeout(f"Model slot wait expired before dispatch{self._subject()}; no slot was acquired "
                                    f"within {time.monotonic() - self.started:.0f} s (the caller's deadline); the request was not sent")
         return remaining
 
@@ -393,7 +401,7 @@ class _Waiter:
                 pid = int(pid)
                 ordinal = int(ordinal)
             except ValueError as error:
-                raise ModelSlotUnavailable("Invalid local model slot record") from error
+                raise ModelSlotUnavailable("Invalid model slot record") from error
             if pid not in alive:
                 alive[pid] = platform_layer.pid_is_alive(pid)
             if alive[pid]:
@@ -404,7 +412,7 @@ class _Waiter:
 
     def step(self):
         self.remaining()
-        cap = _cap(self.engine)
+        cap = _cap(self.engine, self.route)
         if cap <= 0:
             return True
         with self.local.lock:
@@ -420,7 +428,7 @@ class _Waiter:
             if fd is None:
                 if outcome.get("reason") == "contention":
                     return False
-                raise ModelSlotUnavailable("Local model slot queue could not be locked")
+                raise ModelSlotUnavailable("Model slot queue could not be locked")
             try:
                 self.remaining()
                 files = self._live_files()
@@ -534,7 +542,7 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
     once (with no queue, ``check`` itself).
     """
     engine = not _managed(route) and _local_engine(use_local, route)
-    if _managed(route) or not enabled(engine):
+    if _managed(route) or not enabled(engine, route):
         yield check if waited else None
         return
     waiter = _Waiter(model, use_local, deadline_ts, route, cancel_event, check, engine)
@@ -552,7 +560,7 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
         except ModelSlotUnavailable:
             raise
         except OSError as error:
-            raise ModelSlotUnavailable("Local model slot storage unavailable") from error
+            raise ModelSlotUnavailable("Model slot storage unavailable") from error
         waiter.note(admitted=True)
         if cut is not None and engine and not waiter.awaited:
             watch = _YieldWatch(waiter, cut)
@@ -576,7 +584,7 @@ async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts
     from ouroboros._usage_wait import presend_gate
 
     engine = not _managed(route) and _local_engine(use_local, route)
-    if _managed(route) or not enabled(engine):
+    if _managed(route) or not enabled(engine, route):
         yield check if waited else None
         return
     waiter = _Waiter(model, use_local, deadline_ts, route, None, check, engine)
@@ -591,7 +599,7 @@ async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts
         except ModelSlotUnavailable:
             raise
         except OSError as error:
-            raise ModelSlotUnavailable("Local model slot storage unavailable") from error
+            raise ModelSlotUnavailable("Model slot storage unavailable") from error
         waiter.note(admitted=True)
         if cut is not None and engine and not waiter.awaited:
             watch = _YieldWatch(waiter, cut)

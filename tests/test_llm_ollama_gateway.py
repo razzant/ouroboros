@@ -1245,7 +1245,7 @@ def test_a_send_that_waited_for_its_slot_is_decided_by_its_check_after_the_wait(
 
     monkeypatch.setattr(slots._Waiter, "step", wait_once)
     monkeypatch.setattr(slots, "_queue_root", lambda: tmp_path / "slots")
-    monkeypatch.setattr(slots, "_cap", lambda local: 1)
+    monkeypatch.setattr(slots, "_chosen_cap", lambda: 1)
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="queue", root_task_id="queue")):
         if meanwhile in ("ollama seen there", "consent withdrawn"):
             with pytest.raises(UnidentifiedRouteWithheld) as held:

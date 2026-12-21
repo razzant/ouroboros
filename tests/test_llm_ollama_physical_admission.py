@@ -110,7 +110,7 @@ def _queue_once(monkeypatch, tmp_path, during):
 
     monkeypatch.setattr(slots._Waiter, "step", wait_once)
     monkeypatch.setattr(slots, "_queue_root", lambda: tmp_path / "slots")
-    monkeypatch.setattr(slots, "_cap", lambda local: 1)
+    monkeypatch.setattr(slots, "_chosen_cap", lambda: 1)
     return queued
 
 
@@ -401,7 +401,7 @@ def test_replacement_window_revalidates_the_sealed_chat(
     if boundary == "slot":
         _queue_once(monkeypatch, root, change)
     else:  # neither ledger-only nor wire repair needs a slot
-        monkeypatch.setattr(model_concurrency, "enabled", lambda _engine: False)
+        monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 0)
     if boundary == "ledger":
         mark = ua.mark_dispatched
 

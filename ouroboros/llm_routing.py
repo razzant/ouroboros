@@ -179,6 +179,18 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
 _EXPECTED_CONNECTION: contextvars.ContextVar = contextvars.ContextVar("llm_routing_expected_connection", default=None)
 
 
+def default_api_concurrency(target: Mapping[str, Any] | None) -> int:
+    """Host backpressure per wire model and key, not an estimate of the provider's quota.
+
+    Concurrent GLM-5.4 sends on the direct Coding Plan endpoint saw bursts of 1302 refusals.
+    No default queue on PAYG, compatible gateways or other models. An owner number overrides this.
+    """
+    if (target and target.get("provider") == "zai" and target.get("resolved_model") == "glm-5.4"
+            and str(target.get("base_url") or "").strip().rstrip("/") == resolve_zai_base_url("coding")):
+        return 2
+    return 0
+
+
 def target_connection_identity(target: Mapping[str, Any]) -> Tuple[str, str, str, str]:
     """The selected remote connection's identity ``(provider, connection, endpoint, dispatch account)``.
 

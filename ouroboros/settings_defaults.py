@@ -175,9 +175,8 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # retry budget. Permanent classes fail fast regardless.
     "OUROBOROS_TRANSIENT_RETRY_MAX": 6,
     # The owner's limit on physical calls in flight per model route (``model_concurrency``): excess sends wait in
-    # line (no clock of their own: a slot, the caller's deadline, Stop or Pause ends the wait). "": not chosen, so an
-    # API route has no limit of the host's and the built-in server admits one (``settings_scales.MODEL_CAP_KEY``); a
-    # whole number limits both; <=0 limits neither.
+    # line (no clock of their own: a slot, the caller's deadline, Stop or Pause ends the wait). Blank uses the route
+    # defaults in model_concurrency._cap. A whole number overrides those defaults; <=0 disables the host limit.
     "OUROBOROS_MODEL_MAX_CONCURRENCY": "",
     # The owner's interface language for this install: a BCP-47 tag ("ru", "pt-BR", "art-x-<slug>"
     # for an invented language); "" = not chosen, the English source renders. Written by

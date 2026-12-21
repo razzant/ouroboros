@@ -42,13 +42,13 @@ def _until(predicate, timeout=30):
         time.sleep(0.01)
 
 
-def _worker(root, cap, name, entered, release, cancel=None, counts=None):
+def _worker(root, cap, name, entered, release, cancel=None, counts=None, route=ROUTE):
     from ouroboros import config
     config.SETTINGS_PATH = root / "settings.json"
     os.environ["OUROBOROS_DATA_DIR"] = str(root)
     os.environ["OUROBOROS_MODEL_MAX_CONCURRENCY"] = str(cap)
     try:
-        with mc.model_call_slot("model", route=ROUTE, cancel_event=cancel):
+        with mc.model_call_slot(route.get("usage_model", "model"), route=route, cancel_event=cancel):
             if counts is not None:
                 with counts.get_lock():
                     counts[0] += 1
@@ -180,7 +180,7 @@ def test_a_passed_deadline_never_runs_body_and_retry_can_enter(monkeypatch, isol
         # The refusal names the install's own slot wait (never a provider), the model, the measured wait
         # and the only bound a wait has: its caller's deadline.
         text = str(refused.value)
-        assert text.startswith("Local model slot wait expired before dispatch: model model; no slot was acquired within "), text
+        assert text.startswith("Model slot wait expired before dispatch: model model; no slot was acquired within "), text
         assert text.endswith(" s (the caller's deadline); the request was not sent") and "Provider" not in text, text
         assert not _records(isolated_queue, "ticket")
         assert len(_records(isolated_queue, "slot")) == 1
@@ -576,9 +576,8 @@ KEY, LOCAL_ROUTE = "OUROBOROS_MODEL_MAX_CONCURRENCY", {"provider": "local", "bas
     ({KEY: "three", "_model_cap_format": 1}, 3, 3),    # a typo reads finite, never "no limit"
     ({KEY: 2.5, "_model_cap_format": 1}, 3, 3),
 ])
-def test_a_limit_nobody_chose_leaves_api_routes_free_and_the_builtin_server_one(monkeypatch, isolated_queue, document,
-                                                                             api, local):
-    """With no number of the owner's, a route to a provider's API has no limit of the
+def test_ordinary_api_and_builtin_defaults(monkeypatch, isolated_queue, document, api, local):
+    """With no number of the owner's, an ordinary API route has no limit of the
     host's and the built-in server admits one; a number limits both; zero or less neither. The 3 every
     earlier install saved by itself is not a choice: a document without the format marker reads it as blank, once."""
     from ouroboros.utils import atomic_write_json
@@ -593,6 +592,91 @@ def test_a_limit_nobody_chose_leaves_api_routes_free_and_the_builtin_server_one(
         assert len(_records(isolated_queue, "slot")) == (1 if local > 0 else 0)
 
 
+def _coding_routes():
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    settings = {"ZAI_API_KEY": "fixture", "ZAI_PLAN": "coding", CONNECTIONS_KEY: [
+        {"kind": "zai", "name": "second", "plan": "coding", "api_key": "fixture"}]}
+    return resolve_target("zai::glm-5.4", settings), resolve_target("zai@second::glm-5.4", settings)
+
+
+def test_coding_glm_shares_two_places_across_processes_and_connection_names(isolated_queue, processes):
+    direct, alias = _coding_routes()
+    assert direct["usage_model"] != alias["usage_model"]
+    ctx, start = processes
+    entered, first, rest = ctx.Queue(), ctx.Event(), ctx.Event()
+    a = start(isolated_queue, "", 1, entered, first, None, None, direct)
+    b = start(isolated_queue, "", 2, entered, rest, None, None, alias)
+    assert {entered.get(timeout=30), entered.get(timeout=30)} == {(1, "entered"), (2, "entered")}
+    c = start(isolated_queue, "", 3, entered, rest, None, None, direct)
+    _until(lambda: len(_records(isolated_queue, "ticket")) == 1)
+    assert len(_records(isolated_queue, "slot")) == 2
+    with pytest.raises(queue.Empty):
+        entered.get(timeout=0.15)
+    first.set()
+    assert entered.get(timeout=30) == (3, "entered")
+    rest.set()
+    for child in (a, b, c):
+        child.join(10)
+        assert child.exitcode == 0
+    assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
+
+
+def test_coding_glm_scope_and_live_overrides(isolated_queue, no_controls):
+    from ouroboros.provider_models import resolve_zai_base_url
+    from ouroboros.utils import atomic_write_json
+
+    direct, alias = _coding_routes()
+    path = isolated_queue / "settings.json"
+    atomic_write_json(path, {KEY: 3})  # earlier release, no marker: uses route defaults
+
+    def slots():
+        return len(_records(isolated_queue, "slot"))
+
+    for other in ({"base_url": resolve_zai_base_url("payg")}, {"provider": "openai-compatible"},
+                  {"resolved_model": "glm-5.3"}, {"resolved_model": "glm-5.4-air"}, {"provider": "openrouter"}):
+        assert mc.limit_physical_send({**direct, **other}, slots)() == 0
+    with mc.model_call_slot(direct["usage_model"], route=direct), mc.model_call_slot(alias["usage_model"], route=alias):
+        assert slots() == 2
+        with mc.model_call_scope("test", deadline_ts=time.time() + 5):
+            assert mc.limit_physical_send({**alias, "api_key": "another"}, slots)() == 3
+            with mc.slot_wait_notes(lambda *_: atomic_write_json(path, {KEY: 3, "_model_cap_format": 1})):
+                assert mc.limit_physical_send(alias, slots)() == 3  # waiting call sees the owner's live change
+        assert mc._cap(False, alias) == 3
+    for cap in (1, 0, -1):
+        atomic_write_json(path, {KEY: cap})
+        assert mc._cap(False, direct) == cap
+        assert mc.limit_physical_send(alias, slots)() == int(cap > 0)
+
+
+def test_coding_glm_cancel_and_failed_send_free_their_places(monkeypatch, isolated_queue, no_controls):
+    monkeypatch.setenv(KEY, "")
+    direct, alias = _coding_routes()
+    sent = []
+
+    async def send():
+        sent.append(len(_records(isolated_queue, "slot")))
+        raise OSError("stream broke")
+
+    async def exercise():
+        with mc.model_call_slot(direct["usage_model"], route=direct):
+            async with mc.model_call_slot_async(alias["usage_model"], route=alias):
+                waiting = asyncio.create_task(mc.limit_physical_send(alias, send)())
+                await asyncio.to_thread(_until, lambda: waiting.done() or _records(isolated_queue, "ticket"))
+                assert len(_records(isolated_queue, "ticket")) == 1 and not sent
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+                assert not _records(isolated_queue, "ticket")
+            with pytest.raises(OSError, match="stream broke"):
+                await mc.limit_physical_send(alias, send)()
+            assert sent == [2] and len(_records(isolated_queue, "slot")) == 1
+
+    asyncio.run(exercise())
+    assert not _records(isolated_queue, "slot")
+
+
 def test_unset_local_limit_keeps_the_second_request_outside_the_server(monkeypatch, isolated_queue):
     from ouroboros.utils import atomic_write_json
 
@@ -605,8 +689,7 @@ def test_unset_local_limit_keeps_the_second_request_outside_the_server(monkeypat
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_the_real_sender_queues_a_local_model_and_no_api_route_while_no_limit_is_chosen(monkeypatch, isolated_queue,
-                                                                                        asynchronous):
+def test_local_and_ordinary_api_senders_with_no_chosen_limit(monkeypatch, isolated_queue, asynchronous):
     """Every physical send goes through ``limit_physical_send``, which learns from the route alone whether the model
     runs on this computer: with no number chosen the local server's sender holds a slot (one at a time) and an API
     route's sender holds none. An OpenAI-compatible endpoint that happens to be on localhost is an API route."""
@@ -820,7 +903,7 @@ def test_a_count_try_that_holds_no_slot_answers_none(monkeypatch, isolated_queue
     held = mc._attempt_measurement_slot("local-model", BUILTIN)  # no number chosen: the try holds the one slot
     assert held is not None and held.acquired and len(_records(isolated_queue, "slot")) == 1
     held.close()
-    monkeypatch.setattr(mc, "_cap", lambda use_local=False: 0)  # the owner's zero, saved between that read and the try
+    monkeypatch.setattr(mc, "_chosen_cap", lambda: 0)  # the owner's zero, saved between that read and the try
     assert mc._attempt_measurement_slot("local-model", BUILTIN) is None
     assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
 
@@ -2009,8 +2092,8 @@ def test_an_unloaded_native_ollama_model_queues_and_yields_and_a_cloud_one_does_
     assert not other.done.is_set()
 
 
-def test_the_default_limit_is_one_for_a_local_engine_and_none_elsewhere_unless_chosen(monkeypatch, isolated_queue):
-    """Not chosen: one request at a time on a local engine, no limit on any other route; the owner's number holds
+def test_local_and_ordinary_api_defaults_unless_chosen(monkeypatch, isolated_queue):
+    """Not chosen: one request at a time on a local engine, no limit on an ordinary API; the owner's number holds
     everywhere, 0 or less turning the queue (and with it every yield) off on the built-in model too."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
     assert (mc._cap(True), mc._cap(False), mc.enabled(True), mc.enabled(False)) == (1, 0, True, False)

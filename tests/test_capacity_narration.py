@@ -67,7 +67,7 @@ def test_the_terminal_names_local_capacity_and_the_unsent_last_request(refused_u
     text = loop_transport.provider_terminal_fallback_text(refused_usage, waited_sec=waited, interactive=interactive,
                                                           **TERMINAL)
 
-    assert text.startswith("⚠️ Local model capacity stayed unavailable: ")
+    assert text.startswith("⚠️ No slot under Requests at once per model freed up ")
     assert "Requests at once per model" in text and "so it was not sent" in text
     assert "outage" not in text and "did not reach the provider" not in text
     assert text.endswith("Last reported code: model_capacity_unavailable.")
@@ -93,7 +93,7 @@ def test_a_queued_send_tells_its_work_that_it_waits_and_keeps_its_model():
     note = loop_transport.slot_wait_note(said.append, usage)
     note(0.0)
     note(600.0)
-    assert said[0] == ("🌐 No local model slot is free under Requests at once per model — this request waits in line "
+    assert said[0] == ("🌐 No model slot is free under Requests at once per model — this request waits in line "
                        "(nothing sent, $0) and keeps its model.")
     assert "(10 min so far; nothing sent, $0)" in said[1] and usage == {}
     note(630.0, True)
@@ -114,7 +114,7 @@ def test_another_released_failure_and_an_unknown_outcome_keep_their_own_words(re
     unknown = {**refused_usage, RESTORED_UNKNOWN_ROUND_KEY: {"attempt-1": {}}}
     text = loop_transport.provider_terminal_fallback_text(unknown, waited_sec=60.0, interactive=True, **TERMINAL)
     assert text.startswith("⚠️ The saved round has no confirmed provider outcome.")
-    assert "not sent" not in text and "Local model capacity" not in text
+    assert "not sent" not in text and "No slot under" not in text
     assert "No further retry or paid fallback was sent" in text
     pending = {**refused_usage, "_pending_transport_outcome": {"physical_attempt_id": "pa-dispatched"}}
     assert loop_transport.provider_terminal_fallback_text(pending, waited_sec=60.0, **TERMINAL).startswith(
@@ -132,10 +132,10 @@ def test_the_wait_notes_follow_the_latest_attempt(refused_usage, tmp_path, monke
     episode.last_note_monotonic = clock.now - 10_000.0  # force a periodic note
     _run_until_terminal(episode, tmp_path, SimpleNamespace(_ctx=ctx), notes)
 
-    assert notes.texts[0].startswith("🌐 No local model slot was free, so this request was not sent")
-    assert any(text.startswith("🌐 Still waiting for a free local model slot") and "latest request was not sent"
+    assert notes.texts[0].startswith("🌐 No model slot was free, so this request was not sent")
+    assert any(text.startswith("🌐 Still waiting for a free model slot") and "latest request was not sent"
                in text for text in notes.texts[1:-1])
-    assert notes.texts[-1].startswith("🌐 Stopped waiting for a free local model slot")
+    assert notes.texts[-1].startswith("🌐 Stopped waiting for a free model slot")
     assert not any("outage" in text or "provider connection" in text for text in notes.texts)
 
     # A later attempt that got a slot and then could not connect is a connection wait again.

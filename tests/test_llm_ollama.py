@@ -782,7 +782,7 @@ def test_slot_wait_rechecks_the_program_before_the_only_post(install_http, monke
         return take(waiter)
     monkeypatch.setattr(slots._Waiter, "step", wait_once)
     monkeypatch.setattr(slots, "_queue_root", lambda: tmp_path / "slots")
-    monkeypatch.setattr(slots, "_cap", lambda local: 1)
+    monkeypatch.setattr(slots, "_chosen_cap", lambda: 1)
     client, model = LLMClient(), target["capability_route"]["model"]
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="queue", root_task_id="queue")):
         with pytest.raises(OllamaUpgradeRequired, match="Upgrade to 0.12.6"):

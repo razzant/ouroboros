@@ -23,6 +23,9 @@ test('a typed known prefix loses only its leading mark; everything else stays', 
         'Settling 1 task that was still running when the server stopped.');
     assert.equal(hostNoticeDisplayText('♻️ Restored pending queue: 1 tasks.', 'startup_notice'),
         'Restored pending queue: 1 tasks.');
+    for (const words of ['No model slot is free', 'No model slot was free', 'No local model slot was free']) {
+        assert.equal(hostNoticeDisplayText(`🌐 ${words}`, 'host_progress'), words);
+    }
     // Recorded history keeps its old bytes and display treatment.
     assert.equal(hostNoticeDisplayText('♻️ Cancelling 1 task that was still running when the server stopped.', 'startup_notice'),
         'Cancelling 1 task that was still running when the server stopped.');

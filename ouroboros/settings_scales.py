@@ -445,9 +445,8 @@ OWNER_NUMBERS: dict[str, int] = {OWNER_CAP_KEY: OWNER_CAP_LEGACY, SUBAGENT_CAP_K
 
 
 # «Requests at once per model» (owner, 13.11.2026, 5A and 6A): blank, the shipped default, is no number of the
-# owner's. A route to a provider's API then has no limit of the host's (the provider keeps its own); a model served on
-# this computer keeps ``MODEL_CAP_LOCAL`` (its server computes only what its slots allow). A whole number is the limit
-# for both, zero or less none for either, as before; anything else is a typo that reads finite. A document without
+# owner's. Route defaults then apply (model_concurrency._cap), including MODEL_CAP_LOCAL for local engines.
+# A whole number overrides those defaults; zero or less disables the queue. A typo reads finite. A document without
 # the format marker was written while every shipped default was saved: its 3 reads once as blank; 5, say, stays.
 MODEL_CAP_KEY = "OUROBOROS_MODEL_MAX_CONCURRENCY"
 MODEL_CAP_LOCAL = 1  # the built-in server holds one inference lock
