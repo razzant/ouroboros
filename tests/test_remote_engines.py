@@ -2686,8 +2686,10 @@ def test_declared_input_refuses_an_outside_resolution_before_read_or_delivery(tm
     row = {"name": "fixture", "ssh_host": "fixture.invalid", "engine_home": "/fixture-engine",
            "remote_root": "/fixture-runs", "trusted": True}
     trust = {"store": STORE, "principal": PRINCIPAL}
-    settings = {remote_engines.ENGINE_CONNECTIONS_KEY: [row], remote_engines.TRUST_KEY: {"fixture": trust}}
-    monkeypatch.setattr(remote_engines, "_setting", lambda _settings, key: settings.get(key))
+    settings = {remote_engines.ENGINE_CONNECTIONS_KEY: [row], remote_engines.TRUST_KEY: json.dumps({"fixture": trust})}
+    settings_path = root / "settings.json"
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
     gateway = object.__new__(remote_engines.RemoteEngineGateway)
     gateway.tunnel = {**row, **trust, "connection": "fixture", "transport_uid": 1000, "engine_owner_uid": 1000}
     gateway.engine_ref = remote_engines.remote_ref(gateway.tunnel)
