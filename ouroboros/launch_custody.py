@@ -3,8 +3,8 @@
 A launch's debt lives in three stores that lag each other by design: its drive's ledger, the installation's ownership
 document, and the pending copies a stop writes when it cannot take the ledger lock. No store is the whole, so every
 consumer combines them by LAUNCH before it filters by owner: a stale copy cannot hide what the ledger names, and a
-compacted ledger cannot hide what only a copy names. A store that cannot be read is reported, never read as empty. No
-new store: this reads the two that exist, and it neither signals nor reads a process.
+compacted ledger cannot hide what only a copy names. An unreadable store is reported, never read as empty.
+No new store. Reading the stores and observing their processes do not authorize a signal.
 
 Kept services (``start_service(keep_alive=True)``, a task's ``service_teardown=keep``) are one such selection: the
 session-scope service launches a task left running, read here for every reader (Activity › Background, the Runtime
@@ -19,12 +19,8 @@ import pathlib
 import re
 import stat
 import time
-from typing import Any, Dict, List, Literal, NamedTuple, Optional
-
-try:
-    from typing import TypedDict
-except ImportError:  # pragma: no cover - Python 3.10 compatibility.
-    from typing_extensions import TypedDict
+from itertools import chain
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, TypedDict
 
 from ouroboros import process_custody as pc
 from ouroboros.utils import file_identity
@@ -44,7 +40,7 @@ class LaunchCustody(NamedTuple):
 
 
 def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = False, watch=None,
-                 ledger_reads=None, checkpoint=None) -> LaunchCustody:
+                 ledger_reads=None, checkpoint=None, pid_versions=None) -> LaunchCustody:
     """A launch's row is its own drive's latest (one read per drive) or, once that is gone, its ownership copy's; what
     the copy names beside it comes with it (``process_custody._launch_target``). Rows are as stored, so a sweep's
     survivors still match its ledger. Without ``every_drive`` a launch of another drive stays out: a sweep compacts
@@ -69,7 +65,7 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
     records: List[Dict[str, Any]] = []
     damaged: set = set()
     try:
-        records = owned_records(drive_root, strict=True, only=set(), damaged=damaged)
+        records = owned_records(drive_root, strict=True, only=set(), damaged=damaged, pid_versions=pid_versions)
     except Exception as exc:
         log.warning("ownership set of %s could not be read: %s", drive_root, exc)
         blind = "the ownership set cannot be read: it may name more launches"
@@ -108,21 +104,200 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
     return LaunchCustody(readable, rows, copies, unknown, blind, previous, records, frozenset(damaged))
 
 
-def unsettled_rows(drive_root: Any, owners: Any, *, gaps: Optional[List[str]] = None) -> List[tuple]:
-    """What ``owners``' launches and older rows may still run: ``(row, "live" | "unknown")``. Read only, never a stop.
+def unsettled_rows(drive_root: Any, owners: Any, *, gaps: Optional[List[str]] = None, member_rows=None) -> List[tuple]:
+    """Writers still held: ``(row, "live" | "unknown" | "unreadable")``. Read only, never a stop.
     Raises when the drive's ledger cannot be read, or when nothing else answers and a launch may exist that no row
-    attributes. A reader filtering by member needs both the named launches and any unattributed gap."""
-    custody = read_custody(drive_root, every_drive=True)
-    if not custody.readable:
+    attributes. Tree readers supply the canonical member records already read in their census: a helper's
+    own ledger can be its only record. A single-drive reader also sees installation-wide registrations."""
+    found, notes, readable = writer_selection(drive_root, owners, member_rows=member_rows)
+    if not readable:
         raise OSError("process_custody_unreadable")
-    found = unsettled_selection(drive_root, [row for row in custody.rows if str(row.get("owner_task") or "") in owners],
-                                custody)
-    if custody.blind:
-        if gaps is not None:
-            gaps.append(custody.blind)
-        elif not found:
-            raise OSError(f"process_custody_unknown: {custody.blind}")
+    if gaps is not None:
+        gaps.extend(notes)
+    elif notes and not found:
+        raise OSError(f"process_custody_unknown: {'; '.join(notes)}")
     return found
+
+
+def writer_selection(drive_root: Any, owners=None, *, keep=None, member_rows=None) -> tuple[list[tuple], list[str], bool]:
+    """Writer holds, gaps and primary-ledger readability. None is the whole-profile Reset check."""
+    pid_versions: list[dict] = []
+    ledgers = {}
+    custody = read_custody(drive_root, every_drive=True, ledger_reads=ledgers, pid_versions=pid_versions)
+    if not custody.readable:
+        return [], [], False
+    notes = [custody.blind] if custody.blind else []
+    execution = _writer_execution_rows(drive_root, owners, member_rows, ledgers, notes) if member_rows else ()
+    other, found, reused = [], [], set()
+    for row in _writer_rows(custody, owners, pid_versions, execution):
+        if keep is not None and not keep(row):
+            continue
+        if not _singleton_task_row(row):
+            other.append(row)
+        elif (state := _singleton_task_state(row)) == "reused":
+            reused.add(row["pid"])
+        elif state != "settled":
+            found.append((row, state))
+    for row, state in unsettled_selection(drive_root, other, custody):
+        # A damaged publication can be the sole reason a vanished launch still holds.
+        found.append((row, "unreadable" if state == "unknown" and id(row) in custody.unknown else state))
+    damaged = {int(rid[4:]) for rid in custody.damaged if re.fullmatch(r"pid-[0-9]{1,10}", rid)}
+    if reused & damaged or (owners is None and any(
+            _singleton_task_state({"pid": pid}) != "settled" for pid in damaged - reused)):
+        notes.append("a pending process ownership copy cannot be read")
+    if owners is None and reused:
+        # Reset has no bounded member selection to account for the replacement.
+        notes.append("a process number was reused and its replacement's profile custody is unknown")
+    return found, notes, True
+
+
+def _writer_drives(root, paths, notes):
+    """Prove each installation spelling once; never resolve a recorded child or use it as the IO root."""
+    from ouroboros.config import resolve_data_dir
+    from ouroboros.confined_files import native_name
+    from ouroboros.task_custody import child_layout_owner
+
+    aliases = {str(root): True}
+    configured = str(resolve_data_dir())
+
+    def binds(prefix):
+        name = str(prefix)
+        if not prefix.is_absolute() and name != configured:  # the writer's cwd is otherwise unknown
+            return False
+        if name not in aliases:
+            try:
+                aliases[name] = prefix.samefile(root)
+            except (OSError, ValueError):
+                aliases[name] = False
+        return aliases[name]
+
+    for path in paths:
+        if str(path) in (str(root), configured) and binds(path):
+            continue
+        # Recognize the child lexically even after its folder has been retired.
+        suffix = next((tail for tail in (path.parts[-4:], path.parts[-2:]) if child_layout_owner(tail)), ())
+        if suffix and all(map(native_name, suffix)) and binds(path.parents[len(suffix) - 1]):
+            yield root.joinpath(*suffix)
+        elif suffix or not binds(path):  # an older spelling of the installation itself needs no extra read
+            notes.append("a task execution ledger address is outside its layout")
+
+
+def _writer_execution_rows(drive_root, owners, member_rows, ledgers, notes):
+    """One strict read per recorded execution drive, including a retry's shared store. No history walk."""
+    from ouroboros.confined_files import open_confined_file
+    from ouroboros.owned_shutdown import installation_root
+    from ouroboros.task_custody import child_drive_candidates
+
+    here = pathlib.Path(drive_root).resolve(strict=False)
+    root = installation_root(drive_root)
+    paths = (path for owner in owners for path in child_drive_candidates(member_rows.get(owner, {})))
+    for drive in sorted(set(_writer_drives(root, paths, notes)) - {here}):
+        if drive in ledgers:
+            readable, by_key = ledgers[drive]
+            rows = by_key.values()
+        else:
+            try:
+                with open_confined_file(root, pc.ledger_path(drive).relative_to(root).parts)[0] as handle:
+                    readable, rows, _ = pc._read_ledger_records(drive, strict=True, snapshot=handle.read())
+            except FileNotFoundError:
+                continue
+            except OSError:
+                readable = False
+        if not readable:
+            notes.append("a task execution ledger cannot be read")
+            continue
+        yield from (row for row in rows if row.get("scope") == "task" and row.get("owner_task") in owners)
+
+
+def _writer_rows(custody, owners, pid_versions, execution):
+    """Only launch IDs identify a generation. Compare PID copies without the ledger's timestamp."""
+    copies = (copy for record in chain(custody.records, pid_versions)
+              if record.get("kind") == "supervised" and isinstance(copy := record.get("ledger_entry"), dict)
+              and copy.get("owner_task") == record.get("owner_task") and _singleton_task_row(copy))
+    seen, launches = {}, set()
+    for row in chain(custody.rows, execution, copies):
+        if owners is not None and str(row.get("owner_task") or "") not in owners:
+            continue
+        key = pc.custody_key(row)
+        if key[0] == "launch":
+            if key in launches:
+                continue
+            launches.add(key)
+        elif _singleton_task_row(row):
+            comparable = {key: value for key, value in row.items() if key != "ts"}
+            versions = seen.setdefault(key, [])
+            if comparable in versions:
+                continue
+            versions.append(comparable)
+        yield row
+
+
+PROCESS_EXIT_UNCONFIRMED = "process exit has not been confirmed"
+
+
+def unconfirmed_process_blocker(row: dict, state: str) -> dict[str, Any]:
+    """An observed record with unknown exit, distinct from a failed custody read."""
+    detail = (f"launch of process {row.get('pid')} unobserved" if pc._owned_service_row(row)
+              else PROCESS_EXIT_UNCONFIRMED)
+    kind = "process_custody_unreadable" if state == "unreadable" else "process_exit_unconfirmed"
+    return {"kind": kind, "pid": row.get("pid"), "detail": detail}
+
+
+def _singleton_task_row(entry: dict) -> bool:
+    """A task PID with no independent launch or group obligation, including on Windows."""
+    purpose = str(entry.get("purpose") or "")
+    return (entry.get("scope") == "task" and bool(entry.get("owner_task"))
+            and not entry.get("scope_marker") and not entry.get("known_members")
+            and purpose != "maintenance" and not purpose.startswith(pc._LAUNCH_PURPOSES))
+
+
+def _fingerprint_birth(entry: dict, *, at_spawn: bool = False) -> str | None:
+    """Reuse the sampled token; only at spawn may we qualify Linux ticks with this boot."""
+    from ouroboros.process_identity import birth_identity
+
+    fp = entry.get("fingerprint")
+    if isinstance(fp, dict):
+        token = fp.get("start_time_boot") or fp.get("start_time")
+        if parsed := birth_identity(token):
+            if at_spawn and parsed[0] == "ticks":
+                from ouroboros import platform_layer as pl
+
+                # Retry a transient boot-id failure without resampling the PID.
+                if pl.IS_LINUX and (boot := pl._proc_boot_id()):
+                    qualified = f"{parsed[1]}.{boot}"
+                    if birth_identity(qualified):
+                        return qualified
+            return token
+    return None
+
+
+def _singleton_task_state(entry: dict) -> str:
+    """Judge the recorded helper, not whichever program currently holds its PID (#5784)."""
+    from ouroboros.platform_layer import process_group_id
+    from ouroboros.process_identity import birth_identity, observe_process, same_birth
+
+    pid = entry.get("pid")
+    if type(pid) is not int or not 0 < pid < (2**32 if pc.IS_WINDOWS else 2**31):
+        return "unknown"
+    birth, live = observe_process(pid)
+    if live is False:
+        return "settled"
+    recorded = entry.get("kernel_birth") or _fingerprint_birth(entry)
+    same = same_birth(birth, recorded)
+    if same is False:
+        return "reused"
+    # Boot-relative ticks alone can coincide after reboot.
+    if same is True and birth_identity(birth)[0] != "ticks":
+        return "live" if live is True else "unknown"
+    if (not pc.IS_WINDOWS and entry.get("pgid") == pid and entry.get("purpose") in (
+            "memory_view", "query_data", "skill_publish_scanner_version", "skill_publish_scanner_ruleset",
+            "skill_publish_scanner_detect")):
+        # These POSIX spawns use start_new_session; the scanner supplies it explicitly.
+        # Only a measured different positive group refutes the recorded session leader.
+        pgid = process_group_id(pid)
+        if pgid > 0 and pgid != pid:
+            return "reused"
+    return "unknown"
 
 
 def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody: LaunchCustody, *,
@@ -130,8 +305,8 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
     """The rows of a selection whose processes may still run. A launch row is judged by its whole recorded reach in ONE
     census for all of them (``process_scope.observe_owned_processes``): an owed or marker-only member keeps it live
     after its leader died, and a reused leader PID is not the launch. What could not be read leaves no launch settled.
-    An older row keeps its leader PID or surviving group. A caller sharing ``read_spared_roots`` may use the
-    result only to retain custody, not as proof of settlement."""
+    The writer census has already separated singleton helpers. Other rows keep their PID or group. A caller sharing
+    ``read_spared_roots`` may use the result only to retain custody, not as proof of settlement."""
     from ouroboros.platform_layer import pid_is_alive as alive  # the readers' own call-time lookup, as before
     from ouroboros.process_scope import observe_owned_processes
 

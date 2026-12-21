@@ -144,13 +144,11 @@ def record_process(
     reap_process_group: bool = True,
     scope_marker: str = "",
 ) -> Dict[str, Any]:
-    """Append a custody record for an already-spawned process.
+    """Append the durable record just after Popen (see ``spawn_supervised``).
 
-    A launch with its own ``scope_marker`` (a service) also records it and the leader's census
-    birth (``scope_birth``): the identity its owned stop ends by, wherever the leader went. A kept
-    launch (``launch_custody._kept_row``) also records its leader's validated kernel birth
-    (``kernel_birth``, ``""`` when unreadable: unknown), the one identity a later worker kill or
-    Panic proves it by (``launch_custody._kept_leaders``)."""
+    A marked launch records the leader's ``scope_birth`` for owned stop wherever the leader went.
+    ``kernel_birth`` supplements the fingerprint for singleton task reads; for ``launch_custody._kept_row``
+    ``_kept_leaders`` uses it to identify a kept leader for worker spares and Panic. Empty means unreadable."""
     if scope not in _VALID_SCOPES:
         raise ValueError(f"process custody scope must be one of {_VALID_SCOPES}, got {scope!r}")
     from ouroboros.install_identity import require_owned_root
@@ -174,12 +172,13 @@ def record_process(
         from ouroboros.process_census import birth_text
 
         entry.update(scope_marker=str(scope_marker), scope_birth=birth_text(pid))
-    from ouroboros.launch_custody import _kept_row
+    from ouroboros.launch_custody import _fingerprint_birth, _kept_row, _singleton_task_row
 
-    if _kept_row(entry):
+    if (singleton := _singleton_task_row(entry)) or _kept_row(entry):
         from ouroboros.process_identity import process_kernel_birth
 
-        entry["kernel_birth"] = process_kernel_birth(pid) or ""
+        measured = _fingerprint_birth(entry, at_spawn=True) if singleton else None
+        entry["kernel_birth"] = measured or process_kernel_birth(pid) or ""
     if not append_jsonl(ledger_path(drive_root), entry):
         raise OSError("process custody record could not be written")
     from ouroboros.owned_shutdown import record_ledgered_process
@@ -464,11 +463,11 @@ def _ledger_bytes(drive_root: pathlib.Path, cap: int = -1) -> bytes:
 
 
 def _read_ledger_records(
-    drive_root: pathlib.Path, *, strict: bool, cap: int = -1
+    drive_root: pathlib.Path, *, strict: bool, cap: int = -1, snapshot: bytes | None = None
 ) -> tuple[bool, List[Dict[str, Any]], bytes]:
-    """The latest row per custody key (``custody_key``) and the exact bytes that produced it (``_ledger_bytes``)."""
+    """Latest row per custody key and its exact bytes, optionally already read from a confined descriptor."""
     try:
-        snapshot = _ledger_bytes(drive_root, cap)
+        snapshot = _ledger_bytes(drive_root, cap) if snapshot is None else snapshot
     except FileNotFoundError:
         return not (strict and ledger_path(drive_root).is_symlink()), [], b""
     except OSError:
