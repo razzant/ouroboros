@@ -241,6 +241,43 @@ def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, 
         assert text == "answer from fb/two" and rest == [("fb/two", whole, False)] and not left_out
 
 
+@pytest.mark.parametrize("fallback_error", [_death, lambda: RuntimeError("HTTP 400 bad request")],
+                         ids=["lost_candidate", "refused_candidate"])
+def test_missed_probes_cannot_reopen_the_fallback_walk_forever(data_root, tmp_path, monkeypatch, fallback_error):
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    probes, sleeps = _observe(monkeypatch, {})
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death], "fb/one": [fallback_error] * 4})
+    _text, usage, trace, _ = _run(tmp_path, llm)
+    assert [model for model, _ in llm.sent] == [PRIMARY, "fb/one", "fb/one"]
+    assert len(probes) == len(sleeps) == 2
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+    assert usage["terminal_provider_cause"] == "provider_outcome_unknown"
+
+
+def test_unsent_redials_with_sent_fallbacks_keep_the_original_unknown(data_root, tmp_path, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    _observe(monkeypatch, REACHED)
+
+    def unsent():
+        return httpx.ConnectError("connection refused")
+
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, unsent, unsent],
+                                  "fb/one": [lambda: RuntimeError("HTTP 400 bad request")] * 2})
+    _text, usage, trace, _ = _run(tmp_path, llm)
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, "fb/one", PRIMARY, "fb/one"]
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == _ledger(data_root)[0]["attempt_id"]
+
+
+def test_last_walk_can_still_reach_an_unused_route(data_root, tmp_path, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one,fb/two")
+    _observe(monkeypatch, REACHED)
+    llm = _RouteLLM(data_root, **{PRIMARY: [_death, _death], "fb/one": [_death]})
+    text, _, _, _ = _run(tmp_path, llm)
+    assert text == "answer from fb/two"
+    assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY, "fb/one", "fb/two"]
+
+
 def test_non_unknown_candidate_failure_cannot_buy_a_forced_summary_after_unknown():
     from ouroboros.loop_llm_call import provider_no_call_source
 

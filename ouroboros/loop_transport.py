@@ -28,15 +28,14 @@ the durable ``ended`` detail names the rail that expired — the bound's own
 ``interactive_wait_window_exhausted``, or the deadline's detail when the owner
 window closed first. Interactive progress notes omit cancellation promises;
 direct-turn Stop uses its existing typed control and wakes the same sleep.
-An eligible unknown outcome (``new_generation_after_unknown``; its charge is disclosed)
-follows the same order on every turn, including inline Presence: an acting primary's
-upstream-observed continuation once, then the configured routes, then that continuation
-again inside the same wait bounds; another acting route walks first, primary first.
-Recovery is an owner note for every episode; an
-error-kind change is a note for interactive turns only, because such a turn
-has no progress row to show the closure — a managed task keeps the durable
-row and its ordinary progress; exhaustion is a note for an interactive turn,
-while a managed task's exhaustion is its terminal result. Every episode note is
+For eligible unknown outcomes every turn (including inline Presence) gives an acting
+primary one observed continuation before the configured routes. Other acting routes
+walk first, primary first. After the walk, ``_unknown_recovery_spent`` bounds further
+redials: connectivity alone cannot keep buying new generations.
+Recovery is an owner note for every episode. An error-kind change or expired
+wait window is a note for interactive turns only: a managed task keeps its
+progress and terminal result. Spent unknown recovery takes the same no-resend
+terminal on both. Every episode note is
 the host speaking about the turn: it passes ``incident=None`` and keeps the
 default voice, so an ``emit_progress`` callable handed to ``run_llm_loop`` must
 accept the emitter's keyword facts (``incident``, ``narration``, ``reasoning``).
@@ -328,7 +327,7 @@ def fallback_chain_allowed(
 ) -> bool:
     """Whether this round may try configured alternatives for the current failure.
 
-    Existing outage pacing bounds repeated attempts; no lifetime pass limit is added.
+    The wait step bounds re-entry after a lost answer, never a walk in progress.
     One lost answer is evidence about an attempt, not its route: an acting primary's
     eligible unknown outcome with no wait open takes its own continuation first (the
     episode's entry step, then ``continue_unknown_transport``; owner decision 2026-11-11).
@@ -386,41 +385,17 @@ def reconcile_transport_wait(
 ) -> Optional[TransportWaitEpisode]:
     """Reconcile the episode latch with one dispatch outcome.
 
-    A declared primary wait also admits temporary provider refusals after ordinary retries,
-    without treating a ready account catalog as proof of generation recovery.
-    Enters a new episode on a fresh ``transport_unavailable`` failure, or an
-    eligible unknown outcome (``new_generation_after_unknown``), that the
-    configured routes did not answer or that opened none (a full local queue, the
-    own daemon unanswered: ``fallback_chain_allowed``), or ahead of them for an acting primary's first
-    lost answer (durable ``entered`` event; the first owner note fires immediately). An interactive
-    turn's episode gets the idle-timeout bound at entry, because the bound is
-    measured from entry and the turn has no other rail. ``emit_progress``
-    honors the ``incident=`` keyword (``OuroborosAgent._emit_progress``). Recovery
-    is a note for every episode; an error-kind change is a note for
-    interactive turns only (a managed episode keeps its durable ``ended`` row
-    and its ordinary progress), and exhaustion is separately noted only for
-    interactive turns (``transport_wait_step``).
-    With no active episode the round gate reconciles once, after the configured
-    routes, with the round's own failure (the chain keeps it) — or with a
-    candidate's pre-dispatch failure, so an outage first observed MID-chain (a
-    candidate dying pre-dispatch while the primary failed generically) still
-    latches an episode instead of a generic terminal. On a redial outcome: a
-    response ends the episode as ``recovered`` (mandatory owner note), a
-    NON-transport failure ends it as evidence the transport is passable again,
-    while ``transport_unavailable`` and a pre-dispatch deadline refusal keep the
-    latch for the wait/terminal step. A configured route's answer (``by_configured_route``)
-    ends it as ``configured_route_answered``, no recovery note: the walk says who answered.
-    A granted continuation that fails again — unknown after dispatch, or
-    released before it — returns to the SAME episode (work-order §B9 "repeated
-    unknown creates no burst"), and so does a free redial that crosses dispatch
-    and dies unknown: the latch keeps its elapsed clock, growing backoff and
-    redial count (one per wait iteration), switches its cause to the latest
-    failure, and for an unknown outcome refreshes the custody and re-arms the
-    probe's freshness bound at that failure. A granted continuation whose round
-    made no new attempt (a failed probe, a call that yielded to control) keeps
-    its grant untouched. An answer or any other failure class ends the latch
-    exactly as before. ``engine_unanswered`` and ``consent_unconfirmed`` follow each redial's own failure
-    (a deadline refusal tries nothing and keeps them); the consent words are said whenever it begins.
+    ``_recover_failed_round`` reconciles an open episode before and after the
+    configured walk; a new one opens only after it (or ahead of it for the
+    acting primary's first lost answer). An outage first seen on a candidate
+    counts too. A configured answer closes without claiming the waited route
+    recovered. A chosen primary wait also admits temporary refusals.
+
+    Unknown and released attempts share one clock and growing backoff across
+    changes of cause. Only a new lost answer re-arms probe freshness; a yield
+    without a send keeps its grant. Unsent explanations follow the latest
+    attempt, not a deadline refusal. ``transport_wait_step`` alone decides
+    whether to re-enter the loop after all candidates have had their turn.
     """
     from ouroboros.failure_classification import format_wait_duration, vendor_retry_after_wait
     usage_dict = getattr(ctx, "_accumulated_usage", None)
@@ -689,6 +664,28 @@ def _episode_remaining_window(deadline_ts: Optional[float], episode: TransportWa
     return (max(0.0, rem) if rem is not None else None), bb
 
 
+def _unknown_recovery_spent(usage: dict) -> bool:
+    """Two further possibly sent calls since a lost answer: no more automatic laps.
+
+    Leave room for an observed primary continuation and a fallback (or a second
+    continuation without one). Finish the bounded walk already under way. Its
+    refusals count too: a missed probe can otherwise keep buying that same walk.
+    Read only this round's appended call records, never probes or wait iterations.
+    The outcome is independent of whether the provider reported a price.
+    """
+    calls = usage.get("llm_call_refs") or ()
+    round_id = calls[-1].get("round_id") if calls else None
+    later = 0
+    for row in reversed(calls):
+        if not round_id or row.get("round_id") != round_id:
+            break
+        if row.get("failure_code") == "provider_outcome_unknown" and later >= 2:
+            return True
+        if not _unsent_call(row):
+            later += 1
+    return False
+
+
 def transport_wait_step(
     episode: TransportWaitEpisode,
     *,
@@ -715,7 +712,8 @@ def transport_wait_step(
     """
     deadline_ts = task_deadline_epoch(tools)
     remaining, bound_binds = _episode_remaining_window(deadline_ts, episode)
-    capacity = capacity_refusal(getattr(getattr(tools, "_ctx", None), "_accumulated_usage", None))
+    usage = getattr(getattr(tools, "_ctx", None), "_accumulated_usage", None)
+    capacity = capacity_refusal(usage)
     # The latest request was not sent: no slot, no own daemon, or no confirmation to send to its server engine.
     unsent = capacity or episode.engine_unanswered or episode.consent_unconfirmed
     waiting_for = ("a free local model slot" if capacity else "the local Claudexor engine" if episode.engine_unanswered
@@ -744,6 +742,13 @@ def transport_wait_step(
         )
     if remaining is not None and remaining <= 0:
         return _ended("interactive_wait_window_exhausted" if bound_binds else "deadline_exhausted")
+    if (episode.wait_cause not in PRIMARY_REFUSAL_KINDS and usage
+            and (usage.get("_pending_transport_outcome") or episode.outcome_custody)
+            and _unknown_recovery_spent(usage)):
+        # A released redial can have cleared the pending row, not the earlier liability.
+        usage.setdefault("_pending_transport_outcome", dict(episode.outcome_custody))
+        end_episode_budget(episode, drive_logs, task_id, model, detail="unknown_recovery_exhausted")
+        return False
     note_interval = max(1.0, min(float(NETWORK_WAIT_NOTE_INTERVAL_SEC), get_task_idle_timeout_sec() / 2.0))
     wake_fn = lambda: _owner_signal_pending(
         incoming_messages, drive_root, task_id, owner_msg_seen,

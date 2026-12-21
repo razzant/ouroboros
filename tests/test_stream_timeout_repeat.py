@@ -602,6 +602,50 @@ def test_child_whose_repeat_answers_continues_normally(wire_env, sleeps):
     assert usage.get("reason_code") is None and "forced_finalization" not in trace
 
 
+def test_reachable_endpoint_cannot_keep_an_exact_child_generating_after_eof(wire_env, monkeypatch):
+    """HEAD keeps answering; even syntactically complete tool arguments have no terminal frame."""
+    import httpx
+    from ouroboros import loop_transport
+
+    heads, sleeps = [], []
+    monkeypatch.setattr(httpx.Client, "head", lambda self, url, **kw: heads.append(url) or httpx.Response(405))
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda sec, wake: sleeps.append(sec) or False)
+    # A finite script with a usable sentinel makes a regression fail rather than hang.
+    llm = WireLLM(*(Wire(call_start('{"path":"lost","content":"partial"}')) for _ in range(5)), ok_wire("too late"))
+    text, usage, trace, _ = child_loop(wire_env, llm)
+    rows = attempts(wire_env)
+    assert len(llm.sent) == 3 and len(heads) == 2 and sleeps == [4, 8]
+    assert [row["state"] for row in rows] == ["unresolved"] * 3
+    assert len({row["attempt_id"] for row in rows}) == 3
+    errors = events(child_drive(wire_env), "llm_api_error")
+    assert [row["physical_attempt_id"] for row in errors] == [row["attempt_id"] for row in rows]
+    assert len({row["round_id"] for row in errors}) == 1 and {row["model"] for row in errors} == {MODEL}
+    assert all(row["stream_incomplete"] and row["model_output_received"] and not row["retry_same_request"] for row in errors)
+    assert trace["tool_calls"] == [] and trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+    assert usage["terminal_provider_cause"] == "provider_outcome_unknown" and "too late" not in text
+    assert usage["execution_status"] == "infra_failed" and "unknown" in usage["terminal_provider_notice"]
+    assert events(child_drive(wire_env), "network_wait")[-1]["detail"] == "unknown_recovery_exhausted"
+    deliver_to_parent(wire_env, monkeypatch, text, usage, trace)
+    assert parent_views(wire_env)[2]["status"] == "failed"
+
+
+def test_child_continues_after_eof_without_replaying_a_completed_tool(wire_env, monkeypatch):
+    from ouroboros import loop_transport
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *a, **kw: {"kind": "upstream_http"})
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *a: False)
+    tool = chunk({"tool_calls": [{"index": 0, "id": "done", "type": "function",
+                                  "function": {"name": "list_files", "arguments": "{}"}}]})
+    llm = WireLLM(Wire(*OUTPUT["content"]), Wire(tool, chunk({}, finish="tool_calls"), DONE),
+                  Wire(*OUTPUT["tool_arguments"]), refused_connect(), Wire(*OUTPUT["content"]), ok_wire())
+    text, usage, trace, _ = child_loop(wire_env, llm)
+    assert text == "Recovered answer." and not usage.get("reason_code")
+    assert [(row["tool"], row["status"]) for row in trace["tool_calls"]] == [("list_files", "ok")]
+    assert [row.get("tool_call_id") for row in llm.sent[-1]["messages"] if row["role"] == "tool"] == ["done"]
+    assert [row["state"] for row in attempts(wire_env)] == [
+        "unresolved", "settled", "unresolved", "released", "unresolved", "settled"]
+
+
 @pytest.mark.parametrize("route_kind,exact", [("agent_session", True), ("", False)], ids=["session_nanny", "main"])
 def test_nanny_and_main_rounds_keep_the_six_attempt_burst(wire_env, sleeps, route_kind, exact):
     llm = WireLLM(*[timeout_wire() for _ in range(6)])
