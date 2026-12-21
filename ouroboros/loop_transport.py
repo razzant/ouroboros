@@ -398,6 +398,8 @@ def reconcile_transport_wait(
     """
     from ouroboros.failure_classification import format_wait_duration, vendor_retry_after_wait
     usage_dict = getattr(ctx, "_accumulated_usage", None)
+    failure = (usage_dict or {}).get("_last_llm_failure") or {}
+    mixed = error_kind == "transport_unavailable" and failure.get("recovery_call_has_unreleased_attempt")
     if not msg_present and error_kind == HOST_DISPATCH_WITHHELD:
         if episode is not None:
             if episode.outcome_custody and isinstance(usage_dict, dict) and not usage_dict.get("_pending_transport_outcome"):
@@ -424,6 +426,8 @@ def reconcile_transport_wait(
             and error_kind == episode.wait_cause == "provider_outcome_unknown"):
         episode = None  # as the granted case below: an operation that may still finish is only rejoined
     if episode is not None and episode.continuation_granted:
+        if not msg_present and error_kind == "deadline_exhausted":
+            return episode  # the post-probe dispatch refusal closes this wait, never buying a grace recap
         if (msg_present or error_kind not in ("provider_outcome_unknown", "transport_unavailable")
                 or (error_kind == "provider_outcome_unknown" and pending and not unknown_again)):
             # This new physical outcome ends the episode (an answer), owns a fresh one, or is
@@ -432,16 +436,8 @@ def reconcile_transport_wait(
         elif error_kind == "provider_outcome_unknown" and not pending:
             return episode  # No new attempt exists yet (a failed probe, a yielded call): the grant stands.
         else:
-            # §B9: the granted attempt failed again — unknown after dispatch
-            # (fresh custody) or released before it ($0) — and the SAME wait
-            # owner keeps its elapsed clock and growing backoff (4->8->16->32->
-            # 60s) instead of restarting at 4s with a zero counter; the wait
-            # iteration that granted the attempt already counted its redial. An
-            # unknown repeat re-arms the probe's freshness bound at THIS failure
-            # (started_at is read only as observed_after), so a catalog
-            # observation taken before the latest unknown outcome cannot prove
-            # recovery from it. A released repeat keeps the old custody (already
-            # disclosed in the transcript) and resumes free redials.
+            # The granting wait already counted this redial. Only observations
+            # newer than the latest loss can authorize another generation.
             episode.continuation_granted = False
             episode.wait_cause = error_kind
             episode.note_unsent(getattr(ctx, "_accumulated_usage", None))
@@ -455,7 +451,7 @@ def reconcile_transport_wait(
                         else "continuation_transport_unavailable"),
                 outcome_custody=episode.outcome_custody,
             )
-            if error_kind == "transport_unavailable":  # the grant note said "continuing"; the owner must hear otherwise
+            if error_kind == "transport_unavailable" and not mixed:  # no $0 assurance for a released repair alone
                 emit_progress(CONSENT_WAIT_WORDS if episode.consent_unconfirmed else
                               "🌐 The new attempt could not reach the provider — waiting and redialing "
                               "automatically (that attempt was $0).", incident=None)
@@ -503,6 +499,8 @@ def reconcile_transport_wait(
             elapsed_sec=0.0, redials=0, model=model, detail=effective_cause if refused else "",
         )
         episode.last_note_monotonic = time.monotonic()
+        if mixed:  # the lost-answer notice stands; a released repair proves no call-wide non-delivery
+            return episode
         emit_progress(
             (f"🌐 The provider asked to wait ~{format_wait_duration(vendor_wait)} before retrying — "
              "pacing to vendor Retry-After with no early redials; prior attempt costs remain recorded."
@@ -663,7 +661,7 @@ def _episode_remaining_window(deadline_ts: Optional[float], episode: TransportWa
     return (max(0.0, rem) if rem is not None else None), bb
 
 
-def _unknown_recovery_spent(usage: dict) -> bool:
+def _unknown_recovery_spent(calls, round_id) -> bool:
     """Two further possibly sent calls since a lost answer: no more automatic laps.
 
     Leave room for an observed primary continuation and a fallback (or a second
@@ -672,15 +670,13 @@ def _unknown_recovery_spent(usage: dict) -> bool:
     Read only this round's appended call records, never probes or wait iterations.
     The outcome is independent of whether the provider reported a price.
     """
-    calls = usage.get("llm_call_refs") or ()
-    round_id = calls[-1].get("round_id") if calls else None
     later = 0
     for row in reversed(calls):
         if not round_id or row.get("round_id") != round_id:
             break
         if row.get("failure_code") == "provider_outcome_unknown" and later >= 2:
             return True
-        if not _unsent_call(row):
+        if not _wholly_unsent(row):
             later += 1
     return False
 
@@ -720,9 +716,16 @@ def transport_wait_step(
                    else "the provider Retry-After window" if episode.vendor_paced
                    else "the primary provider" if episode.wait_cause in PRIMARY_REFUSAL_KINDS else "a provider connection")
 
+    previous = ((usage or {}).get("transport_recovery") or {}).get("previous_attempt") or {}
+    calls = (usage or {}).get("llm_call_refs") or ()
+    recovering = (previous and calls and previous.get("round_id") == calls[-1].get("round_id")
+                  and episode.wait_cause not in PRIMARY_REFUSAL_KINDS)
+
     def _ended(detail: str) -> bool:
+        if recovering:  # a grant cleared pending custody, not the original liability
+            usage.setdefault("_pending_transport_outcome", dict(previous))
         end_episode_budget(episode, drive_logs, task_id, model, detail=detail)
-        if episode.interactive:
+        if episode.interactive and detail != "unknown_recovery_exhausted":
             emit_progress(f"🌐 Stopped waiting for {waiting_for} after {(time.monotonic() - episode.started_monotonic) / 60.0:.1f} min — " + (
                 "its last request was not sent, and this turn ends without an answer." if unsent
                 else "this turn ends as an outage."), incident=None)
@@ -741,12 +744,8 @@ def transport_wait_step(
         )
     if remaining is not None and remaining <= 0:
         return _ended("interactive_wait_window_exhausted" if bound_binds else "deadline_exhausted")
-    # A grant moves custody to transport_recovery; a later refusal can retire the entire episode.
-    previous = ((usage or {}).get("transport_recovery") or {}).get("previous_attempt")
-    if episode.wait_cause not in PRIMARY_REFUSAL_KINDS and previous and _unknown_recovery_spent(usage):
-        usage.setdefault("_pending_transport_outcome", dict(previous))
-        end_episode_budget(episode, drive_logs, task_id, model, detail="unknown_recovery_exhausted")
-        return False
+    if recovering and _unknown_recovery_spent(calls, previous.get("round_id")):
+        return _ended("unknown_recovery_exhausted")
     note_interval = max(1.0, min(float(NETWORK_WAIT_NOTE_INTERVAL_SEC), get_task_idle_timeout_sec() / 2.0))
     wake_fn = lambda: _owner_signal_pending(
         incoming_messages, drive_root, task_id, owner_msg_seen,
@@ -1256,9 +1255,12 @@ def restorable_provider_failure(failure: dict) -> bool:
     return not failure.get("reply_returned") and ended_provider_failure(failure)
 
 
+def _wholly_unsent(row):
+    """Exposure and fallback skips cover every repair; display selects the final physical failure."""
+    return not row.get("recovery_call_has_unreleased_attempt") and _unsent_call(row)
+
+
 def _unsent_call(row):
-    if row.get("recovery_call_has_unreleased_attempt"):
-        return False  # a released final repair cannot make the whole recovery call a skip
     return (row.get("attempt_custody_state") == "released" or row.get("size_refused_before_dispatch")
             or row.get("provider_not_dispatched"))
 
@@ -1281,7 +1283,7 @@ def fallback_trial_evidence(usage, before_size, first_ref, before_capture, captu
     locally_sized = (usage.get("_last_llm_error_kind") == "context_overflow" and size and size is not before_size
                      and size.get("basis") in {"known_window_prediction", "exact_local_count"})
     released = capture is before_capture or getattr(capture, "state", None) == "released"
-    if released and all(_unsent_call(row) for row in trial):
+    if released and all(_wholly_unsent(row) for row in trial):
         if locally_sized:
             rail = all(row.get("attempt_custody_state") == "released" or row.get("size_refused_before_dispatch") for row in trial)
             return rail, {"size": size}, {}

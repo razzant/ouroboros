@@ -629,8 +629,8 @@ def test_reachable_endpoint_cannot_keep_an_exact_child_generating_after_eof(wire
     assert parent_views(wire_env)[2]["status"] == "failed"
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["exact-child", "mixed-fallback"])
-def test_released_repair_does_not_hide_the_original_sent_call(wire_env, monkeypatch, fallback):
+@pytest.mark.parametrize("case", ["exact-child", "mixed-fallback", "final-redial"])
+def test_released_repair_does_not_hide_the_original_sent_call(wire_env, monkeypatch, case):
     from ouroboros import loop, loop_transport
 
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *a, **kw: {"kind": "upstream_http"})
@@ -641,7 +641,10 @@ def test_released_repair_does_not_hide_the_original_sent_call(wire_env, monkeypa
         error.status_code = 400
         return error
 
-    if fallback:
+    if case == "final-redial":
+        monkeypatch.setattr(loop_transport, "_episode_remaining_window", lambda *a: (5.0, False))
+        first = []
+    elif case == "mixed-fallback":
         saved_settings(monkeypatch, wire_env, OUROBOROS_MODEL_FALLBACKS="vendor/spare")
         monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
         refusal = RuntimeError("primary refusal")
@@ -650,13 +653,36 @@ def test_released_repair_does_not_hide_the_original_sent_call(wire_env, monkeypa
     else:
         first = [rejected(), refused_connect()]
     llm = WireLLM(Wire(*OUTPUT["content"]), *first, rejected(), refused_connect(), ok_wire())
-    _text, usage, trace, notes = child_loop(wire_env, llm, exact=not fallback,
+    _text, usage, trace, notes = child_loop(wire_env, llm, exact=case != "mixed-fallback",
         prefix=[{"role": "system", "content": "Stable prefix"}])
-    assert [len(row["ledger_attempt_ids"]) for row in usage["llm_call_refs"]] == [1, 1 if fallback else 2, 2]
+    assert [len(row["ledger_attempt_ids"]) for row in usage["llm_call_refs"]] == [1, *([len(first)] if first else []), 2]
     assert ["session_id" in post["extra_body"] for post in llm.sent[-2:]] == [True, False]
-    if fallback:
+    if case == "mixed-fallback":
         assert llm.sent[-1]["model"] == "vendor/spare"
         assert not any("vendor/spare was not sent" in note for note in notes)
+    if case == "final-redial":
+        assert events(child_drive(wire_env), "network_wait")[-1]["detail"] == "deadline_after_final_redial"
+    assert usage["terminal_provider_cause"] == "provider_outcome_unknown"
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == attempts(wire_env)[0]["attempt_id"]
+    assert not any("redialing automatically" in note for note in notes)
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
+
+
+def test_dispatch_window_closes_after_probe_without_buying_a_deadline_recap(wire_env, monkeypatch):
+    from ouroboros import loop_transport
+
+    def reachable(*a, **kw):
+        # The reserved part of the window remains available for an ordinary summary.
+        monkeypatch.setattr(call_mod, "owner_deadline_exhausted", lambda **kw: kw["reserve_sec"] > 0)
+        return {"kind": "upstream_http"}
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", reachable)
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *a: False)
+    llm = WireLLM(Wire(*OUTPUT["content"]), ok_wire("unwanted recap"))
+    _text, usage, trace, _ = child_loop(wire_env, llm)
+    assert len(llm.sent) == 1
+    assert events(child_drive(wire_env), "network_wait")[-1]["detail"] == "deadline_refused_dispatch"
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == attempts(wire_env)[0]["attempt_id"]
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
 
 
