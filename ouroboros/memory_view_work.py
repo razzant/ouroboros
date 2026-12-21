@@ -243,10 +243,13 @@ def row_reader(room_id=None):
 def gist_address(gist, rooms):
     """A telling's address as a block shows it: bare when one of ``rooms`` holds it (or no room was recorded with
     it), else with the reader of the room the capture read it in."""
-    room = gist.get("room_id")
-    if room is None or str(room) in {str(item) for item in rooms}:
-        return gist["address"]
-    return f"memory_read(room_id='{room}', rows=true, from='{gist['address']}', to='{gist['address']}')"
+    room, address = gist.get("room_id"), gist["address"]
+    named = gist.get("reader", address)
+    if named == "":
+        return f"{address}; {NOT_HELD}"
+    if room is None or (named == address and str(room) in {str(item) for item in rooms}):
+        return address
+    return f"memory_read(room_id='{room}', rows=true, from='{named}', to='{named}')"
 
 
 def speech_facts(row, author):
@@ -323,7 +326,7 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
                     form = "address"
                 elif form == "delivered_again":
                     earlier = word["again"]
-                    out = [f"[{address}] Same program row as {earlier}; read by address."]
+                    out = lines if word.get("again_reader") == "" else [f"[{address}] Same program row as {earlier}; read by address."]
                 elif form == "address":
                     out = [f"[{address}] Program message ({word['chars']} chars); read by address."]
                 else:
@@ -338,7 +341,7 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
     return system, "\n".join((PROGRAM_HISTORY_HEAD, *data.values())) if data else ""
 
 
-def gists(by_room, format_address, *other_sources):
+def gists(by_room, format_address, *other_sources, readers=None):
     """A terminal's own gist, keyed by its work, across the rows this capture already read; and apart from them the
     proofs ``bind`` marks ``established`` by: ``("told", work)``, the attempt whose finish its newest gist row records
     (``finish_attempt``); ``("written", work, attempt)``, the position of that attempt's own terminal row whose
@@ -346,18 +349,22 @@ def gists(by_room, format_address, *other_sources):
     from ouroboros.memory_view import TERMINAL_SUMMARY_KINDS
 
     found, proofs = {}, {}
-    for room, entries in (pair for source in (by_room, *other_sources) for pair in source.items()):
-        for address, meta, pos in entries:
-            task, attempt = str(meta.get("task_id") or ""), meta.get("finish_attempt")
-            if not (task and meta.get("wake_summary")):
-                continue
-            if (meta.get("wake_summary_own") is True and type(attempt) is int and meta.get("type") == "task_summary"
-                    and meta.get("summary_kind") in TERMINAL_SUMMARY_KINDS):
-                proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
-            if pos >= found.get(task, {}).get("pos", -1):
-                found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
-                               "room_id": room, "address": format_address(address), "pos": pos}
-                proofs["told", task] = attempt
+    for source in (by_room, *other_sources):
+        for room, entries in source.items():
+            name = readers.of(room) if readers is not None and source is by_room else None
+            for entry in entries:
+                address, meta, pos = entry
+                task, attempt = str(meta.get("task_id") or ""), meta.get("finish_attempt")
+                if not (task and meta.get("wake_summary")):
+                    continue
+                if (meta.get("wake_summary_own") is True and type(attempt) is int and meta.get("type") == "task_summary"
+                        and meta.get("summary_kind") in TERMINAL_SUMMARY_KINDS):
+                    proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
+                if pos >= found.get(task, {}).get("pos", -1):
+                    found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
+                                   "room_id": room, "address": format_address(address), "pos": pos,
+                                   **(reader_field(entry, name) if name is not None else {})}
+                    proofs["told", task] = attempt
     return found, proofs
 
 
@@ -449,8 +456,9 @@ def work_line(rows):
     end = last["address"]
     # A time-sorted room can reverse display endpoints even without a rank override.
     if all(type(row.get("pos")) is int for row in rows):
-        (_, first), (_, end) = stored_row_extents(rows)
-    return (f"[{row_range(first, end)}; work {last.get('task_id') or 'relay'}] "
+        (_, first), (_, end) = stored_row_extents(rows, gap=True)
+    where = row_range(first, end) if first else "this room's read holds none of these replies, so no address reads them here"
+    return (f"[{where}; work {last.get('task_id') or 'relay'}] "
             f"«{last['gist']['summary']}»; {len(rows)} replies, {sum(r['chars'] for r in rows)} chars")
 
 

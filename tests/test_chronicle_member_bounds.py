@@ -847,9 +847,13 @@ def test_a_later_project_binding_does_not_substitute_a_saved_opening(tmp_path, m
     assert journal.log_path.read_bytes() == before
 
 
-@pytest.mark.parametrize(('selector', 'ingress'), [('tasks', 'native'), ('conversation', 'native'),
-                                                ('conversation', 'stamped-telegram-reply')])
-def test_retained_project_input_keeps_the_provable_first_stream_copy(tmp_path, monkeypatch, selector, ingress):
+@pytest.mark.parametrize(('selector', 'ingress', 'legacy'), [
+    ('tasks', 'native', True), ('conversation', 'native', True),
+    ('conversation', 'stamped-telegram-reply', True), ('conversation', 'stamped-telegram-reply', False),
+    ('range', 'stamped-telegram-reply', True), ('range', 'work-notice', True),
+    ('page-range', 'work-notice', True),
+])
+def test_retained_project_input_keeps_the_provable_first_stream_copy(tmp_path, monkeypatch, selector, ingress, legacy):
     from ouroboros import room_appearances
     from ouroboros.owner_relay import owner_row_source
     from ouroboros.projects_registry import bind_task_to_project, create_project
@@ -866,43 +870,85 @@ def test_retained_project_input_keeps_the_provable_first_stream_copy(tmp_path, m
         ref, text = owner_row_source(owner)
         bind_task_to_project(tmp_path, _WORK, project['id'], origin={'ref': ref, 'text': text, 'snapshot': {'projectable': True}})
     else:
-        owner = _row(2, 'Exact Telegram Reply.', chat_id=777, direction='in', source='skill:telegram',
-                     client_message_id='tg:888:777:42', transport={
-                         'kind': 'telegram', 'conversation_id': '777', 'bot_id': '888', 'owner_message_id': 42,
-                     }, reply_to={'address': _address(start), 'chat_id': chat, 'task_id': _WORK,
-                                  'target_home': 'work', 'telegram_room_chat_id': chat})
+        if ingress == 'work-notice':
+            from ouroboros.task_results import write_task_result
+
+            write_task_result(tmp_path, _WORK, 'running', chat_id=chat, title='Project work')
+            owner = _row(2, 'The Project work sent a notice to Main.', chat_id=1, direction='out',
+                         type='main_notice', task_id=_WORK)
+        else:
+            owner = _row(2, 'Exact Telegram Reply.', chat_id=777, direction='in', source='skill:telegram',
+                         client_message_id='tg:888:777:42', transport={
+                             'kind': 'telegram', 'conversation_id': '777', 'bot_id': '888', 'owner_message_id': 42,
+                         }, reply_to={'address': _address(start), 'chat_id': chat, 'task_id': _WORK,
+                                      'target_home': 'work', 'telegram_room_chat_id': chat})
         append = dialogue_store.append
 
         def append_with_ingress(root, stream, row, **kw):
             if stream == 'chat' and row == owner:
                 appearances, shown = room_appearances.write_facts(root, row)
-                assert f'room:{chat}' in appearances and shown == [chat]
+                assert f'room:{chat}' in appearances and chat in shown
                 kw.update(appearances=appearances, shown_in=shown)
             return append(root, stream, row, **kw)
 
         with monkeypatch.context() as accepted:
             accepted.setattr(dialogue_store, 'append', append_with_ingress)
-            journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, owner, [middle, dict(owner)])
+            if selector.endswith('range'):
+                from ouroboros import dialogue_import
+
+                import_keys = dialogue_import.import_keys
+                accepted.setattr(dialogue_import, 'import_keys', lambda root, lines: (
+                    None if any(line.row == owner for line in lines) else import_keys(root, lines)))
+            fresh = [dict(owner), middle] if selector.endswith('range') else [middle, dict(owner)]
+            journal = resume_import_behind_live_rows(tmp_path, monkeypatch, start, owner, fresh)
     dialogue_store.append(tmp_path, 'chat', end)
-    if ingress != 'native':
+    if ingress != 'native' and not selector.endswith('range'):
         room_appearances.run(tmp_path, lambda: False)
     gaps = set()
-    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room, gaps=gaps)] == [0, 3, 1, 2, 4]
-    assert not gaps
+    visible = [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room, gaps=gaps)]
     writer = _context(tmp_path, room=room)
-    _follow(writer, room, _address(start), _address(start))
-    _follow(writer, room, _address(middle), _address(end))
-    covers = {'task_ids': [_WORK]} if selector == 'tasks' else {'to': _address(end), 'conversation': True}
-    with monkeypatch.context() as retained:
-        retained.setattr(memory_coverage, 'copy_hints', lambda *_args, **_kwargs: {})
-        node = _write(writer, 'page', room_id=room, covers=covers)['node_id']
+    if selector.endswith('range'):
+        # The room rule names the Project for either copy. Only the live copy has been indexed at publication.
+        assert visible == [0, 1, 2, 4] and room_appearances.APPEARANCES_DERIVING in gaps, (visible, gaps)
+        _follow(writer, room, _address(start), _address(end), pending_appearances=True)
+        bounds = {'from': _address(start), 'to': _address(end)}
+        with monkeypatch.context() as retained:
+            if selector == 'page-range':
+                retained.setattr(memory_coverage, 'copy_hints', lambda *_args, **_kwargs: {})
+                node = _write(writer, 'page', room_id=room, covers=bounds)['node_id']
+                assert chat_chain.source_row_id(owner) in journal.get(node)['covers']['rows']
+            else:
+                _omit_new_copy_pins(retained)
+                node = _write(writer, 'telling', over=[{'room_id': room, **bounds}])['node_id']
+                assert journal.get(node)['over']['rooms'][room] == [chat_chain.source_row_id(row)
+                                                                   for row in (start, owner, middle, end)]
+        room_appearances.run(tmp_path, lambda: False)
+        assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == [0, 3, 1, 2, 4]
+    else:
+        assert visible == [0, 3, 1, 2, 4] and not gaps
+        _follow(writer, room, _address(start), _address(start))
+        _follow(writer, room, _address(middle), _address(end))
+        covers = {'task_ids': [_WORK]} if selector == 'tasks' else {'to': _address(end), 'conversation': True}
+        with monkeypatch.context() as retained:
+            if legacy:
+                retained.setattr(memory_coverage, 'copy_hints', lambda *_args, **_kwargs: {})
+            node = _write(writer, 'page', room_id=room, covers=covers)['node_id']
+        pins = journal.get(node)['covers'].get('copies', {})
+        assert pins.get(chat_chain.source_row_id(owner)) == (None if legacy else 2)
     before = journal.log_path.read_bytes()
     reader = _context(tmp_path, task='reader03', room=room)
     listing = _memory_read(reader, node_id=node, members=True)
     opened, read = _follow_all(reader, listing, room)
-    assert Counter(opened) == Counter(map(_address, (start, middle, owner, end))), listing
-    assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == {0, 1, 2, 4}, listing
-    assert '4 recorded, 4 found, 0 missing' in listing and journal.log_path.read_bytes() == before
+    # These old pages have no ordered telling anchors or saved pin for the disputed interior occurrence.
+    missing = (legacy and ingress == 'stamped-telegram-reply' and selector == 'conversation') or selector == 'page-range'
+    expected = (start, middle, end) if missing else (start, middle, owner, end)
+    expected_positions = {0, 1, 2, 4}
+    if missing:
+        expected_positions.remove(1 if ingress == 'work-notice' else 2)
+    assert Counter(opened) == Counter(map(_address, expected)), listing
+    assert {pos for pos in range(5) if memory_reading.inside(read, pos)} == expected_positions, listing
+    assert ('4 recorded, 3 found, 1 missing' if missing else '4 recorded, 4 found, 0 missing') in listing, listing
+    assert journal.log_path.read_bytes() == before
 
 
 def test_a_retained_task_telling_can_fall_back_to_rows_below_the_frontier(copied_room, tmp_path, monkeypatch):

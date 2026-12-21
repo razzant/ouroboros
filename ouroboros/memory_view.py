@@ -923,8 +923,8 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     for source in (by_room, quiet):
         warm_lineage(lineage, ((meta, pos) for entries in source.values() for _address, meta, pos in entries))
     from ouroboros.memory_view_work import Readers, bind, gists
-    summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed)
     readers = Readers(store, root, by_room, sealed, ordered_seals, gaps)  # how every bound and newest row here reads back
+    summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed, readers=readers)
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps,
                           summaries=summaries, readers=readers) if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None

@@ -123,10 +123,13 @@ def _composition_source(source, room_id=None, *, citation=False):
     else:
         result["read_gap"] = "No exact source reader in this captured metadata; current room/catalogue is navigation only."
     if source.get("again"):  # a repeat line names its earlier copy, not this row's words
-        result["earlier"] = ({"read": {"tool": "memory_read", "arguments": {"room_id": source["again_room"], "rows": True,
+        if source.get("again_reader") == "":
+            result["earlier"] = {"read_gap": _UNHELD}
+        elif source.get("again_room"):
+            result["earlier"] = {"read": {"tool": "memory_read", "arguments": {"room_id": source["again_room"], "rows": True,
                                                                             "from": source["again"], "to": source["again"]}}}
-                             if source.get("again_room") else
-                             {"read_gap": "Snapshot predates the earlier copy's room; the rendered line names it."})
+        else:
+            result["earlier"] = {"read_gap": "Snapshot predates the earlier copy's room; the rendered line names it."}
     if result.get("running_tasks") is not None:
         result["running_work"] = [{"task_id": task, "navigation": {"tool": "get_task_result", "arguments": {"task_id": task}}}
                                   for task in result["running_tasks"]]
@@ -134,7 +137,7 @@ def _composition_source(source, room_id=None, *, citation=False):
             result["running_basis"] = "The work and its retries as they are now, not a source captured with this view."
     if source.get("gist"):
         result["gist_source"] = _composition_source({key: source["gist"][key] for key in
-            ("room_id", "address", "ts") if key in source["gist"]})
+            ("room_id", "address", "ts", "pos", "reader") if key in source["gist"]})
     if "sources" in source:
         result["cited_sources"] = [_composition_source(s, citation=True) for s in source.get("sources") or ()]
     for key in ("words", "notes", "tasks"):

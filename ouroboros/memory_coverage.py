@@ -385,9 +385,8 @@ def contested_pins(kept: Iterable[RowEntry], filed: Mapping[Any, Any]) -> set[st
 
 
 def copy_admission_may_vary(room: str, entry: RowEntry, projects: ProjectChats) -> bool:
-    """Byte-identical rows need not have been readable together. A bridge from a reserved chat into Main
-    needs its own indexed appearance; a foreign owner source in a Project can be added by an opening binding.
-    The bundled Telegram Reply's fixed-room stamp is independent of a Project's choice of opening."""
+    """Byte-identical rows need not have been readable together. Bridges, work speech in another room and owner
+    Replies can need one appearance per copy, even at a fixed destination. Bound openings can change after writing."""
     address, row, _pos = entry
     chat = int(address["chat_id"])
     if room == str(chat):
@@ -397,14 +396,14 @@ def copy_admission_may_vary(room: str, entry: RowEntry, projects: ProjectChats) 
             return False
         reserved = projects() if callable(projects) else projects
         return reserved is None or chat in reserved
-    from ouroboros.chat_references import telegram_chat_row
     from ouroboros.owner_relay import source_words
-    from ouroboros.room_membership import binding_origin_allowed, stamped_telegram_target
+    from ouroboros.presence_owner_contact import private_main_row
+    from ouroboros.project_dialogue import WORK_SPEECH_ELSEWHERE_TYPES
+    from ouroboros.room_membership import binding_origin_allowed
 
+    if row.get("type") in WORK_SPEECH_ELSEWHERE_TYPES or private_main_row(row):
+        return True
     if not binding_origin_allowed(chat, row):
-        return False
-    if (row.get("direction") == "in" and (target := stamped_telegram_target(row.get("reply_to"))) and str(target) == room
-            and telegram_chat_row(row.get("source"), chat, row.get("client_message_id"))):
         return False
     return (bool(row.get("source_keys")) if "text_chars" in row and "text" not in row else source_words(row) is not None)
 

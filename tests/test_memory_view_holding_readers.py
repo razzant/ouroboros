@@ -205,11 +205,111 @@ def test_f6g_gist_keeps_a_pending_reply_without_inventing_a_reader(tmp_path, ind
         assert word['reader'] == '' and _unavailable(source, address), source
         assert address not in line and word['gist']['address'] in line, line
         assert 'memory_read(' not in description and "no reader in room '1' holds these rows" in description, description
+    for full_or_address in (mv.FULL_VIEW, mv.FloorLevel((('F7', (group['key'],)),))):
+        rendered = mv.render_room(snap, full_or_address)
+        row_line = next(s for s in rendered.splitlines() if address in s)
+        assert ("this room's read does not hold this copy" in row_line) is (not indexed), row_line
+
+
+@pytest.mark.parametrize('indexed', [False, True], ids=['pending', 'held'])
+def test_other_conversation_repeat_reads_its_earlier_occurrence(tmp_path, indexed):
+    from ouroboros.memory_form_facts import memory_composition
+
+    first = shared.msg('2026-11-29T00:01:00Z', 'Repeated bridge reply.', task_id='speaker01', **_bridged(tmp_path))
+    replay = {**first, 'ts': '2026-11-29T00:02:00Z'}
+    ds.append(tmp_path, 'chat', first, appearances=['room:1'] if indexed else None)
+    ds.append(tmp_path, 'chat', replay, appearances=['room:1'])
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
+    group, room = next((g, r) for g in snap.conversations for r in g['rooms'] if r['room_id'] == '1')
+    snap = replace(snap, story=[], room=None, conversations=[{**group, 'rooms': [room]}])
+    # Bridge answers are outbound and don't select the 'same words' ingress branch. Exercise the repeat renderer's
+    # earlier-entry contract here; the separate conversational resend test exercises selection of this branch.
+    from ouroboros import memory_inventory, memory_view_conversations
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_view_work import Readers
+
+    by_room = memory_inventory.open_rows_by_room(tmp_path, gaps=(gaps := {}))
+    one, other = [entry for entry in by_room['1'] if entry[1].get('task_id') == 'speaker01']
+    assert one[2] != other[2]
+    source = {'room_id': '1', 'words': []}
+    readers = Readers(ChronicleStore(tmp_path), tmp_path, by_room, gaps=gaps)
+    memory_view_conversations._write_lines([(source, other, {'kind': 'ouroboros', 'label': 'test', 'rank': 1},
+                                            (one, None))], [], {}, tmp_path, readers)
+    [word] = source['words']
+    room['words'] = [word]
+    line = next(s for s in mv.render_room(snap, mv.FULL_VIEW).splitlines() if 'delivered again:' in s)
+    parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
+    [earlier] = [s['earlier'] for p in parts if p['kind'] == 'conversation_row'
+                 for s in p['sources'] if s.get('pos') == other[2] and s.get('again')]
+    assert chat_chain.format_address(one[0]) in line
+    if indexed:
+        assert _positions(tmp_path, earlier['read']) == [one[2]], line
+        _, args = _read_unit(tmp_path, line)
+        assert _read_positions(tmp_path, args['from'], args['to']) == [one[2]], line
+    else:
+        assert "this room's read does not hold this copy" in line and 'memory_read(' not in line, line
+        assert 'read_gap' in earlier and 'read' not in earlier, earlier
+
+
+def test_other_conversation_terminal_gist_reads_its_captured_copy(tmp_path):
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_form_facts import memory_composition
+    from tests._dialogue import import_all
+
+    first = shared.msg('2026-11-29T00:01:00Z', 'Start in Main.')
+    finish = shared.msg('2026-11-29T00:02:00Z', 'Finished.', direction='system', type='task_summary',
+                        task_id='speaker01', status='completed', summary_kind='terminal_root_projection',
+                        wake_summary_own=True, wake_summary='A finished exchange.')
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_ONE, first, finish)
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_TWO, finish)
+    import_all(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()['kind'] == 'activation'
+    earlier, later = [pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, '1')
+                      if address['row_sha256'] == chat_chain.source_row_id(finish)]
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
+    group, room = next((g, r) for g in snap.conversations for r in g['rooms'] if r['room_id'] == '1')
+    snap = replace(snap, story=[], room=None, conversations=[{**group, 'rooms': [room]}])
+    level = mv.FloorLevel((('F6g', (group['key'],)),))
+    line = next(s for s in mv.render_room(snap, level).splitlines() if '«A finished exchange.»' in s)
+    parts = memory_composition(snap, level)['blocks']['room']['parts']
+    [source] = [s['gist_source'] for p in parts if p['kind'] == 'conversation_gist'
+                for s in p['sources'] if 'gist_source' in s]
+    address = chat_chain.format_address(chat_chain.row_address(finish))
+    copy = f"copy:{later}#{chat_chain.source_row_id(finish)}"
+    assert _read_positions(tmp_path, address, address) == [earlier]
+    assert copy in line and _positions(tmp_path, source['read']) == [later], (line, source)
 
 
 def _main_snapshot(tmp_path):
     return mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
                                   replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+
+
+@pytest.mark.parametrize('indexed', [False, True], ids=['pending', 'held'])
+def test_f2_folded_work_names_a_reply_only_where_the_reader_holds_it(tmp_path, indexed):
+    from ouroboros.memory_form_facts import memory_composition
+
+    reply = shared.msg('2026-11-29T00:01:00Z', 'Folded bridge reply.', task_id='speaker01', **_bridged(tmp_path))
+    ds.append(tmp_path, 'chat', reply, appearances=['room:1'] if indexed else None)
+    ds.append(tmp_path, 'chat', shared.msg('2026-11-29T00:02:00Z', 'Finished.', direction='system',
+              type='task_summary', task_id='speaker01', status='completed', wake_summary='I kept the exchange.',
+              summary_kind='terminal_root_projection', wake_summary_own=True))
+    snap = _main_snapshot(tmp_path)
+    word = next(w for w in snap.room['lane1'] if w.get('text') == 'Folded bridge reply.')
+    level = mv.FloorLevel((('F2', ('work:speaker01:final',)),))
+    line = next(line for line in mv.render_room(snap, level).splitlines() if '«I kept the exchange.»' in line)
+    [description] = [s for _n, s in forms.holding_room(snap, level)['largest'] if s.startswith('work gists,')]
+    parts = memory_composition(snap, level)['blocks']['room']['parts']
+    [source] = [s for p in parts if p['kind'] == 'work' for s in p['sources'] if s.get('address') == word['address']]
+    if indexed:
+        assert word['address'] in line and _positions(tmp_path, source['read']) == [word['pos']], line
+        assert 'Folded bridge reply.' in _read_unit(tmp_path, description)[0], description
+    else:
+        assert word['reader'] == '' and _unavailable(source, word['address']), source
+        assert word['address'] not in line and "holds none of these replies" in line, line
+        assert 'memory_read(' not in description and "no reader in room '1' holds" in description, description
 
 
 def _read_positions(tmp_path, first, last):

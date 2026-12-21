@@ -40,7 +40,7 @@ from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Op
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
-from ouroboros.memory_view_work import Readers, reader_field, stored_row_fields
+from ouroboros.memory_view_work import NOT_HELD, Readers, reader_field, stored_row_fields
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
                                            recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
@@ -114,8 +114,9 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     from ouroboros.memory_sealing import linked_rows
     from ouroboros.memory_view_work import gists
 
-    summaries = gists(by_room, chat_chain.format_address, quiet, sealed)[0] if summaries is None else summaries
-    readers = Readers(store, root, by_room, sealed, ordered_seals) if readers is None else readers
+    readers = Readers(store, root, by_room, sealed, ordered_seals, gaps) if readers is None else readers
+    if summaries is None:
+        summaries = gists(by_room, chat_chain.format_address, quiet, sealed, readers=readers)[0]
     membership = memory_inventory.membership_facts(root)
     running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
     rooms = sorted(set(by_room) | set(notes) | {room for room, kinds in gaps.items() if kinds}
@@ -328,14 +329,21 @@ def _write_lines(shown, event_rooms, texts, root, readers):
         # A wordless reaction leaves its target's words to its own reader (``dialogue_provenance.reaction_note``).
         heading = {**author, "label": author["in_room"]} if "in_room" in author else None
         word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
-        if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
-            where = earlier[1] or item["room_id"]  # the holding room's reader names the copy it shows
-            first = (earlier[1] and readers.of(where)(entry)) or chat_chain.format_address(earlier[0])
-            same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
-            word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
-                        f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")
-        built = {**word, **reader_field(entry, readers.of(item["room_id"])), "id": f"{item['room_id']}:{word['address']}",
+        room_id = item["room_id"]
+        built = {**word, **reader_field(entry, readers.of(room_id)), "id": f"{room_id}:{word['address']}",
                  "rank": author["rank"], "counted": author.get("counted", False)}
+        readers.exact(room_id, (built,), ())
+        if earlier is not None:  # this row's words were not read; name the occurrence whose words stand here
+            target, holder = earlier
+            where = room_id if holder is None else holder
+            identity = chat_chain.format_address((target or entry)[0])
+            first = readers.of(where)(target) if target is not None else ""
+            same = "the same words as" if holder is None else f"the same row as in room {where}:"
+            detail = (f"{first}; memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')"
+                      if first else f"{identity} ({NOT_HELD})")
+            built.update(again=first or identity, again_room=where, line=f"{built['head']} delivered again: {same} {detail}")
+            if not first:
+                built["again_reader"] = ""
         by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
     from ouroboros.unanswered_owner_mail import annotate_unanswered_words
 
@@ -353,19 +361,24 @@ def _once(shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]],
     as one line naming that room and the row's reader (``(address, room)``). Membership, attribution and counts stay;
     only the same row, never equal words of another row (``_repeats``) or similar words."""
     rank = {id(item): n for n, item in enumerate(order)}
-    holder: Dict[str, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
+    holder: Dict[str, Tuple[Tuple[int, int], Dict[str, Any], set[int]]] = {}
     for item, entry, _author, earlier in shown:
         if earlier is None:
             key = (0 if item["room_id"] == str(chat_chain._row_chat_id(entry[1])) else 1, rank.get(id(item), 1 << 30))
-            held = holder.get(entry[0]["row_sha256"])
+            sha = entry[0]["row_sha256"]
+            held = holder.get(sha)
             if held is None or key < held[0]:
-                holder[entry[0]["row_sha256"]] = (key, item)
+                holder[sha] = (key, item, {entry[2]})
+            elif held[1] is item:
+                held[2].add(entry[2])
     marked = []
     for item, entry, author, earlier in shown:
         if earlier is not None:  # a later copy of words this room already holds (``_repeats``)
             earlier = (earlier, None)
-        elif holder[entry[0]["row_sha256"]][1] is not item:
-            earlier = (entry[0], holder[entry[0]["row_sha256"]][1]["room_id"])
+        else:
+            _key, room, positions = holder[entry[0]["row_sha256"]]
+            if room is not item:
+                earlier = (entry if entry[2] in positions else None, room["room_id"])
         marked.append((item, entry, author, earlier))
     return marked
 
@@ -406,27 +419,28 @@ def _room_route(room: str, rows: List[Entry]) -> str:
     return ""
 
 
-def _repeats(rows: List[Entry]) -> Dict[str, Dict[str, Any]]:
-    """``row_sha256 -> the earlier copy's address`` of a room's later deliveries of words it already holds, its rows
+def _repeats(rows: List[Entry]) -> Dict[str, Entry]:
+    """``row_sha256 -> the earlier occurrence`` of a room's later deliveries of words it already holds, its rows
     (sealed and open) in position order, the same non-empty words (``text_sha256``, whitespace aside): a row with no
     recorded speaker repeats the room's earliest copy, a recorded speaker's row only that speaker's own earliest copy
     (never an unrecorded one), and the same connector-facts digest from row_meta. Differing facts keep their own
     row and reader; edited words and wordless rows are none. No similarity, prefix or length."""
-    first: Dict[Tuple[str, str, str], Dict[str, Any]] = {}  # (words, speaker or "" for any, facts) -> earliest copy
-    found: Dict[str, Dict[str, Any]] = {}
+    first: Dict[Tuple[str, str, str], Entry] = {}  # (words, speaker or "" for any, facts) -> earliest copy
+    found: Dict[str, Entry] = {}
     from ouroboros.dialogue_provenance import non_owner_author
 
-    for address, meta, _pos in rows:
+    for entry in rows:
+        address, meta, _pos = entry
         if non_owner_author(meta):  # the neutral receipt's text is not the letter's identity or words
             continue  # repeated appearances of one letter are already covered by _once
         digest = meta.get("text_sha256") if int(meta.get("text_chars") or 0) else ""
         if digest:
             speaker, facts = recorded_speaker(meta), str(meta.get("message_facts_sha256") or "")
             earlier = first.get((digest, speaker, facts))
-            if earlier is not None and earlier["row_sha256"] != address["row_sha256"]:
+            if earlier is not None and earlier[0]["row_sha256"] != address["row_sha256"]:
                 found[address["row_sha256"]] = earlier
-            first.setdefault((digest, "", facts), address)
-            first.setdefault((digest, speaker, facts), address)
+            first.setdefault((digest, "", facts), entry)
+            first.setdefault((digest, speaker, facts), entry)
     return found
 
 
