@@ -59,7 +59,8 @@ from ouroboros.contracts.task_constraint import normalize_task_constraint
 from ouroboros.consciousness_authority import apply_consciousness_authority
 from ouroboros.contracts.task_contract import attach_task_contract
 from ouroboros.outcomes import infra_failed_axes
-from ouroboros import body_candidate, extension_late_result, mcp_task_session, route_choice, subagent_bootstrap, subagent_runtime
+from ouroboros import body_candidate, extension_late_result, mcp_task_session, route_choice, route_rules
+from ouroboros import subagent_bootstrap, subagent_runtime
 from ouroboros.subagents import (
     SubagentDispatch,
     effort_result_fields,
@@ -821,6 +822,8 @@ class OuroborosAgent:
             ctx.begin_acceptance_fence = self._begin_acceptance_fence
             ctx.inspect_acceptance_fence = self._inspect_acceptance_fence
             ctx.end_acceptance_fence = self._end_acceptance_fence
+        if halt := route_rules.decide(ctx, task, task_metadata):  # its routing rules choose the lead before it binds
+            return None, [], {"model_routing_halt": halt}
         # The model a task carries binds its route; a role-named task (a consciousness wake) and a
         # nanny of a following parent carry none and follow that role's current slot (route_choice).
         route_choice.bind_task_route(ctx, task_metadata, presence=bool(task.get("_presence_turn")), admission_author=task.get("admission_author"))
@@ -868,14 +871,16 @@ class OuroborosAgent:
         # A call sends its own Nano base, the selectors and its feature's tools (``live_conversation``): its start is
         # fitted on that set, never on the standing work set an ordinary turn carries.
         nano_base = tuple(turn.feature.get("initial_tools", ())) if turn is not None else None
+        # The fit and loop see the settled lead, not the ordinary carrier from admission.
+        context_task = dict(task, metadata=task_metadata)
         with collector_rests(), measured_sections():  # each section's wall and CPU time rides on the build's context_memory_view receipt
-            route_resolver, effort = context_start_route(ctx, task, saved_start,
-                _initial_effort_for(task, str(task.get("type") or "").lower()),
+            route_resolver, effort = context_start_route(ctx, context_task, saved_start,
+                _initial_effort_for(context_task, str(task.get("type") or "").lower()),
                 resolver=getattr(turn, "resolve_route", None))
             messages, cap_info = build_llm_messages(
                 env=self.env,
                 memory=self.memory,
-                task=task,
+                task=context_task,
                 review_context_builder=lambda: build_review_context(self.env, canonical_root=canonical_drive),
                 ctx=ctx,
                 tool_schemas=initial_tool_schemas(self.tools, context_mode=get_context_mode(),
@@ -1145,7 +1150,7 @@ class OuroborosAgent:
             usage: Dict[str, Any] = {}
             llm_trace: Dict[str, Any] = {"reasoning_notes": [], "tool_calls": []}
             task_type_str = str(task.get("type") or "").lower()
-            initial_effort = _initial_effort_for(task, task_type_str)
+            initial_effort = _initial_effort_for(dict(task, metadata=ctx.task_metadata) if ctx else task, task_type_str)
             # The owner's first phase-6 UI directive: the LEDE must show that THIS
             # bubble / subagent runs on codex (a chip, not a badge). The fact is
             # recorded onto the live task metadata that `_subagent_progress_meta`
@@ -1164,6 +1169,9 @@ class OuroborosAgent:
                 text, usage, llm_trace = _authority_source_terminal(authority_refusal, prepared=ctx is not None)
             elif str(cap_info.get("executor_blocked_reason") or ""):
                 text, usage, llm_trace = _blocked_executor_terminal(cap_info, task)
+            elif routing_halt := cap_info.get("model_routing_halt"):
+                task["_skip_post_task_synthesis"] = True
+                return finished(*route_rules.halt_terminal(routing_halt), llm_trace, None)
             elif realtime_refusal := cap_info.get("realtime_refusal"):
                 text = fixed_source("realtime_restart_required")
                 usage = {"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE, "execution_status": "infra_failed", "reason_code": realtime_refusal,

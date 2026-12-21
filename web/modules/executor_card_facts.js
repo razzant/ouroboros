@@ -6,6 +6,7 @@
 import { META_PART_SEPARATOR, compactModel, coordinatorFacts, displayApiModelTarget, formatCoordinatorProvenance, harnessPresentation,
     joinMetaParts, routeEngine, routeHarness, routeIdentity, selectedModel, selectedRoute, taskAttempt } from './harness_presentation.js';
 import { fmt } from './i18n.js';
+import { routingFact } from './model_routing.js';
 import { UNSTARTED_REASONS } from './task_reason_words.js';
 
 // Durable task detail is allowed to finish a card only at one of the task
@@ -338,10 +339,12 @@ function placedReport(card, chip) {
 }
 
 /** The facts of a card's Coordinator (else Agent model) row: a session child's recorded coordinator (recordedCoordinator,
- *  kept past later chips that carry none) and its provenance, else the card's own agent model (`fallback`). */
+ *  kept past later chips that carry none) and its provenance, else the card's own agent model (`fallback`) with what the
+ *  owner's model rules did for its work, as a live lead's detail says it too (card_model.js). */
 export function cardCoordinator(record, chip, session, fallback = '') {
     const recorded = session ? { ...chip.coordinator, ...record.coordinator } : {};
-    const provenance = session ? formatCoordinatorProvenance(recorded.provenance || chip?.coordinatorProvenance || chip?.snapshot || '') : '';
+    const provenance = session ? formatCoordinatorProvenance(recorded.provenance || chip?.coordinatorProvenance || chip?.snapshot || '')
+        : routingFact(record?.routingResult);
     return { route: recorded.route || fallback, billing: recorded.billing || '', provenance };
 }
 

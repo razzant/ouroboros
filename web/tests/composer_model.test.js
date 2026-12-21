@@ -11,6 +11,7 @@ import test from 'node:test';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { CHAT_NOT_READ, ROOM_SERVER_NOTE, ROOM_SERVER_OWN_NOTE, SERVER_OLDER, sameChoice } from '../modules/composer_model.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
+import { routingOf, takeAsked } from '../modules/model_routing.js';
 import { closeModelSheet } from '../modules/model_sheet.js';
 import { CHAT_ULTRAFAST_FOLLOWS, CHAT_ULTRAFAST_PROFILE_SCOPE, CHAT_ULTRAFAST_SCOPE, confirmChatUltrafast } from '../modules/processing_choice.js';
 import { ElementStub } from './chat_dom_fixture.js';
@@ -1932,5 +1933,172 @@ test('a Project room with a copied tier can claim it on tap, prices other models
     await r.take(`route|${GLM}`);
     await r.controls.pendingSave();
     assert.equal(r.el.querySelector('.chat-capsule-tier').hidden, true, 'capsule clears dropped copied tier immediately from POST reply');
+    r.controls.destroy();
+});
+
+/* --- By my rules (model_routing.js; DESIGN "Model rules") --- */
+// The owner's model rules as the state body names them (`model_routing`): one router skill, two models that may lead,
+// and the revision a choice of them names, so a later save elsewhere refuses it.
+const RULES = (revision = 'r5', extra = {}) => ({
+    revision, routers: [{ id: 'skill:router', title: 'Router', description: '', available: true }], tools: [], tool_models: {},
+    policy: { router: 'skill:router', rules: 'Code goes to GLM.', evaluator: route(KIMI), default: 'glm', reads: ['conversation'],
+        options: [{ id: 'glm', name: 'glm-5.3', ...route(GLM) }, { id: 'kimi', name: 'kimi-k3', ...route(KIMI) }] },
+    policy_needs_confirmation: false, tool_needs_confirmation: [], needs_confirmation: false, ...extra,
+});
+// The endpoint's answer to a choice of the rules: the chat's ordinary choice stays beside them (`fallback`).
+const RULED = (projectId, fallback = { kind: 'main' }) => ({ ok: true, project_id: projectId, model_choice: { kind: 'rules', fallback },
+    previous_model_choice: { kind: 'main' }, choice_token: tokenOf(projectId, 'rules') });
+const profile = (revision) => routingOf({ model_routing: RULES(revision) });
+// A refusal the endpoint throws when it is read, never before (no rejection waits unheard).
+const refusal = (message, code) => ({ then: (_, reject) => reject(Object.assign(new Error(message), { status: 409, body: { code } })) });
+const STALE = 'Confirm the routing profile in Settings before choosing Rules here.';
+// The sheet's one line above its rows.
+const leadOf = (r) => r.outline().find((entry) => entry.startsWith('lead: ')) || '';
+
+test('By my rules is chosen as the sheet showed the rules, for its room or the Main chat alone, and arms the next message', async () => {
+    for (const projectId of ['p7', '']) {
+        const r = room({ projectId });
+        r.controls.syncState(r.state({ model_routing: RULES('r5') }));
+        r.modelAnswer.value = RULED(projectId);
+        await r.open();
+        const offered = r.rows().find((row) => row.key === 'rules');
+        assert.deepEqual([offered.kind, offered.name, offered.facts, offered.selected, offered.pin], ['rules', 'By my rules', '2 models, glm-5.3 by default', false, null]);
+        await r.take('rules');
+        await r.controls.pendingSave();
+        // The revision the sheet showed rides with the choice: rules saved since in another window refuse it.
+        assert.deepEqual(r.modelPosts(), [{ kind: 'rules', routing_revision: 'r5', ...(projectId ? { project_id: projectId } : MAIN_CHAT) }]);
+        assert.deepEqual([r.name(), r.value(), r.el.dataset.attention], ['Model', 'By my rules', 'false']);
+        assert.deepEqual(r.newWork.armed(), { token: tokenOf(projectId, 'rules'), model: '', rules: true, changed: false });
+        assert.equal(r.controls.model.shownRoute(), null, 'no model stands for an original before the rules choose one');
+        await r.open();
+        await r.take('rules');
+        assert.equal(r.modelPosts().length, 1, 'chosen already, the row changes nothing');
+        r.controls.destroy();
+    }
+});
+
+test('rules saved elsewhere since the sheet showed them refuse the choice: the room keeps its model and is told, nothing is resent', async () => {
+    const r = room({ choice: { kind: 'model', ...route(GLM) } });
+    r.controls.syncState(r.state({ model_routing: RULES('r5'), projects: [{ id: 'p7', chat_id: 7, cognition: COGNITION,
+        model_choice: { kind: 'model', ...route(GLM) }, processing_choice: '' }] }));
+    r.modelAnswer.value = refusal(STALE, 'settings_changed_elsewhere');
+    await r.open();
+    await r.take('rules');
+    assert.equal(await r.controls.pendingSave(), false);
+    assert.deepEqual(r.modelPosts(), [{ kind: 'rules', routing_revision: 'r5', project_id: 'p7' }]);
+    assert.deepEqual([r.name(), r.value(), r.newWork.armed()], ['OpenRouter', 'glm-5.3', null]);
+    assert.deepEqual(r.toasts.at(-1), [STALE, 'error']);
+    assert.equal(r.refreshes.at(-1), true, 'the rules as they are now are read again');
+    r.controls.destroy();
+});
+
+test('Save and use hands the confirmed profile to its suspended composer and arms one message before any new state read', async () => {
+    const r = room({ projectId: '' });
+    r.controls.syncState(r.state({ model_routing: { ...RULES('r1'), policy: null } }));
+    await r.open();
+    assert.deepEqual(r.rows().find((row) => row.key === 'rules')?.facts, 'Not set up yet');
+    await r.take('rules');
+    assert.deepEqual([r.settingsOpened, r.modelPosts(), r.sheet()], [['models/rules'], [], null]);
+    const asked = takeAsked();
+    assert.deepEqual([asked.main, typeof asked.choose], [true, 'function']);
+    // The page saved the rules and names the revision of its own answer, never an older one this composer read.
+    r.modelAnswer.value = RULED('');
+    assert.equal(await asked.choose(profile('r2')), true);
+    assert.deepEqual(r.modelPosts(), [{ kind: 'rules', routing_revision: 'r2', scope: 'main_chat' }]);
+    const token = tokenOf('', 'rules');
+    const armed = { token, model: '', rules: true, changed: false };
+    assert.deepEqual([r.value(), r.controls.model.shownRoute(), r.newWork.armed()], ['By my rules', null, armed]);
+    const next = r.state({ model_routing: RULES('r2'), main_chat: { model_choice: RULED('').model_choice } });
+    r.controls.syncState(next);
+    assert.deepEqual(r.newWork.armed(), armed, 'readback keeps the pick; it does not mint it');
+    const other = room({ projectId: '' });
+    other.controls.syncState(next);
+    assert.deepEqual([other.value(), other.newWork.armed()], ['By my rules', null], 'another window can read the choice, not the intent');
+    r.newWork.sent('one', token);
+    r.newWork.settled('one', true);
+    r.controls.syncState(next);
+    assert.equal(r.newWork.armed(), null, 'the following message is ordinary');
+    assert.equal(takeAsked(), undefined, 'the request is given up once');
+    other.controls.destroy();
+    r.controls.destroy();
+});
+
+test('Save and use after Remove needs a room receipt: a lost answer or a passive read cannot arm the sticky Rules choice', async () => {
+    const fallback = { kind: 'model', ...route(GLM) };
+    const confirmed = RULED('', fallback);
+    const r = room({ projectId: '', choice: confirmed.model_choice });
+    const removed = r.state({ model_routing: RULES('r9', { policy: null }), media_recipients: { [`${GLM}|0`]: 'witness' } });
+    r.controls.syncState(removed);
+    assert.equal(r.controls.model.shownRoute(), null, 'the visible fallback is not a recipient for an original');
+    await r.open();
+    await r.take('rules');
+    const asked = takeAsked();
+    r.modelAnswer.value = { then: (_, reject) => reject(new TypeError('Failed to fetch')) };
+    assert.equal(await asked.choose(profile('r10')), false, 'even the already persisted Rules kind proves no new pick');
+    const wouldSend = { kind: 'rules', routing_revision: 'r10', scope: 'main_chat' };
+    assert.deepEqual(r.modelPosts(), [wouldSend], 'no blind replay');
+    assert.deepEqual([r.value(), r.newWork.armed()], ['glm-5.3', null]);
+    r.controls.syncState(r.state({ model_routing: RULES('r10') }));
+    assert.deepEqual([r.value(), r.newWork.armed()], ['By my rules', null], 'readback updates the chip without arming');
+    r.modelAnswer.value = confirmed;
+    assert.equal(await asked.choose(profile('r10')), true, 'an explicit second press receives its own acknowledgement');
+    assert.deepEqual(r.modelPosts(), [wouldSend, wouldSend]);
+    assert.deepEqual(r.newWork.armed(), { token: tokenOf('', 'rules'), model: '', rules: true, changed: false });
+    r.controls.destroy();
+});
+
+test('saved rules have their Edit, which opens the page to change them and chooses nothing', async () => {
+    const r = room();
+    r.controls.syncState(r.state({ model_routing: RULES('r5') }));
+    await r.open();
+    const edit = r.list().querySelectorAll('.chat-model-edit')[0];
+    const rulesRow = r.list().querySelectorAll('.chat-model-row').find((node) => node.dataset.row === 'rules');
+    await r.fire(r.list(), 'click', { stopPropagation() {}, target: { closest: (selector) => (selector === '.chat-model-row' ? rulesRow
+        : selector === '.chat-model-edit' ? edit : null) } });
+    assert.deepEqual([r.settingsOpened, r.modelPosts(), takeAsked()], [['models/rules'], [], null]);
+    r.controls.destroy();
+});
+
+test('a server without rules offers none; a chat on rules that were removed shows the model it starts on', async () => {
+    const older = room();
+    await older.open();
+    assert.equal(older.rows().some((row) => row.key === 'rules'), false, 'a body without model_routing: no rules');
+    older.controls.destroy();
+    const r = room({ choice: { kind: 'rules', fallback: { kind: 'model', ...route(GLM) } } });
+    r.controls.syncState(r.state({ model_routing: { ...RULES('r9'), policy: null } }));
+    assert.deepEqual([r.name(), r.value(), r.el.dataset.attention], ['OpenRouter', 'glm-5.3', 'false']);
+    await r.open();
+    const row = r.rows().find((entry) => entry.key === 'rules');
+    assert.deepEqual([row.selected, row.facts], [false, 'Not set up yet']);
+    assert.match(leadOf(r), /No rules are saved, so new tasks here start on glm-5\.3\./);
+    assert.match(leadOf(r), /pick a model by name in the chat/);
+    r.controls.destroy();
+});
+
+test('rules that wait for the owner\'s answer say so on the closed capsule, in amber, and their row opens the page', async () => {
+    const r = room({ choice: { kind: 'rules', fallback: { kind: 'main' } } });
+    r.controls.syncState(r.state({ model_routing: RULES('r5', { policy_needs_confirmation: true, needs_confirmation: true }) }));
+    assert.deepEqual([r.value(), r.el.dataset.attention], ['By my rules', 'true']);
+    assert.equal(r.modelHead.getAttribute('aria-label'), 'Model for new work here: by your rules. Needs your confirmation.');
+    await r.open();
+    assert.match(leadOf(r), /wait for your confirmation of what they send\. Until then, new tasks here do not start\. Select “By my rules” to review\./);
+    assert.doesNotMatch(leadOf(r), /choose which model leads/, 'no task is promised to start meanwhile');
+    await r.take('rules');
+    assert.deepEqual([r.settingsOpened, r.modelPosts(), takeAsked()], [['models/rules'], [], null]);
+    r.controls.destroy();
+});
+
+test('rules that cannot be read stay the chat\'s choice, in amber: no task starts on them, and no other model is shown for one', async () => {
+    const r = room({ projectId: '', choice: { kind: 'rules', fallback: { kind: 'model', ...route(GLM) } } });
+    r.controls.syncState(r.state({ model_routing: { ...RULES('r5'), policy: null, policy_needs_confirmation: true, needs_confirmation: true } }));
+    assert.deepEqual([r.name(), r.value(), r.el.dataset.attention], ['Model', 'By my rules', 'true']);
+    assert.equal(r.modelHead.getAttribute('aria-label'), 'Model for new work here: by your rules. Cannot be read.');
+    assert.equal(r.controls.model.shownRoute(), null, 'the chat\'s model from before is not what its next task starts on');
+    await r.open();
+    const row = r.rows().find((entry) => entry.key === 'rules');
+    assert.deepEqual([row.selected, row.facts, r.list().querySelectorAll('.chat-model-edit').length], [true, 'Cannot be read', 0]);
+    assert.match(leadOf(r), /the saved ones cannot be read, so new tasks here do not start\. Select “By my rules” to review\./);
+    await r.take('rules');
+    assert.deepEqual([r.settingsOpened, r.modelPosts(), takeAsked()], [['models/rules'], [], null]);
     r.controls.destroy();
 });

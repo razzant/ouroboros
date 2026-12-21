@@ -37,6 +37,7 @@ import { controlIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { writeTextInPlace } from './selection_lifecycle.js';
 import { modalNotice, showToast } from './toast.js';
+import { routingFact, rulesUnapplied } from './model_routing.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { cardFaceSourcePrefix, describeRoute, normalizeRoute, routeKey, routeSource, sameRoute, shortName, shortSourceLabel } from './chat_model_routes.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
@@ -59,11 +60,12 @@ const BASIS_WORDS = Object.freeze({
     place: ['model.basis.place', 'its place\'s model'],
     circle: ['model.basis.circle', 'its circle\'s model'],
     presence: ['model.basis.presence', 'started on Light'],
+    rules: ['model.basis.rules', 'by your rules'],
 });
-// The bases a card's face names: a model somebody chose for this work. An inherited one (Main, its room, place or
-// circle, a role it follows, Presence's Light) is the routine case, so its words stay in the sheet, the fact's
-// accessible name and Details.
-const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind']);
+// The bases a card's face names: a model somebody, or the owner's model rules, chose for this work. An inherited one
+// (Main, its room, place or circle, a role it follows, Presence's Light) is the routine case, so its words stay in
+// the sheet, the fact's accessible name and Details.
+const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind', 'rules']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
 // already names are said in its words (model_wait.js), an API key's own refusal in its card's title. No card waits for
 // a server engine this computer may not send to yet, nor for a model that declined the request under its content
@@ -95,7 +97,7 @@ const REFUSAL_WORDS = Object.freeze({
 // How many recent models the sheet offers under Main and the pinned ones.
 const RECENT_ROWS = 3;
 // These admitted leads use Auto. A wait-card move is not such a lead, even though it says `owner`.
-const EXPLICIT_LEADS = new Set(['room', 'owner', 'owner_words', 'owner_press', 'place', 'circle']);
+const EXPLICIT_LEADS = new Set(['room', 'owner', 'owner_words', 'owner_press', 'place', 'circle', 'rules']);
 let serial = 0;
 let openPopover = null;  // one sheet in the window: opening another closes it
 
@@ -149,15 +151,16 @@ export function basisWords(basis) {
 
 /**
  * One published fact in the words the card and the Main sheet say. `since` is the fact's `since` already in the
- * viewer's clock ('' when it has none). Null for a fact that names no model.
+ * viewer's clock ('' when it has none), `routing` what the owner's model rules did for the work (model_routing.js).
+ * Null for a fact that names no model.
  *   name     what the fact shows: the source and the model, or the amber line of a fallback; `parts` is the same
  *            line as the fact lays it out (what leads, the model, what trails), joined by its real separators
  *   why      why this model, or what a fallback left; '' for a work that follows Main (the sheet's head)
- *   faceWhy  the part of `why` the card's face says: a choice (FACE_BASES) and what a fallback left, never an
- *            inherited basis
+ *   faceWhy  the part of `why` the card's face says: a choice (FACE_BASES), rules that could not choose and what a
+ *            fallback left, never an inherited basis
  *   pending  the route the next step uses when it differs, with when the change lands
  */
-export function leadView(lead, { index = null, since = '', queued = false } = {}) {
+export function leadView(lead, { index = null, since = '', queued = false, routing = null } = {}) {
     const said = describeRoute(index, lead);
     if (!said) return null;
     const basis = String(lead.basis || '');
@@ -201,11 +204,13 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
     const parts = [fallback ? origin : facePrefix, modelWord, fallback && since ? fmt('since {time}', { time: since }) : ''];
     // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`).
     const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis;
+    // The chat's own model opened a work its rules could not choose for; a model picked since is said as that choice.
+    const unruled = rulesUnapplied(routing) && ['main', 'room'].includes(basis) ? tr('model.basis.unruled', 'your model rules were not applied') : '';
     return {
         said, basis, basisKey, fallback, primary, awaitingPrimary, leftMain, leftName, since, parts, cited,
         name: parts.filter(Boolean).join(' · '),
-        why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), left].filter(Boolean).join(' · '),
-        faceWhy: fallback ? left : [FACE_BASES.has(basisKey) ? basisWords(basisKey) : '', left].filter(Boolean).join(' · '),
+        why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), unruled, left].filter(Boolean).join(' · '),
+        faceWhy: fallback ? left : [FACE_BASES.has(basisKey) ? basisWords(basisKey) : unruled, left].filter(Boolean).join(' · '),
         pending: hasPending
             ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: qualifyShort(pendingSaid, pendingCollides, said) }) : '',
         cause: causeWords(lead.cause),
@@ -371,8 +376,8 @@ function nextChoice({ lead, said, main }) {
         explicit: EXPLICIT_LEADS.has(basis) && Boolean(pending || lead.cause !== 'wait_card') };
 }
 
-function cardLeadView(lead, view, index) {
-    return leadView(lead, { index, since: clockTime(view.sinceMs), queued: Boolean(view.queued) });
+function cardLeadView(record, lead, view, index) {
+    return leadView(lead, { index, since: clockTime(view.sinceMs), queued: Boolean(view.queued), routing: record.routingResult });
 }
 
 /**
@@ -390,7 +395,7 @@ export function paintCardModel(record, view, deps = {}) {
     const state = record.cardModel || buildFact(record, { store: modelCatalog, act: taskModel, toast: showToast,
         rerender: renderLiveCardMeta, coarse: isCoarsePointer, stack: isStackLayout,
         place: (popup, anchor) => bindPopoverPosition(popup, { anchor, align: 'start' }), ...deps });
-    const said = cardLeadView(lead, view, state.deps.store.index());
+    const said = cardLeadView(record, lead, view, state.deps.store.index());
     // A repaint of the view a card already holds brings no new tiers, so it adopts none; only a view from the server does.
     const replay = view === state.view;
     const nextTarget = String(view.target || '');
@@ -435,7 +440,7 @@ export function paintCardModel(record, view, deps = {}) {
 export function resayCardModel(record, retained) {
     const state = record?.cardModel, view = state?.view;
     if (!view) return;
-    const said = cardLeadView(view.lead, view, state.deps.store.index());
+    const said = cardLeadView(record, view.lead, view, state.deps.store.index());
     if (!said) return;
     state.view = { ...view, said };  // an in-flight press can still hold the prior snapshot
     sayCardModel(record, state, said.said.computer ? (said.said.computerLabel || said.said.computer) : '', retained);
@@ -465,12 +470,15 @@ function sayCardModel(record, state, where, retained) {
     const outsideTier = said.fallback ? namedTier : '';
     say(state.tierWords, outsideTier);
     state.tier.hidden = !outsideTier;
-    // Full model/source/basis provenance rides into the existing Agent model row in Details; receipt rides in Processing.
+    // Full model/source/basis provenance rides into the existing Agent model row in Details, with what the owner's model
+    // rules did for the work, which says their own basis (model_routing.js); receipt rides in Processing.
+    const routed = routingFact(record.routingResult);
     const leadDetail = [
         said.said.sourceLabel,
         said.said.id,
         where ? fmt('on {where}', { where }) : '',
-        basisWords(said.basisKey),
+        routed && said.basisKey === 'rules' ? '' : basisWords(said.basisKey),
+        routed,
     ].filter(Boolean).join(' · ');
     const leadDetailChanged = (record.leadModelDetail || '') !== leadDetail;
     record.leadModelDetail = leadDetail;

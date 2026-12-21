@@ -780,11 +780,11 @@ class _AnthropicLaneMixin:
             request = _attempt_request(target, candidate, source="llm.anthropic")
 
             def _post():
-                single_send = single_physical_send_active()
+                reject_redirects = single_physical_send_active() or target.get("follow_redirects") is False
                 t_dispatch = time.monotonic()
 
                 def receive(sent):
-                    if single_send and 300 <= sent.status_code < 400:
+                    if reject_redirects and 300 <= sent.status_code < 400:
                         # The first request received a reply; it cannot be released as unsent.
                         sent.close()
                         raise requests.HTTPError(f"Model endpoint redirect not followed (HTTP {sent.status_code})",
@@ -808,7 +808,7 @@ class _AnthropicLaneMixin:
                     try:
                         out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)},
                                              json=candidate, timeout=physical_dispatch_timeout(request_timeout),
-                                             **({"allow_redirects": False} if single_send else {}),
+                                             **({"allow_redirects": False} if reject_redirects else {}),
                                              **requests_verify_kwargs(),
                                              **({"stream": True} if candidate.get("stream") else {})))
                     except Exception as error:

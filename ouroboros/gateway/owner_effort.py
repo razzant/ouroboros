@@ -11,7 +11,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ouroboros.composer_cognition import (
-    MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY, chat_consent_word, main_chat_choice, main_chat_saved,
+    MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY, MAIN_CHAT_RULES_KEY, chat_consent_word, main_chat_choice, main_chat_saved,
     main_chat_route_setting, main_cognition, model_choice_token, normalize_model_choice,
     request_project_id, update_project_cognition, update_project_model_choice_with_processing,
     update_project_processing_choice,
@@ -41,6 +41,7 @@ def owner_composer_routes() -> list[Route]:
     Context's writer retains its settings/capability authority in ``settings``.
     """
     from ouroboros.gateway.settings import api_owner_context_mode
+    from ouroboros.gateway.model_routing import model_routing_routes
 
     return [
         Route("/api/owner/context-mode", endpoint=api_owner_context_mode, methods=["POST"]),
@@ -48,6 +49,7 @@ def owner_composer_routes() -> list[Route]:
         Route("/api/owner/subagents-mode", endpoint=api_owner_subagents_mode, methods=["POST"]),
         Route("/api/owner/chat-model", endpoint=api_owner_chat_model, methods=["POST"]),
         Route("/api/owner/chat-processing", endpoint=api_owner_chat_processing, methods=["POST"]),
+        *model_routing_routes(),
     ]
 
 
@@ -294,6 +296,11 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
         return unsaved_error(str(exc), 400, code="chat_model_invalid")
     if refusal := _scope_refusal(body, project_id):
         return unsaved_error(refusal, 400, code="chat_model_invalid")
+    revision = body.get("routing_revision")
+    if ("routing_revision" in body and (choice["kind"] != "rules" or not isinstance(revision, str) or not revision)
+            or choice["kind"] == "rules" and any(key in body for key in ("model", "use_local", "fallback", "fallback_copied"))):
+        return unsaved_error("Choose Rules with the routing revision shown in Settings, not with a model or fallback.",
+                             400, code="chat_model_invalid")
     if not project_id:
         try:  # the Main chat's own text holds the pair, or nothing is written (``main_chat_route_setting``)
             main_chat_route_setting(choice)
@@ -302,6 +309,11 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
     with settings_document_mutation():
         extra_processing: dict = {}
         if project_id:
+            if choice["kind"] == "rules":
+                from ouroboros.config import load_settings
+                from ouroboros.routing_policy import require_room_rules
+
+                require_room_rules(load_settings(), revision)
             try:  # its own model on a server engine: the owner's consent lands in this same room write
                 previous, choice, room_tier, room_tier_copied = update_project_model_choice_with_processing(
                     request_drive_root(request), project_id, choice)
@@ -309,7 +321,7 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
                 return unsaved_error(str(exc), 404, code="project_unavailable")
             extra_processing = {"processing_choice": room_tier, "processing_choice_copied": room_tier_copied}
         else:
-            previous, choice = write_main_chat_model(request, choice)
+            previous, choice = write_main_chat_model(request, choice, routing_revision=revision)
         result = {"ok": True, "project_id": project_id, "model_choice": choice, "previous_model_choice": previous,
                   "choice_token": model_choice_token(project_id, choice), **extra_processing}
         if choice["kind"] == "model":
@@ -370,7 +382,7 @@ def _api_owner_chat_processing_sync(request: Request, body: Any) -> JSONResponse
 
 
 def _write_main_chat(request: Request | None, key: str, value: str, origin: dict | None, *,
-                     confirmed: list | None = None) -> dict:
+                     confirmed: list | None = None, rules: bool = False, routing_revision: str | None = None) -> dict:
     """One of the Main chat's own two settings, written under the document's lock; a repeat of a server choice checks its recipient
     under the lock. Neither is a role's key, so Main's model, account, window and tier stay as they are. ``confirmed``: what
     an Ultrafast was asked for, which that locked read judges before anything lands (``keep_chat_ultrafast``), a
@@ -385,26 +397,44 @@ def _write_main_chat(request: Request | None, key: str, value: str, origin: dict
 
     def transform(current):
         held.update(main_chat_choice(current))
+        if rules:
+            from ouroboros.routing_policy import require_room_rules
+
+            require_room_rules(current, routing_revision)
+            if current.get(MAIN_CHAT_RULES_KEY) is True:
+                return None
+            return {**current, MAIN_CHAT_RULES_KEY: True}
+        if (not model_choice and confirmed is not None and current.get(MAIN_CHAT_RULES_KEY) is True):
+            raise ChatRouteUnconfirmed("Ultrafast requires a concrete recipient. Choose a model before confirming it.")
         if (not answered and confirmed is None and str(current.get(key) or "") == value
+                and (not model_choice or current.get(MAIN_CHAT_RULES_KEY) is not True)
                 and (not remote or main_chat_choice_is_confirmed(current))):
             return None
-        return {**current, key: value}
+        return {**current, key: value, **({MAIN_CHAT_RULES_KEY: False} if model_choice else {})}
 
     transform.chat_ultrafast = confirmed  # server-made: no request names it
     with main_chat_choice_write() if remote or answered else nullcontext():
-        receipt = _owner_update_settings(transform, settings_document_digest(), authored_keys=(key,))
+        receipt = _owner_update_settings(transform, settings_document_digest(),
+                                         authored_keys=(MAIN_CHAT_RULES_KEY,) if rules else (key,))
     record_settings_change(request, receipt, origin=origin)
     return held
 
 
-def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None) -> tuple[dict, dict]:
+def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None,
+                          routing_revision: str | None = None) -> tuple[dict, dict]:
     """Save the model new work in the Main chat starts on, which a new room starts on unless its start set one (while
     it follows Main, the room takes Main's route then: ``composer_cognition.new_room_choice``); Main's reference
     follows Main.
     The composer's capsule and a cited ``switch_model(scope="new")`` share this writer. ``(previous, saved)``."""
     current = normalize_model_choice(choice)
-    held = _write_main_chat(request, MAIN_CHAT_MODEL_KEY, main_chat_route_setting(current), origin)
-    return held["model_choice"], current
+    held = _write_main_chat(request, MAIN_CHAT_MODEL_KEY, main_chat_route_setting(current), origin,
+                            rules=current["kind"] == "rules", routing_revision=routing_revision)
+    previous = held["model_choice"]
+    if current["kind"] == "rules":
+        from ouroboros.composer_cognition import ordinary_model_choice
+
+        current["fallback"] = ordinary_model_choice(previous)
+    return previous, current
 
 
 class ChatRouteUnconfirmed(ValueError):
@@ -432,6 +462,8 @@ def chat_ultrafast_route(settings: Mapping, choice: Mapping, consent: str) -> tu
     a missing or changed connection cannot come back on the old word. Named profiles need no engine witness."""
     from ouroboros.provider_connections import live_connection_account
 
+    if choice["kind"] == "rules":
+        return None
     try:
         destination = _chat_destination(settings, choice)
         account = ""
@@ -499,6 +531,9 @@ def keep_chat_ultrafast(stored: dict, proposed: dict, revisions: dict, confirmed
 
     saved = proposed.get(MAIN_CHAT_PROCESSING_KEY)
     if not isinstance(saved, str) or saved.partition("@")[0] != "ultrafast":
+        return
+    if proposed.get(MAIN_CHAT_RULES_KEY) is True:
+        proposed[MAIN_CHAT_PROCESSING_KEY] = ""
         return
     try:
         before, after = settings_in_place_of(stored), settings_in_place_of(proposed)

@@ -13,6 +13,9 @@ import { ownSourceMark, sourceMark } from './model_source_mark.js';
 import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
+/** The owner's model rules as a chat's choice (model_routing.js): no model of its own until a task starts. Saved, it
+ *  keeps the chat's ordinary choice beside it (`fallback`), which is what a new room copies. */
+export const RULES_CHOICE = Object.freeze({ kind: 'rules' });
 export const LOCAL_SOURCE = 'local';
 const SUBSCRIPTION = 'subscription:';
 // A subscription model on a named remote engine (`remote:<engine>:<source>`, route_editor_primitives.parseModelSource):
@@ -27,6 +30,7 @@ export function normalizeChoice(raw) {
     if (raw?.kind === 'model' && typeof raw.model === 'string' && raw.model.trim()) {
         return { kind: 'model', model: raw.model.trim(), use_local: raw.use_local === true };
     }
+    if (raw?.kind === 'rules') return { ...RULES_CHOICE, fallback: normalizeChoice(raw.fallback?.kind === 'model' ? raw.fallback : null) };
     return { ...MAIN_CHOICE };
 }
 

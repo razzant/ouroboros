@@ -221,9 +221,11 @@ class TaskModelRecipientRefusal(TypedDict):
 class ChatModelChoice(TypedDict):
     """A room follows Main or chooses a route; a reference is never the same model pinned."""
 
-    kind: Literal["main", "model"]
+    kind: Literal["main", "model", "rules"]
     model: NotRequired[str]  # kind ``model`` only: the raw route, its source included
     use_local: NotRequired[bool]  # kind ``model`` only
+    fallback: NotRequired[Dict[str, Any]]  # saved ordinary choice on a Rules room; never supplied by a writer's caller
+    fallback_copied: NotRequired[bool]
 
 
 class MainChatChoice(TypedDict):
@@ -263,6 +265,101 @@ class OwnerChatModelRequest(ChatModelChoice):
     project_id: NotRequired[str]
     scope: NotRequired[Literal["main_chat"]]  # the Main chat's own choice; never beside project_id
     recipient_confirmation: NotRequired[RecipientConfirmation]
+    routing_revision: NotRequired[str]  # state.model_routing.revision when selecting Rules
+
+
+class ModelRoutingToolBinding(ChatModelRoute):
+    reads: List[Literal["conversation", "decisions", "attachments", "memory"]]
+
+
+class ModelRoutingOption(ChatModelRoute):
+    id: str
+    name: str
+
+
+class ModelRoutingPolicy(TypedDict):
+    router: str
+    rules: str
+    evaluator: ChatModelRoute
+    options: List[ModelRoutingOption]
+    default: str
+    reads: List[Literal["conversation", "decisions", "attachments", "memory"]]
+
+
+class ModelRouterEntry(TypedDict):
+    id: str
+    title: str
+    description: str
+    available: bool
+    reason: str
+
+
+class PluginModelToolEntry(TypedDict):
+    skill: str
+    title: str
+
+
+class ModelRoutingSettings(TypedDict):
+    routers: List[ModelRouterEntry]
+    tools: List[PluginModelToolEntry]
+    policy: Optional[ModelRoutingPolicy]
+    tool_models: Dict[str, ModelRoutingToolBinding]
+    revision: str
+    needs_confirmation: bool
+    policy_needs_confirmation: bool
+    tool_needs_confirmation: List[str]
+
+
+class ModelRoutingSettingsRequest(TypedDict):
+    if_unchanged: str
+    policy: NotRequired[Optional[ModelRoutingPolicy]]
+    tool_models: NotRequired[Dict[str, ModelRoutingToolBinding]]
+    recipient_confirmation: NotRequired[RecipientConfirmation]
+
+
+class ModelRoutingSettingsResponse(TypedDict):
+    model_routing: ModelRoutingSettings
+
+
+class ModelRoutingRecipientData(TypedDict):
+    scope: Literal["router", "lead", "plugin_tool"]
+    role: str
+    model: str
+    carries: str
+    skill: NotRequired[str]
+    option: NotRequired[str]
+
+
+class ModelRoutingRecipient(TypedDict):
+    """A model destination and what it receives; server engines carry the identity of RecipientEngine."""
+
+    label: str
+    source: str
+    sends: List[ModelRoutingRecipientData]
+    engine: NotRequired[str]
+    ssh_host: NotRequired[str]
+    engine_home: NotRequired[str]
+    store: NotRequired[str]
+    principal: NotRequired[str]
+
+
+class ModelRoutingRecipientsPreview(TypedDict):
+    recipients: List[ModelRoutingRecipient]
+    needed: bool
+    fingerprint: str
+
+
+class ModelRoutingSettingsRefusal(TypedDict):
+    error: str
+    saved: Optional[bool]
+    code: NotRequired[str]
+    recipients: NotRequired[ModelRoutingRecipientsPreview]
+
+
+class ModelRoutingResult(TypedDict):
+    status: Literal["selected", "default", "unavailable"]
+    model: str  # approved opening route, or empty; execution evidence remains separate
+    reason: str  # owner detail for this work's own routing decision
 
 
 class OwnerChatModelResponse(TypedDict):
@@ -452,6 +549,7 @@ class Work(WorkLeadFields):
     """One request with its Continue episodes and live members."""
 
     work_id: str
+    model_routing_result: NotRequired[ModelRoutingResult]
     room: Any
     name: str
     kind: str  # direct | task.
@@ -523,6 +621,7 @@ class WorkStateFields(TypedDict):
     """Work and recovery fields of ``/api/state``, inherited by ``contracts.StateResponse``."""
 
     works: List[Work]
+    model_routing: ModelRoutingSettings  # owner settings projection, including the catalog when no policy is saved
     rooms: Dict[str, RoomStatus]  # keyed by chat_id
     work_summary: WorkSummary  # the tray's one line.
     works_complete: bool  # false: a source was unreadable; keep what was seen, never read it as empty.

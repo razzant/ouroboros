@@ -714,6 +714,10 @@ class _ProviderRoutingMixin:
                 from ouroboros.llm_attempt import ConnectionUnavailable
 
                 raise ConnectionUnavailable(expected[1][1] or expected[1][0], "changed")
+        if settings is None:
+            from ouroboros.routing_policy import guard_network_target
+
+            guard_network_target(model, target)
         return target
 
     # Non-chat provider facets share the same route, credential and header owner.

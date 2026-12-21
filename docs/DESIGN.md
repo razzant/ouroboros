@@ -605,7 +605,7 @@ refusal returns plain ones there): the next Send is ordinary.
 (a modal bottom sheet in the stack layout: its scrim's press or Back closes it first) that never moves the composer
 and leaves with its room. From the top: the field (`Model or source`), its help (the editable chooser's sentence: a
 model ID the source supports can be entered), `Main` (`Follows Settings › Models · gpt-6-astra`, Main's
-pinned account after it; in both Project rooms and the Main chat so a detached Main chat returns to Main in one tap), one line on a pick's effect (new tasks take it on Auto with its own window, in a room maybe
+pinned account after it; in both Project rooms and the Main chat so a detached Main chat returns to Main in one tap), `By my rules` where offered (§7 "Model rules"), one line on a pick's effect (new tasks take it on Auto with its own window, in a room maybe
 smaller than Main's; running keep theirs; the Main chat's, said while it follows Main, first names where that is set
 and pinned), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
 offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph):
@@ -3590,6 +3590,33 @@ rooms stay where they are.`; its confirmation names that room alone, and a new r
 changes is Host computer › Advanced. One word names one thing on a page. Search (the one search field, §3) is literal
 over names, old names and keys and ends by handing the words to Ouroboros as a draft in Main; an address no page
 registers opens the list with its word searched.
+
+### Model rules
+
+**`By my rules` lets the owner's own words choose which model leads each new task in a chat** (words,
+write and states: `web/modules/model_routing.js`; pages: `settings_model_rules.js`). Settings › Models gives the
+rules, and each skill that asks a model for its own work, a door whose value turns amber when something there needs
+the owner. The rules' page gives one Save to the owner's words, allowed leads and their default, and the model the skill
+may ask. The skill can decide in code, ask its model repeatedly, or do both; the task pays for those requests. The form
+shows who receives what. Abstention uses the default. If the budget bars it or routing fails, use the chat's usual model
+(local only when required). Missing consent blocks a start. Each skill’s tool model has its own page.
+What keeps a saved part from applying stands over its form with the press that answers it (Confirm sends what is
+saved, never the draft). A draft keeps its words through fresh state, says beside it a change made elsewhere and never
+resends a Save whose answer was lost. The shared dialog names each destination, then separates the router, lead and
+ordinary-tool roles and their data. Models reached directly are named by their source. An original video, audio or PDF
+for a new task needs a model chosen by name in the chat, even when removed rules leave the chat showing its fallback.
+
+**In a chat the rules are one more choice.** The Model sheet offers them under `Main` with their own mark and facts,
+and with `Edit` in the Pin's cell once they are saved. Pressed, ready rules are saved for the room as the sheet showed
+them and, like a pick of another model, make the next eligible message a new task; a refusal keeps the room's choice and
+typed words and says why. If unset, `Save and use` binds that chat's next task as soon as its own choice is confirmed,
+without waiting for the hidden chat to read Settings again. A settings read alone arms nothing. Closed, the capsule
+names no model, nor a recipient for an attached original: the model is chosen when the task starts. A tier goes to
+whichever model leads; Ultrafast, confirmed for one destination, is not offered. Rules that wait for the owner's
+confirmation, or cannot be read, keep the capsule in the owner's amber and start no task meanwhile. A new room copies
+the ordinary choice kept beside them, never the rules; removed, they leave their chats on it, and the capsule shows it.
+A work they chose names that basis on its card's face and what they did in Details' `Agent model` row; one they could
+not choose for says so on its face.
 
 ## 8. Author freedom
 

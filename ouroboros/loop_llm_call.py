@@ -44,7 +44,7 @@ from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, STREAM_403_WORDS,
 from ouroboros.held_note_relay import LinkedRowsWithheld, queue_wait_admission, revalidate_acting
 from ouroboros.primary_route_observation import note_content_refusal, recorded_stream_403
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY, pop_custom_validation_receipts
-from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, _is_provider_policy_refusal, is_size_refusal, single_physical_send, track_physical_attempts
+from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, ROUTING_REFUSED, ROUTING_WITHHELD, _is_provider_policy_refusal, is_size_refusal, single_physical_send, track_physical_attempts
 from ouroboros.observability import mark_last_answer, new_call_id, new_execution_id, persist_call
 from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost as _normalize_usage_cost
 from ouroboros.llm_routing import _resolver_route
@@ -572,6 +572,9 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if getattr(exc, "code", "") == "credit_dispatch_not_admitted":
         kind = HOST_DISPATCH_WITHHELD if getattr(exc, "credit_withheld_before_create", False) else "provider_error"
         return LlmErrorClassification(kind, False, status_code, exc.code)
+    if (code := getattr(exc, "code", "")) in (ROUTING_WITHHELD, ROUTING_REFUSED):  # the routing rules' own refusal
+        kind = HOST_DISPATCH_WITHHELD if code == ROUTING_WITHHELD else PROVIDER_POLICY_REFUSAL  # lost consent: no walk
+        return LlmErrorClassification(kind, False, status_code, code)
     if getattr(exc, "tool_exchange_refused", False):  # a local chat template refused the tool exchange (local_role_order)
         return LlmErrorClassification("bad_request", False, _exception_status_code(exc), "tool_exchange_refused")
     if codex_content_policy_denial(exc):
@@ -1069,18 +1072,21 @@ def _main_schema_reader(schemas, *, use_local):
     return None
 
 
-def _main_work_route_scope(tool_ctx, model, use_local):
-    """Bind the work layer to this prepared send, including a replacement inside a waitable call."""
+def _main_work_route_scope(tool_ctx, model, use_local, role=""):
+    """Bind the work layer to this prepared send, including a replacement inside a waitable call; ``role`` is the
+    send's own (``model_role``): the routing rules pin only their lead's own send (``route_rules.lead_send``)."""
     if tool_ctx is None:
         return contextlib.nullcontext()
     from ouroboros.config import get_runtime_mode
     from ouroboros.consciousness_authority import effective_runtime_mode
     from ouroboros.llm_routing import with_work_route_options
+    from ouroboros.route_rules import lead_send  # a lead its routing rules chose: its confirmed recipient only
     from ouroboros.serving_preferences import work_route_state
 
     work = None if use_local else work_route_state(tool_ctx).choice(model)
     mode = effective_runtime_mode(get_runtime_mode(), getattr(tool_ctx, "task_metadata", None) or {})
-    return with_work_route_options(work.options if work else None, route=model, by=work.by if work else "mind", runtime_mode=mode)
+    return lead_send(tool_ctx, model, use_local, with_work_route_options(
+        work.options if work else None, route=model, by=work.by if work else "mind", runtime_mode=mode), role=role)
 
 
 def _send_main_candidate(
@@ -1106,7 +1112,7 @@ def _send_main_candidate(
         kwargs = {**kwargs, "schema_reader": reader}
     # Main's clock line per physical send; the consumed one joins ``canonical_messages``.
     with (model_concurrency.model_call_scope(model, use_local, deadline_ts), binding,
-          _main_work_route_scope(tool_ctx, model, use_local),
+          _main_work_route_scope(tool_ctx, model, use_local, kwargs.get("model_role") or ""),
           main_send_scope(send_clock_policy, canonical_messages, source_target=native_source_target)):
         return llm.chat(**kwargs)
 

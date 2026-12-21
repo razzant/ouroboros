@@ -44,6 +44,16 @@ def local_dispatch_port() -> int:
     return int(os.environ.get("LOCAL_MODEL_PORT", _LOCAL_MODEL_DEFAULT_PORT))
 
 
+def configured_local_model(settings: dict) -> tuple[str, str, str] | None:
+    """The selectable built-in model's display id, source and file as configured, without loading the model."""
+    source = str(settings.get("LOCAL_MODEL_SOURCE") or "").strip()
+    if not source:
+        return None
+    filename = str(settings.get("LOCAL_MODEL_FILENAME") or "").strip()
+    name = (filename or source).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or source
+    return name, source, filename
+
+
 def local_artifact_key(source: str = "", filename: str = "", *, model_path: str = "") -> str:
     """One identity for a configured artifact and the file ``download_model`` serves for it.
 

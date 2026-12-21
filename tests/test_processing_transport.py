@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -18,15 +19,16 @@ from tests._usage_store_testing import ledger_rows
 
 @pytest.mark.parametrize("status", [307, 308])
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_anthropic_single_send_stops_at_the_first_redirect(transport, monkeypatch, status, asynchronous):
+@pytest.mark.parametrize("restriction", ["single_send", "pinned_recipient"])
+def test_anthropic_restricted_send_stops_at_the_first_redirect(transport, monkeypatch, status, asynchronous, restriction):
     import requests
     from ouroboros.transport_custody import is_pre_dispatch_transport_failure, single_physical_send
 
     root, client, _sent = transport
     initial = "https://provider.invalid/v1/messages"
     next_url = "https://provider.invalid/v2/messages"
-    target = client._resolve_remote_target("anthropic::test-model")
-    monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: {**target, "base_url": initial.rsplit("/", 1)[0]})
+    target = {**client._resolve_remote_target("anthropic::test-model"), "base_url": initial.rsplit("/", 1)[0]}
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: dict(target))
     seen = []
 
     def receive(_adapter, request, **_kwargs):
@@ -55,7 +57,10 @@ def test_anthropic_single_send_stops_at_the_first_redirect(transport, monkeypatc
                     model_role="light", max_tokens=16)
         return asyncio.run(client.chat_async(**args)) if asynchronous else client.chat(**args)
 
-    with single_physical_send(lambda _reservation: None), pytest.raises(requests.HTTPError) as caught:
+    scope = single_physical_send(lambda _reservation: None) if restriction == "single_send" else nullcontext()
+    if restriction == "pinned_recipient":
+        target["follow_redirects"] = False
+    with scope, pytest.raises(requests.HTTPError) as caught:
         call()
     assert caught.value.response.status_code == status
     assert not is_pre_dispatch_transport_failure(caught.value)
@@ -63,6 +68,7 @@ def test_anthropic_single_send_stops_at_the_first_redirect(transport, monkeypatc
     [attempt] = ledger_rows(root)
     assert attempt["state"] == "unresolved"
 
+    target.pop("follow_redirects", None)
     seen.clear()
     message, _usage = call()
     assert message["content"] == "ok"

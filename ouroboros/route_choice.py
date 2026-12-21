@@ -75,7 +75,7 @@ from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETT
 #: Why an acting route is the task's own: the record names the chooser, never a model string.
 CITED_LEAD_SOURCES = ("owner_words", "owner_press")
 OWNER_LEAD_SOURCES = ("room", "owner", *CITED_LEAD_SOURCES)
-LEAD_SOURCES = (*OWNER_LEAD_SOURCES, "mind", "place", "circle")
+LEAD_SOURCES = (*OWNER_LEAD_SOURCES, "mind", "place", "circle", "rules")  # rules: ``route_rules``
 ROUTE_SOURCES = ("task_argument", "configured_row", "switch_model", "wait_card", "fallback", "presence", *LEAD_SOURCES)
 LEAD_KEY = "lead"  # host-minted primary, including a recorded follow
 LEAD_ROLE = "lead"  # no settings slot or role options
@@ -535,11 +535,11 @@ def start_refusal(task: Mapping, room: Mapping | None) -> str:
     from ouroboros.composer_cognition import model_choice_binds, project_model_choice
 
     lead = lead_snapshot((task.get("metadata") or {}).get(LEAD_KEY)) if isinstance(task.get("metadata"), Mapping) else None
-    if room is None or lead is None or lead["source"] not in ("mind", "room") or not model_choice_binds(room):
+    if room is None or lead is None or lead["source"] not in ("mind", "room"):
         return ""
-    chosen = project_model_choice(room)
-    return "" if (chosen["model"], chosen["use_local"]) == (lead["model"], lead["use_local"]) else BINDING_REFUSAL.format(
-        where="this room")
+    chosen = project_model_choice(room)  # their routing rules bind as their own model does (``route_rules``)
+    return BINDING_REFUSAL.format(where="this room") if chosen["kind"] == "rules" or (model_choice_binds(room) and (
+        chosen["model"], chosen["use_local"]) != (lead["model"], lead["use_local"])) else ""
 
 
 def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
@@ -550,7 +550,8 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
     and the settings it read before Q (``settings``: the Main chat's choice is read from them), so
     this stamp performs no IO under Q. Conversation admission reads the canonical root and the
     settings document before Q (``worker_chat_lane._stamp_admitted_choice``; the carrier's first
-    step only where that stamped nothing). An existing carrier wins, including a recorded follow.
+    step only where that stamped nothing). An existing carrier wins, including a recorded follow;
+    a room whose choice is the routing rules adds their intent (``route_rules.admission_carriers``).
     Unreadable rooms leave no carrier and follow Main with a warning, so a later door can still
     stamp the choice. A programming error never masquerades as an unreadable room.
 
@@ -562,9 +563,11 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
     decided Default, so a continuation or a retry never reads a later room tier.
     """
     from ouroboros.composer_cognition import (
-        MAIN_REFERENCE, main_chat_choice, project_model_choice, project_processing_choice, read_room,
+        MAIN_REFERENCE, main_chat_choice, ordinary_model_choice, project_model_choice, project_processing_choice,
+        read_room,
     )
     from ouroboros.extension_late_result import restricted_return
+    from ouroboros.route_rules import admission_carriers
     from ouroboros.settings_integrity import _actor_scope, SettingsIntegrityError
 
     given = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -615,16 +618,14 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
         logging.getLogger(__name__).warning("Room model choice unreadable for %s; admitted on Main",
                                             project_id or "Main", exc_info=True)
         return
-    if lead:
-        metadata[LEAD_KEY] = ({"source": "room", "model": choice["model"], "use_local": choice["use_local"],
-                               **({"copied": True} if copied else {})}  # the room's, never called its owner's choice
-                              if choice["kind"] == "model" else {"source": "main"})
+    if lead:  # the room's, never called its owner's choice
+        metadata.update(admission_carriers(choice, copied, project_id, settings, live=not admitted))
     if tier:
         # The room's own tier, once: a later change of the room reaches only work admitted after it.
         metadata[PROCESSING_KEY] = ({"source": "room", "tier": own, **bound}
                                     if own else dict(DEFAULT_PROCESSING))
     if stamp:
-        _stamp_started_recipient(task, room, project_id, actor, choice, settings)
+        _stamp_started_recipient(task, room, project_id, actor, ordinary_model_choice(choice), settings)
 
 
 def _stamp_started_recipient(task: dict, room: Mapping | None, project_id: str, actor: Mapping,
@@ -687,13 +688,14 @@ def new_work_carriers(assigned: Any) -> dict:
     choice = assigned.get("model_choice") if isinstance(assigned, Mapping) else None
     if not isinstance(choice, Mapping):
         return {}
-    lead = (lead_snapshot({"source": "room", **choice, "copied": assigned.get("model_choice_copied")})
-            if choice.get("kind") == "model" else {"source": "main"})
-    if lead is None:
+    from ouroboros.route_rules import admission_carriers  # the rules add their intent, its acceptance's revision
+    carriers = admission_carriers(choice, assigned.get("model_choice_copied") is True, assigned.get("routing_room"),
+                                  None, assigned.get("routing_revision"), local_only=assigned.get("routing_local_only"))
+    if not carriers:
         return {}
     tier = processing_snapshot({"source": "room", "tier": assigned.get("processing_choice"),
                                 **_processing_destination(assigned)})
-    return {LEAD_KEY: lead, PROCESSING_KEY: tier or dict(DEFAULT_PROCESSING)}
+    return {**carriers, PROCESSING_KEY: tier or dict(DEFAULT_PROCESSING)}
 
 
 def _metadata(ctx: Any) -> dict:

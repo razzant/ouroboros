@@ -102,6 +102,8 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role tiers (empty single-model roles follow `model_slots.ROLE_FOLLOWS` for ordinary tiers; only `main` accepts `ultrafast`, inherited by `safety` only) |
 | OUROBOROS_MAIN_CHAT_MODEL | "" | Main chat's new-work model, a new room's first (empty: Main's route now) |
 | OUROBOROS_MAIN_CHAT_PROCESSING | "" | Its tier; Ultrafast names a route (API: also its saved revision) |
+| OUROBOROS_MAIN_CHAT_RULES | false | Main chat chooses a confirmed routing profile for new work (disk, composer writer). |
+| OUROBOROS_MODEL_ROUTING | None | Owner-written routing policy and per-skill model bindings, with their recipient proofs (`routing_policy`, CLIENT_CONTRACT §9). |
 | OUROBOROS_MODEL_CONTEXT_WINDOWS | {} | Role context-window assertions (0 = Auto; no reviewer authority). Ollama loads follow §6; a larger load needs RAM/VRAM |
 | OUROBOROS_MODEL_VISION | "" | Vision model (empty inherits) |
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Send-time image routing (`vision_routing.py`) |

@@ -313,13 +313,21 @@ def request(task_id: str, body: Mapping, *, source: str = "owner") -> dict:
 
 
 def preserve_carrier(existing: Mapping, fields: dict) -> dict:
-    """A worker's older task copy cannot replace a host-owned primary or tier decision."""
+    """A worker's older task copy cannot replace a host-owned primary or tier decision. The approval a lead the routing
+    rules chose runs on (``route_rules.APPROVAL_KEY``) goes with that lead as the document holds them: a copy's own
+    never stands beside another lead, nor without the document's."""
     from ouroboros.route_choice import PROCESSING_KEY
+    from ouroboros.route_rules import APPROVAL_KEY, SOURCE
 
     carrier = (existing.get("metadata") or {}).get("lead")
     if carrier is not None and isinstance(fields.get("metadata"), dict):
         fields = {**fields, "metadata": {**fields["metadata"], "lead": copy.deepcopy(carrier)}}
     held = existing.get("metadata") or {}
+    if isinstance(fields.get("metadata"), dict):
+        proof = held.get(APPROVAL_KEY)
+        fields = {**fields, "metadata": {key: value for key, value in fields["metadata"].items() if key != APPROVAL_KEY}}
+        if (route_choice.lead_snapshot(carrier) or {}).get("source") == SOURCE and isinstance(proof, str) and proof:
+            fields["metadata"][APPROVAL_KEY] = proof
     if (existing.get("owner_model") or "started_recipient" in held) and isinstance(fields.get("metadata"), dict):
         fields = {**fields, "metadata": {key: value for key, value in fields["metadata"].items() if key != "started_recipient"}}
         if "started_recipient" in held:
@@ -451,6 +459,9 @@ def apply_current(ctx: Any) -> bool:
     action = control["action"]
     changed_primary = action in {"set", "follow", "keep"}
     if changed_primary:
+        from ouroboros.route_rules import owner_chose
+
+        owner_chose(ctx.task_metadata)  # my human's own choice: the routing rules hold this work no longer
         waiter = getattr(ctx, "model_wait_context", None)
         if waiter is not None:
             # An older wait-card choice belongs to the primary it replaced.

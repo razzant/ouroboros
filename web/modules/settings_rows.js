@@ -542,6 +542,11 @@ export const HAND_WRITTEN = [
         meta: 'Where the built-in web search runs. Auto picks a source you have a key for; DeepSeek runs only when you choose it.', aliases: ['Search source', 'Search model'], writer: 'generic' },
     { id: 'models:role-choices', keys: ['OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'],
         page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing', 'Processing', 'Fast', 'Flex', 'Economy', 'Priority'], writer: 'checker' },
+    // The owner's model rules and each skill's own model: one profile, a door each on Settings › Models, written by its
+    // page's Save (settings_model_rules.js). The Main chat's and a room's choice of the rules is their own.
+    { id: 'models:rules', keys: ['OUROBOROS_MODEL_ROUTING'], page: 'models', name: 'Model rules',
+        meta: 'Your own words for which model leads each new task.',
+        aliases: ['By my rules', 'Router model', 'Automatic model choice', 'Model routing', 'Skill model'], writer: 'generic' },
 ];
 
 // The home of Settings (settings_home.js): its six groups in this order, each row a door to a Settings page or out of

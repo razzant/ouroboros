@@ -223,6 +223,13 @@ def _reaches(known: Mapping[str, Mapping[str, Any]], model: str, use_local: bool
     return recipient(facts["engine"], facts["ssh_host"], facts["engine_home"], facts["store"], facts["principal"], _source(model))
 
 
+def route_recipient(model: str, settings: Mapping[str, Any]) -> tuple[Optional[Dict[str, str]], str]:
+    """Recipient and saved label for a route on a trusted engine, without contacting the engine."""
+    known = engines(settings)
+    found = _reaches(known, model, False)
+    return (found, known[found["engine"]]["label"]) if found else (None, "")
+
+
 def _reader(settings: Optional[Mapping[str, Any]]) -> Callable[[str], Any]:
     if settings is not None:
         return settings.get
@@ -495,6 +502,17 @@ def _answered(view: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return answer
 
 
+def confirm_routing_recipients(recipients: list[dict], fingerprint: str) -> None:
+    """The standard Settings confirmation envelope for all exact destinations of a routing profile."""
+    view = {"needed": bool(recipients), "recipients": recipients, "fingerprint": fingerprint}
+    answer = current_answer()
+    if answer and (answer["engine"] or answer["checker"]):
+        raise RecipientsUnconfirmed(view, "Confirm this routing profile's recipients. Nothing was saved.")
+    if recipients and not answer:
+        raise RecipientsUnconfirmed(view, "Review where this routing profile sends data. Nothing was saved.")
+    _answered(view)
+
+
 # --- the three writers' judgements --------------------------------------------------------------------------------
 
 def _effective(document: Mapping[str, Any], *, present: bool = True) -> Dict[str, Any]:
@@ -517,15 +535,13 @@ def _following_rooms() -> Tuple[str, ...]:
     """The active rooms that follow Main now, by name (shown with Main's scope; unreadable: none named)."""
     from ouroboros import config
     from ouroboros import projects_registry as registry
-    from ouroboros.composer_cognition import project_model_choice
-
     try:
         rows = registry.list_reserved_projects(config.SETTINGS_PATH.parent)
     except Exception:
         log.warning("Rooms unreadable: Main's preview names none of them", exc_info=True)
         return ()
     return tuple(str(row.get("name") or row.get("id") or "") for row in rows
-                 if row.get("lifecycle") == registry.PROJECT_ACTIVE and project_model_choice(row).get("kind") != "model")
+                 if row.get("lifecycle") == registry.PROJECT_ACTIVE and _follows_main(row))
 
 
 def _may_reach_a_server(*documents: Mapping[str, Any]) -> bool:
@@ -871,10 +887,10 @@ def _room_key(room: Optional[Mapping[str, Any]]) -> Optional[str]:
 
 def _follows_main(room: Mapping[str, Any]) -> bool:
     """A room with no choice of its own follows Main; one whose saved choice cannot be read is never taken to."""
-    from ouroboros.composer_cognition import normalize_model_choice
+    from ouroboros.composer_cognition import normalize_model_choice, ordinary_model_choice
 
     try:
-        return normalize_model_choice(room.get("model_choice")).get("kind") != "model"
+        return ordinary_model_choice(normalize_model_choice(room.get("model_choice"))).get("kind") == "main"
     except ValueError:
         return False
 

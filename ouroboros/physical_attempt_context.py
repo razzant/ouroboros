@@ -229,7 +229,8 @@ _QUEUE_WAIT_ADMISSION = contextvars.ContextVar("physical_queue_wait_admission", 
 def with_queue_wait_admission(check):
     """The same caller's admission of its prepared request once more after a queue wait that actually waited
     (``model_concurrency``: the sender's slot, the built-in server's count before it); read-only, it raises a typed
-    not-dispatched error and the caller prepares its next attempt. A send that never queued never calls it."""
+    not-dispatched error on refusal. Claudexor's plugin call also reads it at the upload and first-create gates,
+    which follow engine preparation rather than the install's model slot."""
     token = _QUEUE_WAIT_ADMISSION.set(check)
     try:
         yield
@@ -238,7 +239,7 @@ def with_queue_wait_admission(check):
 
 
 def queue_wait_admission():
-    """The check bound for this logical call, or ``None``: an async sender reads it before it leaves its loop."""
+    """The check bound for this logical call, or ``None``: a sender keeps it across its execution handoff."""
     return _QUEUE_WAIT_ADMISSION.get()
 
 

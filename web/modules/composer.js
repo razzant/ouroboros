@@ -551,7 +551,9 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         const face = sendBtn.textContent;
         if (retake || !face || SEND_WORDS.some((own) => shows(sendBtn, face, own))) {
             if (!shows(sendBtn, face, word)) sendBtn.textContent = word;
-            const title = sure ? fmt('Send as a new task on {model}', { model: picked.model })
+            const title = picked?.rules ? (sure ? tr('chat.send_new_by_rules', 'Send as a new task under your model rules')
+                : tr('chat.send_reply_by_rules', 'Send the Reply: its work takes it, or it starts a new task under your model rules'))
+                : sure ? fmt('Send as a new task on {model}', { model: picked.model })
                 : picked ? fmt('Send the Reply: its work takes it, or it starts a new task on {model}', { model: picked.model }) : 'Send message';
             if (!shows(sendBtn, sendBtn.title, title)) sendBtn.title = title;
         }

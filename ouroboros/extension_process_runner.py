@@ -16,6 +16,8 @@ from contextlib import ExitStack, contextmanager, suppress
 
 import asyncio
 import base64
+import contextvars
+import functools
 import inspect
 import json
 import logging
@@ -539,15 +541,17 @@ def _publish_child_facts(
 def _child_process(
     payload: Dict[str, Any], *, skill_dir: pathlib.Path, drive_root: pathlib.Path,
     repo_dir: pathlib.Path, env: Dict[str, str],
-    on_spawn: Callable[[], None] | None = None, stream: bool = False,
+    on_spawn: Callable[[], None] | None = None, stream: bool = False, host_calls: bool = False,
 ):
     """Own staging, spawn, registration and cleanup for every child mode.
 
     The input limit bounds the call envelope, not the host-carried tool context:
     both context dictionaries must reach handlers whole, whatever their size.
-    Only a tool's top-level ``ctx`` is excluded; ``args.ctx`` and other modes
-    remain bounded. One private file carries both, with O(ctx) serialization,
-    disk and child memory costs, not a second transport or an authority source.
+    Only a tool's top-level ``ctx`` (and a model router's host-composed ``request``)
+    is excluded; ``args.ctx`` and other modes remain bounded. One private file
+    carries both, with O(ctx) serialization, disk and child memory costs, not a
+    second transport or an authority source. ``host_calls`` opens the child's stdin
+    for the host's answers (``extension_routing``).
     """
     calls_dir = skill_state_dir(drive_root, str(payload.get("skill_name") or "")) / "extension_calls"
     _ensure_private_dir(calls_dir)
@@ -555,8 +559,8 @@ def _child_process(
     result_path = calls_dir / f"{uuid.uuid4().hex}.result.json"
     payload = dict(payload)
     payload["result_path"] = str(result_path)
-    call_input = ({key: value for key, value in payload.items() if key != "ctx"}
-                  if payload.get("mode") == "tool" else payload)
+    uncapped = {"tool": "ctx", "router": "request"}.get(str(payload.get("mode")))
+    call_input = {key: value for key, value in payload.items() if key != uncapped}
     if len(_protocol_json(call_input)) > _INPUT_CAP:
         raise ExtensionProcessError("extension child protocol input exceeded safety cap; nothing was launched")
     from ouroboros.process_custody import lifeline_parent_env
@@ -565,7 +569,7 @@ def _child_process(
     kwargs: Dict[str, Any] = {
         "cwd": str(repo_dir),
         "env": env,
-        "stdin": subprocess.PIPE if stream else subprocess.DEVNULL,
+        "stdin": subprocess.PIPE if stream or host_calls else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
     }
@@ -669,20 +673,35 @@ def _run_child(
     repo_dir: pathlib.Path, env: Dict[str, str], timeout_sec: int,
     on_spawn: Callable[[], None] | None = None,
     on_result: Callable[[Dict[str, Any]], None] | None = None,
+    host_calls: Callable[..., None] | None = None,
+    interrupt: Callable[[], bool] | None = None,
+    ends_at: float | None = None,
 ) -> Dict[str, Any]:
+    """``host_calls(stdout, stdin, overflow, deadline)`` serves the child's host calls on its stdout, in this
+    dispatch's context (``extension_routing.serve_child_host_calls``); ``interrupt()`` true stops the child.
+    ``ends_at`` (``time.monotonic()``) is the call's one end in place of ``timeout_sec`` counted from the spawn:
+    nothing spawns once it has passed, and the child and its host calls end at it."""
+    if ends_at is not None and time.monotonic() >= ends_at:
+        raise ExtensionProcessError("the extension call ended before its child started", failure_kind="timeout")
     with _child_process(payload, skill_dir=skill_dir, drive_root=drive_root,
-                        repo_dir=repo_dir, env=env, on_spawn=on_spawn) as child:
+                        repo_dir=repo_dir, env=env, on_spawn=on_spawn, host_calls=host_calls is not None) as child:
         proc, result_path = child.proc, child.result_path
         child_started_ts = child.started_ts
         stdout = bytearray()
         stderr = bytearray()
         overflow = {"stdout": False, "stderr": False}
-        out_thread = threading.Thread(target=_drain, args=(proc.stdout, _STDOUT_CAP, stdout, overflow, "stdout"), daemon=True)
+        deadline = ends_at if ends_at is not None else time.monotonic() + max(1, int(timeout_sec))
+        out_thread = (threading.Thread(target=contextvars.copy_context().run, daemon=True,
+                                       args=(host_calls, proc.stdout, proc.stdin, overflow, deadline))
+                      if host_calls is not None else threading.Thread(
+                          target=_drain, args=(proc.stdout, _STDOUT_CAP, stdout, overflow, "stdout"), daemon=True))
         err_thread = threading.Thread(target=_drain, args=(proc.stderr, _STDERR_CAP, stderr, overflow, "stderr"), daemon=True)
         out_thread.start()
         err_thread.start()
-        deadline = time.monotonic() + max(1, int(timeout_sec))
         while proc.poll() is None:
+            if interrupt is not None and interrupt():
+                _publish_child_facts(proc, child_started_ts, killed_by_host=child.stop())
+                raise ExtensionProcessError("extension child was stopped", failure_kind="stopped")
             if overflow["stdout"] or overflow["stderr"]:
                 _publish_child_facts(proc, child_started_ts, killed_by_host=child.stop())
                 raise ExtensionProcessError("extension child output exceeded safety cap")
@@ -691,7 +710,8 @@ def _run_child(
                     proc, child_started_ts, timed_out=True, killed_by_host=child.stop(),
                 )
                 raise ExtensionProcessError(
-                    f"extension child timed out after {timeout_sec}s",
+                    f"extension child timed out after {timeout_sec}s" if ends_at is None
+                    else "extension child ran past its call's end",
                     failure_kind="timeout",
                 )
             time.sleep(0.05)
@@ -982,6 +1002,9 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
     env = _base_env_for_skill(skill, dispatch_drive_root, repo_dir)
     model_capable = _extension_has_model_credentials(skill, dispatch_drive_root)
     dispatch_id = f"extension:tool:{uuid.uuid4().hex}"
+    from ouroboros.extension_routing import HOST_CALL_PERMISSIONS, serve_child_host_calls
+    permissions = frozenset(skill.manifest.permissions or ())
+    host_calls = bool(permissions & HOST_CALL_PERMISSIONS)  # ask_model / read_source reach the host from the child
     watched = watch_settings_scope(skill_state_dir(dispatch_drive_root, skill.name), skill.name)
     result = _run_child(
         {
@@ -997,6 +1020,7 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
             "content_hash": str(ext_tool.get("content_hash") or ""),
             "installation": bound_tool_installation(ext_tool),
             **({"watch_settings": (watched.keys, watched.digest)} if watched is not None else {}),
+            **({"host_calls": True} if host_calls else {}),
         },
         skill_dir=skill.skill_dir,
         drive_root=dispatch_drive_root,
@@ -1015,6 +1039,8 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
         ) if model_capable else None),
         # The child's refused further action (``get_stop_state``) joins this host invocation before its typing.
         on_result=lambda answer: adopt_child_stop(ctx, answer.get(STEP_STOP)),
+        host_calls=(functools.partial(serve_child_host_calls, skill=skill.name, permissions=permissions)
+                    if host_calls else None),
     )
     if "result" not in result:
         raise _mark_child_spawned(ExtensionProcessError("extension child omitted tool result"))
@@ -1237,6 +1263,7 @@ def _loaded_content_hash(skill_name: str) -> str:
 
 def _surface_catalog(skill_name: str) -> Dict[str, Any]:
     from ouroboros.extension_loader import get_tool, list_companion_names, list_routes, list_ws_handlers, snapshot
+    from ouroboros.extension_routing import registered_routers
 
     snap = snapshot()
     return {
@@ -1268,6 +1295,7 @@ def _surface_catalog(skill_name: str) -> Dict[str, Any]:
         ],
         "ui_tabs": snap.get("ui_tabs", []),
         "settings_sections": snap.get("settings_sections", []),
+        "model_routers": registered_routers(),
     }
 
 
@@ -1441,13 +1469,16 @@ def _child_main(input_path: str) -> None:
         from ouroboros.extension_route_stream import ChildResponseChannel
         starlette_backport.enable()  # before the skill loads (Python 3.10's Starlette 1.6.0)
         channel = ChildResponseChannel(skill_name)
+    if payload.get("host_calls") and mode in {"tool", "router"}:
+        from ouroboros.extension_routing import install_child_host_calls
+        install_child_host_calls(mode)  # before the skill loads: stdout carries host calls, its prints go to stderr
     _bootstrap_quiet_child_crash_reporting()
     # A catalog runs under its parent's lease (an activation writer's exclusive one); the rest hold their own.
     lease = ExitStack()
     try:
         try:
             bound_interaction = mode in _BOUND_INTERACTIONS
-            if bound_interaction or mode == "tool":
+            if bound_interaction or mode in {"tool", "router"}:
                 lease.enter_context(_child_import_lease(drive_root, skill_name, payload,
                                                         bound_interaction=bound_interaction))
             skill = _load_child_extension(
@@ -1481,9 +1512,14 @@ def _child_main(input_path: str) -> None:
                 except BaseException as exc:
                     outcome = _child_failure(skill_name, exc)
 
-            asyncio.run(invoke())
+            from ouroboros.extension_routing import child_host_calls_open
+            with child_host_calls_open():  # host calls while the tool runs, never at register or unload
+                asyncio.run(invoke())
         elif mode == "route":
             asyncio.run(_call_route(str(payload.get("surface") or ""), dict(payload.get("request") or {}), drive_root, repo_dir, skill, channel))
+        elif mode == "router":
+            from ouroboros.extension_routing import run_child_router
+            result = run_child_router(skill_name, str(payload.get("surface") or ""), dict(payload.get("request") or {}))
         elif mode == "ws":
             result = {"result": _json_safe(asyncio.run(_call_ws(str(payload.get("surface") or ""), dict(payload.get("message") or {}))))}
         else:

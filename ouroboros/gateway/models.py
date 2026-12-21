@@ -387,11 +387,11 @@ def _local_model_entry(settings: dict) -> dict | None:
 
     A local model has no route prefix (a "use local" flag reaches it), so ``id`` names the artifact and
     ``value`` is a label no API source claims, never a route to store."""
-    source = str(settings.get("LOCAL_MODEL_SOURCE") or "").strip()
-    if not source:
+    from ouroboros.local_model import configured_local_model
+
+    if not (held := configured_local_model(settings)):
         return None
-    filename = str(settings.get("LOCAL_MODEL_FILENAME") or "").strip()
-    name = (filename or source).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or source
+    name = held[0]
     window = settings.get("LOCAL_MODEL_CONTEXT_LENGTH")
     known = {"context_window": window} if type(window) is int and window > 0 else {}
     from ouroboros.llm_attempt import processing_transport_modes

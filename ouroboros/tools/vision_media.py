@@ -6,9 +6,9 @@ with base64 and its format, or ``file`` with a PDF data URL. It rides the separa
 (``LLMClient.vision_query`` in the tracked child), never this conversation's own transcript, so no later round
 re-sends it and no history, fold or checkpoint holds it. Anything else stays on the image path.
 
-The route is the owner's choice, never walked to (no silent move of model or payer): the vision route the owner
-chose during a wait, else the Vision model chosen in Settings; a model the conversation names must be that one, and
-without a choice nothing is sent. A lane of ours whose wire carries no such part refuses as for an image. Whether
+The route is the owner's choice, never walked to (no silent move of model or payer): the Vision route chosen during
+a wait, else the Vision model chosen in Settings, subject to this work's local-only rules. A model the conversation
+names must match the chosen route. Without an allowed choice nothing is sent. A wire without this part refuses. Whether
 the chosen model accepts the part is that route's own answer, returned typed. The reply says which bytes went
 where, so a conversation that never received the file does not answer as if it had seen it.
 
@@ -166,12 +166,12 @@ def _cut_advice(kind: str) -> str:
 def media_route(ctx: Any, requested_model: str = "") -> Tuple[str, str, str]:
     """``(model, basis, refusal)``: the analyzer the owner chose and how, else ``refusal`` naming why none.
 
-    Only the owner's choice sends an original to a separate analyzer: the vision route chosen during a wait, else
-    the Vision model chosen in Settings. A ``model`` the conversation names is no choice of the owner's: it is
-    accepted only as that same route. Without one nothing is sent, neither to this conversation's own model in a
-    separate call nor to any other route (no payer changes unasked); our lane's limit refuses as for an image."""
+    The owner's Vision choice on this work's wait card takes precedence. Otherwise the shared Vision slot is
+    subject to ``route_rules.keeps_local``, as for images. A ``model`` the conversation names must match the
+    selected route; there is no fallback. Check before probing its wire or reading the original's full bytes."""
     from ouroboros.model_wait import current_model_wait
     from ouroboros.route_choice import model_role_slot_override
+    from ouroboros.route_rules import keeps_local
     from ouroboros.vision_image_limits import own_lane_without_media
     from ouroboros.vision_routing import candidate_routes, local_lane_label
 
@@ -188,6 +188,8 @@ def media_route(ctx: Any, requested_model: str = "") -> Tuple[str, str, str]:
     if requested and requested != candidate[0]:
         return "", "", f"{requested} is named for this call, but the owner chose {candidate[0]} ({basis})"
     for model, use_local in candidate_routes([candidate], set()):
+        if not override and keeps_local(ctx, model, use_local):
+            return "", "", "this work's routing rules keep it on this computer"
         lane = own_lane_without_media(model, use_local)
         if not lane and (wire := "" if use_local else _target_wire(model, read=True)):
             return "", "", f"{model}, {basis}, goes out on the {wire} wire, which has no form for this original"
@@ -233,8 +235,8 @@ def no_media_route(ctx: Any, original: Any, why: str) -> str:
     from ouroboros.tools.vision import _refuse
 
     return _refuse(ctx, (
-        f"⚠️ VLM_NO_MEDIA_ROUTE: nothing was sent: {why}. Only the owner chooses where an original goes: ask them "
-        f"to choose a model that accepts this {_WHAT[getattr(original, 'kind', original)]} as the Vision model (Settings, Models). "
+        f"⚠️ VLM_NO_MEDIA_ROUTE: nothing was sent: {why}. Ask the owner to choose a Vision model that accepts this "
+        f"{_WHAT[getattr(original, 'kind', original)]} and is allowed for this work. "
         "Locally, frames, a transcript or a text layer can still be read (extract_video_frames, "
         "extract_pdf_text)."), code="VLM_ERROR")
 
@@ -483,7 +485,7 @@ def project_media_originals(messages: list, model: str, use_local: Any = None, u
             replaced[(mi, bi)] = [{**base, "text": (
                 f"{block.get('text', '')} {_omission(why, was, historical)} Answer about it only from what "
                 f"{'this conversation has read' if was else 'this request carries'}. vlm_query file_path={ref['path']} "
-                "asks the Vision model the owner chose in Settings, if there is one, and names it in its reply; "
+                "asks the Vision model the owner chose, if allowed for this work, and names it in its reply; "
                 "otherwise only the owner can choose where it goes.")}]
             continue
         room, kept = room - len(raw), kept or bool(prior)

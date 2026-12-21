@@ -1,13 +1,14 @@
 /**
- * What a change would newly send to a server engine, shown before it is saved (docs/DESIGN.md "What goes to a server
- * engine"; the rules: ouroboros/remote_recipients.py). The composition and its words are the server's preview, never
- * this page's guess: a change the server refuses with 409 `remote_recipient_unconfirmed` carries it, and so does one
- * asked only for its preview (`remote_recipient_preview`, nothing saved). Each recipient is one engine as this Mac
- * reaches it and the model source used there. The owner's answer goes back on the same request as
- * `recipient_confirmation` `{ fingerprint, checker }`: `keep` sets Safety's own slot to the checker it has now, `send`
- * sends its checks there too or with Main's new model, each only where the preview says it is open here and only as
- * the owner chose it (nothing is preselected). A composition that changed meanwhile
- * is refused again with the new one and shown again.
+ * What a change would newly send to a server engine, or to any model the owner's model rules and skills may use
+ * (model_routing.js), shown before it is saved (docs/DESIGN.md "What goes to a server engine"; the rules:
+ * ouroboros/remote_recipients.py). The composition and its words are the server's preview, never this page's guess: a
+ * change the server refuses with 409 `remote_recipient_unconfirmed` carries it, and so does one asked only for its
+ * preview (`remote_recipient_preview`, nothing saved). Each recipient is one engine as this Mac reaches it and the
+ * model source used there, or a direct source named in one line. The owner's answer goes
+ * back on the same request as `recipient_confirmation` `{ fingerprint, checker }`: `keep` sets Safety's own slot to the
+ * checker it has now, `send` sends its checks there too or with Main's new model, each only where the preview says it is
+ * open here and only as the owner chose it (nothing is preselected). A composition that changed meanwhile is refused
+ * again with the new one and shown again.
  *
  * - `recipientsOf(error)`: the preview a refusal carries, or null.
  * - `mountDisclosure(container, preview, { doc })`: its words; `{ answer(), blocked }` (`blocked`: Safety would move
@@ -18,10 +19,12 @@
  *   with the same change. A declined question throws `{ declined: true }`: nothing was saved.
  */
 import { openConfirmDialog } from './confirm_dialog.js';
+import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 
 export const CONFIRMATION_FIELD = 'recipient_confirmation';
 export const UNCONFIRMED = 'remote_recipient_unconfirmed';
 export const PREVIEWED = 'remote_recipient_preview';
+export const PICK_ORIGINAL_MODEL = 'To send the original video, audio or PDF, pick a model by name in the chat.';
 // The two times a preview can change under one save are bounded: the first answer, then one look at a new preview.
 const ROUNDS = 3;
 const ROLE_WORDS = { main: 'Main', light: 'Light', safety: 'Safety checks', vision: 'Image reading',
@@ -37,16 +40,60 @@ const READINESS_WORDS = {
 export function recipientsOf(error) {
     const body = error?.body || error?.payload || error || {};
     const code = String(body.code || body.reason_code || '');
-    const preview = body.recipients;
-    return (code === UNCONFIRMED || code === PREVIEWED) && preview && typeof preview === 'object' ? preview : null;
+    if (code !== UNCONFIRMED && code !== PREVIEWED) return null;
+    return body.recipients && typeof body.recipients === 'object' ? body.recipients : null;
 }
 
-const modelWords = (model) => String(model || '').replace(/^.*?=/, '');
+const list = (value) => (Array.isArray(value) ? value : []);
+const isPluginSend = ({ scope }) => scope === 'router' || scope === 'lead' || scope === 'plugin_tool';
+const isEngine = ({ engine, ssh_host, store }) => Boolean(engine || ssh_host || store);
+const REMOTE_IDENTITY = ['engine', 'ssh_host', 'engine_home', 'store', 'principal', 'source'];  // remote_recipients.IDENTITY
+// Keep the dot with the words it separates as the heading or model name wraps on a phone.
+const PLUGIN_SEPARATOR = '\u00a0·\u00a0';
+// The model itself, without the route it is reached through (`openai::`, `claudexor@vps::codex=`).
+const modelWords = (model) => String(model || '').replace(/^(?:[^=]*?::)?(?:[\w.-]+=)?/, '');
+/** The usual server-engine preview is grouped by the host. A plugin preview names one row per model; only the same
+ *  recipient shares a block. At that destination, leads receiving the same data share a line. */
+function gathered(recipients) {
+    const blocks = [], told = new Map();
+    for (const found of recipients) {
+        let key = found;
+        if (isEngine(found)) {
+            const identity = REMOTE_IDENTITY.map((field) => found[field]);
+            if (identity.every(Boolean) && list(found.sends).some(isPluginSend)) key = JSON.stringify(identity);
+        } else {
+            key = JSON.stringify([found.label, found.source, found.target]);
+        }
+        if (!told.has(key)) {
+            told.set(key, { ...found, sends: [] });
+            blocks.push(told.get(key));
+        }
+        const { sends } = told.get(key);
+        for (const send of list(found.sends)) {
+            const same = send.scope === 'lead' && sends.find((row) => row.scope === 'lead' && row.carries === send.carries);
+            if (same) same.models.push(send.model);
+            else sends.push({ ...send, models: [send.model] });
+        }
+    }
+    return blocks;
+}
+/** The wire gives a plugin's API connection ID; display the known provider's name without losing its connection. */
+function recipientName(found, plugin) {
+    const label = String(found.label || found.engine || found.source || '');
+    if (!plugin || isEngine(found)) return label;
+    const [provider, connection] = label.split('@', 2);
+    return Object.hasOwn(API_PROVIDER_LABELS, provider)
+        ? [API_PROVIDER_LABELS[provider], connection].filter(Boolean).join(PLUGIN_SEPARATOR) : label;
+}
 function routeName(send) {
     if (send.scope === 'room') return send.room_name || send.room || 'This room';
     if (send.scope === 'main_chat') return 'Main chat';  // the chat's own model for its new work, never Main the role
     if (send.scope === 'work') return `This work · ${ROLE_WORDS[send.role] || send.role}`;
     if (send.scope === 'work_safety') return 'This work · Safety checks';
+    // Model rules (model_routing.js): the model that applies them, a model they may choose, a skill's own requests.
+    if (send.scope === 'router') return 'Router model';
+    if (send.scope === 'lead') return 'May lead new tasks';
+    if (send.scope === 'plugin_tool') return `Skill · ${send.title || send.skill || send.role}`;
     return ROLE_WORDS[send.role] || send.role;
 }
 
@@ -68,28 +115,46 @@ export function mountDisclosure(container, preview, { doc = globalThis.document 
         return node;
     };
     const verbatim = (node) => { node.dataset.i18nSkip = ''; return node; };
-    const recipients = Array.isArray(preview?.recipients) ? preview.recipients : [];
-    const sends = recipients.flatMap((found) => (Array.isArray(found.sends) ? found.sends : []));
+    const recipients = gathered(list(preview?.recipients));
+    const sends = recipients.flatMap((found) => found.sends);
     for (const found of recipients) {
+        const engine = isEngine(found), plugins = found.sends.some(isPluginSend);
+        const separator = plugins ? PLUGIN_SEPARATOR : ' · ';
         const block = made('section', 'recipient-engine');
         block.dataset.engine = String(found.engine || '');
         block.dataset.source = String(found.source || '');
         const head = made('p', 'recipient-engine-head');
-        const name = made('b', '', String(found.label || found.engine || ''));
+        const name = made('b', '', recipientName(found, plugins));
         name.dataset.i18nAuthored = '';
-        head.append(name, verbatim(made('span', 'recipient-engine-where',
-            ` · ${[found.ssh_host, found.engine_home].filter(Boolean).join(' · ')}`)));
-        const provider = made('p', 'recipient-engine-source', 'Provider there: ');
-        provider.append(verbatim(made('code', '', String(found.source || ''))));
-        // The store's full identity on request: the short form names it, the disclosure shows it whole.
-        const store = made('details', 'recipient-engine-store ui-disclosure');
-        store.append(made('summary', '', `Engine store …${String(found.store || '').slice(-6)}`),
-            verbatim(made('code', 'recipient-engine-store-id', String(found.store || ''))));
+        head.append(name);
+        // Only an engine has a provider of its own behind it and a store: any other source stands beside its name.
+        const where = [found.ssh_host, found.engine_home, found.target, engine || !found.label ? '' : found.source]
+            .filter((part) => part && typeof part === 'string').join(separator);
+        if (where) head.append(verbatim(made('span', 'recipient-engine-where', `${separator}${where}`)));
+        block.append(head);
+        if (engine) {
+            const provider = made('p', 'recipient-engine-source', 'Provider there: ');
+            const source = String(found.source || '');
+            provider.append(verbatim(made('code', '', plugins && source ? sourcePresentation(source).label : source)));
+            block.append(provider);
+        }
+        if (found.store) {
+            // The store's full identity on request: the short form names it, the disclosure shows it whole.
+            const store = made('details', 'recipient-engine-store ui-disclosure');
+            store.append(made('summary', '', `Engine store …${String(found.store).slice(-6)}`),
+                verbatim(made('code', 'recipient-engine-store-id', String(found.store))));
+            block.append(store);
+        }
         const list = made('ul', 'recipient-sends');
-        for (const send of Array.isArray(found.sends) ? found.sends : []) {
+        if (plugins) {
+            list.classList.add('recipient-model-sends');
+            list.setAttribute('role', 'list');
+        }
+        for (const send of found.sends) {
             const item = made('li', 'recipient-send');
             item.dataset.scope = String(send.scope || '');
-            const title = made('span', 'recipient-send-name', routeName(send));
+            const plugin = isPluginSend(send);
+            const title = made(plugin ? 'strong' : 'span', 'recipient-send-name', routeName(send));
             if (send.scope === 'room') title.dataset.i18nAuthored = '';
             const facts = [made('span', 'recipient-send-carries', String(send.carries || ''))];
             if (send.follows) facts.push(made('span', 'recipient-send-note', send.follows === 'light'
@@ -100,12 +165,14 @@ export function mountDisclosure(container, preview, { doc = globalThis.document 
                 rooms.dataset.i18nAuthored = '';
                 facts.push(rooms);
             }
-            item.append(title, verbatim(made('span', 'recipient-send-model', ` · ${modelWords(send.model)}`)));
-            // Data and notes ride as their own parts: the model name never runs into them, on screen or for a reader.
-            for (const fact of facts) item.append(' · ', fact);
+            const models = send.models.map(modelWords).filter(Boolean).join(', ');
+            item.append(title);
+            if (models) item.append(verbatim(made('span', 'recipient-send-model', `${plugin ? separator : ' · '}${models}`)));
+            // Plugin roles give the recipient and contents separate lines. The exact data categories are the host's.
+            for (const fact of facts) item.append(plugin ? ' ' : ' · ', fact);
             list.append(item);
         }
-        block.append(head, provider, store, list);
+        block.append(list);
         container.append(block);
     }
     if (sends.some((send) => send.scope === 'room')) {
@@ -114,6 +181,10 @@ export function mountDisclosure(container, preview, { doc = globalThis.document 
     if (sends.some((send) => send.scope === 'main_chat')) {
         container.append(made('p', 'recipient-note', 'Only the Main chat is confirmed: Main in Settings › Models, rooms and checks of actions stay where they are. A new room copies this model but not this answer: it is confirmed in that room.'));
     }
+    const router = sends.some((send) => send.scope === 'router');
+    const tool = sends.some((send) => send.scope === 'plugin_tool');
+    if (router) container.append(made('p', 'recipient-note', 'Routing can use code, one or more model requests, or both. The task pays for its requests.'));
+    if (tool) container.append(made('p', 'recipient-note', 'The tool can make several model requests. The task pays for them.'));
     if (preview?.options_note) container.append(made('p', 'recipient-note', String(preview.options_note)));
     let chosen = null;
     const checker = preview?.checker;
@@ -159,6 +230,7 @@ export async function confirmRecipients({ preview, dialog = openConfirmDialog, d
     title = 'What goes to a server engine', confirmLabel = 'Confirm and save' } = {}) {
     if (!preview?.fingerprint) return false;
     const blocked = blockedChecker(preview);
+    const plugin = list(preview.recipients).some((row) => list(row.sends).some(isPluginSend));
     // Confirming with Safety's question unanswered chooses nothing for the owner: the dialog asks again.
     for (let unchosen = false; ; unchosen = true) {
         let view = null;
@@ -166,6 +238,7 @@ export async function confirmRecipients({ preview, dialog = openConfirmDialog, d
             title, confirmLabel: blocked ? 'OK' : confirmLabel, alert: blocked,
             body: blocked ? 'This change cannot be confirmed here. Nothing was saved.'
                 : unchosen ? 'Choose where Safety checks actions, or Cancel: nothing is saved until you confirm.'
+                    : plugin ? 'Confirm to allow these requests.'
                     : 'Nothing is saved until you confirm. Cancel changes nothing.',
             content: { label: 'What goes there', mount(container) { view = mountDisclosure(container, preview, { doc }); } },
         });

@@ -1247,6 +1247,8 @@ def _owner_update_settings(
             raise SettingsDocumentUnreadable(UNREADABLE_SETTINGS_REFUSAL) from exc
         # The Main chat's own Ultrafast: its confirmed write is judged here; any other write that moves it ends it.
         connection_plan = plan_connection_revisions(read_snapshot, document, to_write)
+        if complete_routing := getattr(transform, "complete_routing", None):
+            complete_routing(document, to_write, connection_plan)
         keep_chat_ultrafast(document, to_write, connection_plan, getattr(transform, "chat_ultrafast", None))
         _retire_revived_prior_routes(document, to_write)
         if present and not whole_document:  # each key keeps its place in the file, so a save that changes nothing

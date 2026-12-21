@@ -1111,13 +1111,14 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     kwargs.pop("schema_reader", None)  # the waiting route's reader belongs to its previous schemas
     if (reader := _main_schema_reader(ctx.tool_schemas, use_local=use_local)) is not None:
         kwargs["schema_reader"] = reader
+    from ouroboros.route_rules import helper_send
     from ouroboros.transport_custody import physical_attempt_tracker, single_physical_send, standard_retry_sink, track_physical_attempts
 
     # Any vision work belongs to this actual reprepare, outside both the Main
     # fit probe and the failed attempt's physical precondition/measurement —
-    # and outside Main's clock, send claim and Standard retry mark: a helper is not a Main request.
+    # and outside Main's clock, send claim, Standard retry mark and the lead's recipient pin: a helper is not a Main request.
     with (bind_physical_attempt_context(None), MainSendClock(None).bound(), single_physical_send(None),
-          track_physical_attempts(None), standard_retry_sink(None)):
+          track_physical_attempts(None), standard_retry_sink(None), helper_send()):
         kwargs["messages"] = _prepare_main_messages(
             ctx.messages, model=model, model_role=role,
             model_account_override=kwargs.get("model_account_override"),
@@ -1138,7 +1139,7 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     physical = bind_contribution_input(physical, kwargs, ctx.messages, ctx.tools._ctx) if physical is not None else None
     note_main_reprepare(ctx.accumulated_usage, physical, kwargs)
     predicate = hint.for_low(current_physical_attempt_predicate(), early_low) if hint is not None else current_physical_attempt_predicate()
-    return PreparedModelCall(kwargs, physical, predicate, lambda: _main_work_route_scope(ctx.tools._ctx, model, use_local))
+    return PreparedModelCall(kwargs, physical, predicate, lambda: _main_work_route_scope(ctx.tools._ctx, model, use_local, role))
 
 
 def map_at_parts(view: Any) -> bool:

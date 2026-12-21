@@ -121,9 +121,10 @@ def publish_lead(ctx: Any, **route: Any) -> None:
     if bus is None:
         return
     try:
+        routed = getattr(ctx, "model_routing_result", None)  # the routing rules' decision (``route_rules``)
         bus.put({"type": "work_lead", "task_id": str(ctx.task_id),
                  "task_attempt": int(getattr(ctx, "task_attempt", 1) or 1), "lead": fact,
-                 "lead_request_id": request_id})
+                 "lead_request_id": request_id, **({"model_routing_result": dict(routed)} if routed else {})})
     except Exception:
         log.warning("Could not publish the work's lead", exc_info=True)
         return
@@ -370,7 +371,7 @@ def lead_processing_fields(fact: Any = None, task: Mapping | None = None, *, que
 def chooser_words(basis: str, carrier: Any = None) -> str:
     words = {"room": "set by my human for this chat", "owner": "set by my human for this work",
             "owner_press": "selected by my human's press", "owner_words": "set by my human's words", "place": "set for this place",
-            "circle": "inherited from this circle", "mind": "chosen by me",
+            "circle": "inherited from this circle", "mind": "chosen by me", "rules": "chosen by my human's routing rules",
             "fallback": "fallback from Settings"}.get(basis, "")
     if basis == "room" and copied_fields(carrier):
         words = "the initial model of this room; my human did not choose it here"

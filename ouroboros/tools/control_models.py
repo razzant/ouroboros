@@ -199,8 +199,6 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
     # A start from a Presence carrier that is not the owner's private one speaks for that place: its conversation goes
     # with the work, so consciousness' consent must stand where it runs too, on a model of its own or on Main's.
     place = bool(presence_carrier) and not private
-    if not model and not place:
-        return {}, ""
     from ouroboros.consciousness_authority import WORK_KIND_CONSCIOUSNESS, is_consciousness_origin
     from ouroboros.remote_recipients import work_choice_refusal
     from ouroboros.route_choice import BINDING_REFUSAL, following_route
@@ -208,6 +206,9 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
     meta = getattr(ctx, "task_metadata", None) or {}
     caller_cons = is_consciousness_origin(meta) or meta.get("work_kind") == WORK_KIND_CONSCIOUSNESS
     is_cons = (bool(mine) and not private) or (not private and caller_cons and not (isinstance(owner_basis, dict) and owner_basis.get("basis") == "cited"))
+    if not model and not place:  # routing rules for owner work do not pass to the mind's own starts
+        from ouroboros.route_rules import start_intent
+        return ({}, "") if is_cons else start_intent(ctx, project_id)
     if not model:  # it follows Main, wherever Main runs now
         if refusal := work_choice_refusal(canonical_data_root(ctx), "", *following_route("main"), project_id=eff_pid,
                                           consciousness=is_cons, place=True):
@@ -243,7 +244,7 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
     if room["kind"] == "model" and (room["model"], room["use_local"]) == (choice["model"], choice["use_local"]):
         return {"lead": {"source": "room", "model": room["model"], "use_local": room["use_local"],
                          **({} if chosen else {"copied": True})}}, note
-    if chosen:  # a model the room only started with is not their choice for it
+    if chosen or room["kind"] == "rules":  # their routing rules bind as their model does; one it only began with not
         where = "this room" if project is not None else "the Main chat"
         raise ValueError(BINDING_REFUSAL.format(where=where))  # a room's again at admission, Main chat's here only
     return {"lead": lead}, note
@@ -253,6 +254,11 @@ def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "")
     """Refusal of this work's own switch ("" when allowed). An ordinary switch and Return judge the same actual role:
     the one this turn's calls run in, its primary's (``owner_model.primary_target``); with no recorded primary, ``lead``."""
     from ouroboros.remote_recipients import work_choice_refusal
+    from ouroboros.route_rules import keeps_local
+
+    if keeps_local(ctx, model, use_local):  # local-only routing rules: the cloud only by my human's own choice
+        return ("This work's routing rules keep it on this computer: only your human's own model choice for it "
+                "sends it to a model elsewhere. Nothing was switched.")
     primary = getattr(ctx, "primary_route", None)
     role = role or (str(primary.get("role") or "") if isinstance(primary, dict) else "")
     meta = getattr(ctx, "task_metadata", None) or {}

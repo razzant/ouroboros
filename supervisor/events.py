@@ -154,11 +154,16 @@ def _handle_work_lead(evt: Dict[str, Any], ctx: Any) -> None:
         attempt = waiter.attempt
     if evt.get("task_attempt") != attempt:
         return
+    routed = evt.get("model_routing_result")  # this attempt's routing decision rides its lead (``route_rules``)
     if direct is not None:
         direct.lead = dict(fact)
+        if isinstance(routed, dict):
+            direct.model_routing_result = dict(routed)
     else:
         meta["lead"] = dict(fact)
         meta["_lead_request_id"] = evt.get("lead_request_id")
+        if isinstance(routed, dict):
+            meta["model_routing_result"] = dict(routed)
 
 
 def _record_turn_receipt(evt: Dict[str, Any], ctx: Any, phase: str, task_attempt: int, holder: Any) -> None:

@@ -1049,6 +1049,10 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
             work["lead"] = current_row["lead"]
             if isinstance(current_row.get("processing"), dict):
                 work["processing"] = current_row["processing"]
+        from ouroboros.gateway.model_routing import result_view
+
+        if not (unproven or presence_turn or home.get("place_turn")) and (routed := result_view(current_row, durable)):
+            work["model_routing_result"] = routed
         cmid = str(room_row.get("client_message_id") or "")
         if cmid:
             work["client_message_id"] = cmid

@@ -48,7 +48,7 @@ from ouroboros.transport_custody import (LegacyResumeSend, ProcessingNotStarted,
                                          is_processing_refusal, note_standard_retry_answer, single_physical_send_active,
                                          single_send_claim, standard_retry_attempt)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
-from ouroboros.physical_attempt_context import defer_api_review_paid_stamp
+from ouroboros.physical_attempt_context import defer_api_review_paid_stamp, queue_wait_admission
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
     PhysicalAttemptCapture, PhysicalAttemptPreconditionFailed, PhysicalAttemptPreparationFailed,
@@ -622,31 +622,34 @@ class _ModelInvocation:
         self.io_lock = threading.Lock()
         self.outage_episode = None
 
-    def check_control(self, *, starting=False, before_create=False):
+    def check_control(self, *, starting=False, before_create=False, before_upload=False):
         """The caller supplies deadline/cancel policy; this seam transports it. Once a create may have been
         accepted, a helper's send window no longer applies: only the caller's own deadlines and controls end it."""
         with accepted_operation_scope() if self.create_attempted else contextlib.nullcontext():
             reason = self.interrupt_reason or (self.poll_control() if self.poll_control else None)
-            if not reason:
-                waiter = current_model_wait()
-                if waiter is not None:
-                    reason = waiter.control_reason(strict_current=True) if before_create else waiter.control_reason()
+            if not reason and (waiter := current_model_wait()) is not None:
+                reason = waiter.control_reason(strict_current=True) if before_create else waiter.control_reason()
         if not reason and (starting or before_create) and not self.create_attempted:
             # The first create is this route's send, so a caller's bound holds here even with no wait owner to
             # read it. A repeated create only rejoins its idempotent operation; a running one is never cancelled.
             remaining = dispatch_deadline_remaining_sec()
             if remaining is not None and remaining <= 0:
                 raise _PhysicalSendNotStarted("deadline")
+        if not reason and not self.create_attempted:  # nothing created yet: this work's routing rules (``lead_send``)
+            from ouroboros.route_rules import refuse_in_flight
+            refuse_in_flight(lambda problem: self.bind_credit_error(ClaudexorModelNotDispatched(problem, model_role=self.role)))
         if not reason and starting:
             try:
-                if model_handed_off(self.invocation_id):
+                admission = (contextlib.nullcontext() if model_handed_off(self.invocation_id)
+                             else launch_admission(current_usage_scope()))
+                with admission:
                     self.create_attempted = True
-                else:
-                    with launch_admission(current_usage_scope()):
-                        self.create_attempted = True
             except OwnerPauseRefused as exc:
                 reason = str(exc)  # prior create_attempted remains unknown, never unsent
         if not reason:
+            if (before_upload or starting and not self.posted) and self.role in ("model_router", "plugin_tool"):
+                if readmit := queue_wait_admission():
+                    readmit()  # fresh plugin consent after discovery/launch admission, never on an operation rejoin
             return
         cancellation = "not_requested"
         if self.operation_id:
@@ -737,8 +740,7 @@ class _ModelInvocation:
     def prepare(self, reservation, *, canonical_bytes: bytes, sha256: str, size_bytes: int):
         if self.gateway is None:
             self.open(reservation)
-        else:
-            self.check_control()  # opened before this send was checked (``binds_row``)
+        self.check_control(before_upload=True)  # also on an engine opened earlier (``binds_row``)
         try:
             self.request_ref = timed("daemon.upload", self.gateway.upload_model_request, canonical_bytes, sha256=sha256,
                                      size_bytes=size_bytes, idempotency_key=self.invocation_id)
@@ -756,11 +758,12 @@ class _ModelInvocation:
         """On a server engine, what this call carries must be consented for the recipient its gateway actually reached
         (``remote_recipients.admit_send``), refused typed before upload. A confirmed placement also binds the engine."""
         from ouroboros.delegate_start_claims import check_computer_model_gateway
+        from ouroboros.remote_recipients import admit_send
+        from ouroboros.routing_policy import admit_subscription_gateway
 
         check_computer_model_gateway(self.gateway, self.role, current_model_wait())
-        if self.target.get("connection"):
-            from ouroboros.remote_recipients import admit_send
-
+        model = str((self.target.get("capability_route") or {}).get("model") or self.target.get("usage_model") or "")
+        if not admit_subscription_gateway(self.gateway, model, self.role) and self.target.get("connection"):
             admit_send(self.gateway, self.target, self.role, waiter=current_model_wait())
 
     def bind_engine_identity(self) -> None:
