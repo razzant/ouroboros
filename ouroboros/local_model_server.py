@@ -219,7 +219,8 @@ def request_text_counts(manager: Any, texts, *, expected_port=None) -> dict:
     caller with more fragments is answered in several calls, each under its own inference lock, never in one
     oversized call. The evidence a count of a request is bound to (``measure_prepared_input``) binds every call and
     the answer. A typed refusal of one batch (``COUNT_TEXT_BUSY`` above all: a generation holds the engine) ends the
-    count with that refusal at once: this optional count never waits behind a generation.
+    count with that refusal at once: this optional count never waits behind a generation. Loss of the scoped lead's
+    approval before any batch withholds that batch and discards the partial count.
     """
     from ouroboros.local_model import local_dispatch_port
     from ouroboros.routing_policy import guard_local_target
@@ -242,7 +243,7 @@ def request_text_counts(manager: Any, texts, *, expected_port=None) -> dict:
         with requests.Session() as session:
             session.trust_env = False  # Owned loopback must not use an external proxy.
             for batch in count_text_batches(texts):
-                guard_local_target(f"http://127.0.0.1:{port}/v1")
+                guard_local_target(f"http://127.0.0.1:{port}/v1", recheck_lead=True)
                 response = session.post(f"http://127.0.0.1:{port}{COUNT_TEXT_PATH}", json={"texts": batch},
                                         timeout=5.0, allow_redirects=False)
                 if response.status_code != 200:

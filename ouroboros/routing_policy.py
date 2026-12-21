@@ -634,8 +634,8 @@ def unpinned():
         _SEND.reset(token)
 
 
-def guard_local_target(base_url: str | None) -> None:
-    """Keep a scoped local request on the owned launch of its approved model, including after a slot wait."""
+def guard_local_target(base_url: str | None, *, recheck_lead: bool = False) -> None:
+    """Keep a scoped local request on its approved launch. A batched count also rechecks the lead grant at each send."""
     from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal, require_physical_dispatch_window
 
     held = _SEND.get()
@@ -647,6 +647,9 @@ def guard_local_target(base_url: str | None) -> None:
         launch = get_manager().serving_artifact(for_routing=True)
         if (launch and str(base_url or "").rstrip("/") == f"http://127.0.0.1:{launch['port']}/v1"
                 and _sha(launch.get("selection")) == held["recipient"].get("local")):
+            if (recheck_lead and held["role"] == "lead"
+                    and _lead_grant(held["route"], _settings(None)) != held["recipient"]):
+                raise RoutingRecipientChanged("The chosen lead's recipient is no longer the one it was chosen with.")
             return
     require_physical_dispatch_window()
     raise RoutingRefusal(ROUTING_REFUSED, "The built-in runtime is not serving the confirmed model. "
