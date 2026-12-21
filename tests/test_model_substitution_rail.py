@@ -59,7 +59,7 @@ def call(client, messages=None):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_substituted_round_is_discarded_and_asked_again(setup, asynchronous):
+def test_substituted_round_is_discarded_and_asked_again(setup, asynchronous, monkeypatch):
     root, gateway, client = setup
     gateway.results = [substituted(), result()]
     gateway.dispatch = ["response_received"] * 2
@@ -86,6 +86,38 @@ def test_substituted_round_is_discarded_and_asked_again(setup, asynchronous):
     # Two settled physical attempts: the discarded generation was paid for too.
     rows = ledger_rows(root)
     assert len(rows) >= 2 and all(row["state"] == "settled" for row in rows)
+    from ouroboros.route_inspection import inspect_route
+
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["settled_calls"], stats["accepted_calls"], stats["failed_calls"]) == (2, 1, 1)
+    assert next(r for r in rows if r["attempt_id"] == row["physical_attempt_id"])["model_response"] == {
+        "outcome": "failed", "cause": "model_substituted"}
+    assert stats["duration_samples"] == 1
+
+
+def test_substitution_remains_a_failure_if_its_bill_cannot_be_settled(setup, monkeypatch):
+    from ouroboros.route_inspection import inspect_route
+
+    root, gateway, client = setup
+    gateway.results = [substituted(), result()]
+    gateway.dispatch = ["response_received"] * 2
+    settle = ua.settle_attempt
+
+    def lose_first(reservation, usage, **kwargs):
+        if reservation.attempt_id == gateway.creates[0]:
+            raise OSError("first settlement unavailable")
+        return settle(reservation, usage, **kwargs)
+
+    monkeypatch.setattr(ua, "settle_attempt", lose_first)
+    assert call(client)[1]["claudexor"]["route"]["model"] == "exact-model"
+    first, second = ledger_rows(root)
+    assert (first["state"], second["state"]) == ("unresolved", "settled")
+    assert first["model_response"] == {"outcome": "failed", "cause": "model_substituted"}
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"]) == (1, 1, 0)
+    assert stats["settled_calls"] == stats["duration_samples"] == 1
 
 
 def test_second_request_drops_the_substituting_account_preference(setup):

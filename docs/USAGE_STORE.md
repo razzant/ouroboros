@@ -307,23 +307,30 @@ not serialize publishers: simultaneous cold processes may each scan, and an olde
 still-fresh sample can replace a newer one. `published_at` can move backward; its
 half-hour validity is always counted from the original computation.
 
-For known spend across the installation, read `settled`, `confirmed` and
-`estimated` from `summaries WHERE scope='global' AND key=''`; inspect
-`unknown_unmetered` separately. Do not sum across scopes: the same attempt
-contributes to several. Imported `usage_baseline_group` rows can carry a string
-amount in `extra` with NULL `attempts.cost_usd`, so summing that column alone
-can undercount even the known spend.
+For installation spend, read `settled`, `confirmed`, `estimated` and separately
+`unknown_unmetered` from `summaries WHERE scope='global' AND key=''`. Attempts
+overlap across scopes; summing `attempts.cost_usd` also misses imported
+`usage_baseline_group` string amounts in `extra` where that column is NULL.
 
-In `[SUBTASK_OUTCOME].swarm_receipt`, `cost.attempts[]` names the tree's
-physical attempts (released sends have no `accounted_upper_bound_usd`);
-`supervisor_context_pressure[]` names the task's own `physical_context.round_id`.
-Read `attempts` via `query_data(op="sql", db="money")`: state, release `reason`,
-API `connection` (`"default"` or named), round, `candidate_manifest_ref` and
-`physical_failure` (`evidence_ref` opens the whole private source via
-`query_data(op="blob", sha256=...)`; `words` and `upstream` are redacted facts).
-`llm_api_error` joins those attempts (`physical_attempt_id`, `ledger_attempt_ids`)
-to the loop's classification. The installation's copy and the ledger/CAS
-outlive a task drive (`PERSISTENCE`).
+`[SUBTASK_OUTCOME].swarm_receipt` lists tree attempts in `cost.attempts[]`
+(released sends omit `accounted_upper_bound_usd`) and own `physical_context.round_id`
+in `supervisor_context_pressure[]`. Money SQL (`query_data`) exposes `attempts`:
+state, release `reason`, API `connection` (`"default"` or named), round,
+`candidate_manifest_ref` and `physical_failure` (redacted `words`/`upstream`,
+whole private source via `evidence_ref` and `query_data(op="blob", sha256=...)`).
+`llm_api_error` joins loop classifications via `physical_attempt_id` and
+`ledger_attempt_ids`. The installation copy and ledger/CAS outlive the task drive
+(PERSISTENCE).
+
+Claudexor's per-attempt `extra.model_response` holds `outcome` (`accepted`,
+`failed`, `unknown`), optional closed `cause` (including `model_substituted` and
+`response_rejected`) and integer HTTP `status` when reported. Usable incomplete
+chat counts as accepted; substitutions and rejected replies (including images
+with a problem or no images) count as failed. A refused attempt can have an
+open bill. Recovery records the same operation's outcome, retaining
+`physical_failure`. Reports use only the ledger; unconfirmed legacy outcomes
+remain unresolved. Claudexor duration samples span live create to accepted
+reply, excluding local queue and recovery time. No TTFT samples.
 
 A host refusal before the first credit-enabled create, including failure to save
 approval, records the attempt ID in `physical_failure`. A verified non-handoff

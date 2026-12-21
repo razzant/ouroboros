@@ -1,16 +1,17 @@
-"""Read one accepted Claudexor model operation, including from its original credit-enabled create identity.
+"""Project Claudexor model results and recover one operation by its original create identity.
 
 Use retained receipts and proven local refusal before reading the recorded engine. Never creates, cancels or resends.
 ``llm_claudexor`` owns the send and its live custody."""
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import time
 
-from ouroboros._usage_response import model_operation_usage
+from ouroboros._usage_response import ModelResponse, provider_cost_value, stamp_physical_timing
 from ouroboros.credit_admission_evidence import (
     FIELD as CREDIT_ADMISSIONS, OPERATION as CREDIT_OPERATION, from_dispatch, host_refused_create, raw_fields,
 )
@@ -18,6 +19,7 @@ from ouroboros.gateways.claudexor import (
     _READ_TIMEOUT_SEC, MODEL_OPERATION_LOOKUP_PATH, ClaudexorUnavailable,
     model_failure_evidence_supported, operation_query_supported,
 )
+from ouroboros.gateways.claudexor_images import image_result_data
 from ouroboros.observability import persist_call
 from ouroboros.utils import read_json_dict
 
@@ -96,6 +98,98 @@ def operation_dispatch_facts(payload: dict, detail: dict, result: dict) -> dict:
             **({"selection_reason": reason} if isinstance(reason, str) and reason else {}),
             **({"engine_until_dispatch_ms": round((dispatched - started).total_seconds() * 1000)}
                if started and dispatched and dispatched >= started else {})}
+
+
+def processing_failure(result: dict) -> bool:
+    problem = result.get("problem")
+    return isinstance(problem, dict) and problem.get("code") == "processing_unavailable"
+
+
+def result_rejection(result: dict, operation_state: str | None) -> str | None:
+    """One chat terminal test for delivery, density and the live or recovered receipt."""
+    problem = result.get("problem") or {}
+    if (result.get("outcome") == "failed" or operation_state == "cancelled"
+            or not isinstance(problem, dict) or processing_failure(result)):
+        return "operation"
+    return None if isinstance(result.get("message"), dict) else "message"
+
+
+def operation_receipt(result: dict, operation_state: str | None, *, dispatch_state=None, verified_images=None) -> dict:
+    """Project the result independently of pricing, using the same validation as delivery."""
+    from ouroboros.failure_classification import CLAUDEXOR_FAILURE_CAUSES
+    from ouroboros.llm_substitution import substitution_fact
+
+    outcome = result.get("outcome")
+    if operation_state == "cancelled" or dispatch_state == "unknown" or outcome not in ("completed", "incomplete", "failed"):
+        return {"outcome": "unknown"}
+    processing_rejected = verified_images is None and processing_failure(result)
+    if outcome == "failed" or processing_rejected:
+        problem = result.get("problem")
+        context = problem.get("context") if isinstance(problem, dict) else None
+        context = context if isinstance(context, dict) else {}
+        failure = context.get("failure")
+        cause = ("response_rejected" if processing_rejected else failure.get("cause")
+                 if isinstance(failure, dict) else None)
+        status = context.get("httpStatus")
+        receipt = {"outcome": "failed"}
+        if processing_rejected or isinstance(cause, str) and cause in CLAUDEXOR_FAILURE_CAUSES:
+            receipt["cause"] = cause
+        if type(status) is int and 100 <= status <= 599:
+            receipt["status"] = status
+        return receipt
+    if verified_images is not None:
+        rows, failures = verified_images
+        # The engine may say completed for HTTP 200 while rejecting the image result.
+        rejected = not rows or bool(failures) or result.get("problem") is not None
+    else:
+        if substitution_fact(result):
+            return {"outcome": "failed", "cause": "model_substituted"}
+        rejected = result_rejection(result, operation_state) is not None
+    return {"outcome": "failed", "cause": "response_rejected"} if rejected else {"outcome": "accepted"}
+
+
+def observed_model_result(result: dict, attempt_id: str, operation_state: str | None, *, image=False, dispatch_state=None,
+                          started_mono=None, received_mono=None) -> ModelResponse:
+    images = image_result_data(result) if image else None
+    observation = operation_receipt(result, operation_state, dispatch_state=dispatch_state, verified_images=images)
+    response = ModelResponse(result, attempt_id, observation)
+    if images is not None:
+        response.verified_images = images
+    if started_mono is not None:
+        stamp_physical_timing(response, started_mono, ended_mono=received_mono)
+    return response
+
+
+def model_operation_usage(result: dict, effort: dict | None = None, *, request_kind: str = "chat") -> tuple[dict, float | None, bool]:
+    """Normalize explicit model usage; never run the generic body-error/free branch."""
+    from ouroboros.effort_evidence import model_effort_usage
+
+    counters = result.get("usage") or {}
+    cost_evidence = result.get("cost") or {}
+    cash = provider_cost_value(cost_evidence.get("cashUsd"))
+    knowledge = cost_evidence.get("knowledge")
+    cost = cash if knowledge in {"exact", "estimated"} else None
+    if knowledge == "estimated" and cost is None:
+        cost = provider_cost_value(cost_evidence.get("estimatedUsd"))
+    if request_kind == "image":
+        # Image units are not text tokens; preserve evidence without invoking
+        # the ledger's text tariff estimator when cash knowledge is unknown.
+        return {"cost_basis": "image_generation", "cost_evidence": {
+            "usage": copy.deepcopy(counters), "cost": copy.deepcopy(cost_evidence)}}, cost, cost is not None and knowledge == "exact"
+    usage = {key: counters.get(native) for key, native in (
+        ("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
+        ("cached_tokens", "cached_input_tokens"), ("cache_write_tokens", "cache_write_tokens"),
+        ("reasoning_tokens", "reasoning_tokens"))}
+    usage.update(model_effort_usage(result, effort))
+    if isinstance(result.get("processing"), dict):
+        usage["processing"] = copy.deepcopy(result["processing"])
+    if cost_evidence:
+        usage["cost_evidence"] = copy.deepcopy(cost_evidence)
+    usage["total_tokens"] = (
+        int(usage["prompt_tokens"] or 0) + int(usage["completion_tokens"] or 0)
+        if all(usage[key] is not None for key in ("prompt_tokens", "completion_tokens")) else None
+    )
+    return usage, cost, cost is not None and knowledge == "exact"
 
 
 def capture_flags(operations: list) -> dict[str, bool]:
@@ -269,9 +363,17 @@ def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None, owned=
         outcomes = {"completed", "failed", "unknown"} if image else {"completed", "incomplete", "failed"}
         if not isinstance(result, dict) or result.get("outcome") not in outcomes:
             return "abandoned", evidence, None, False
+        response = observed_model_result(result, attempt_id, operation_state, image=image, dispatch_state=dispatch_state)
         kind = request.get("request_kind", "chat")
-        usage, cost, final = model_operation_usage(result, row.get("effort"), request_kind=kind)
-        return "settled", {**usage, **evidence}, cost, final
+        usage, cost, final = model_operation_usage(response, row.get("effort"), request_kind=kind)
+        _, outcome = response.model_observation
+        prior = row.get("model_response")
+        if outcome["outcome"] == "unknown" and isinstance(prior, dict) and prior.get("outcome") in ("accepted", "failed"):
+            outcome = prior  # the row's revision also fences this earlier observation
+        reported = ModelResponse({**usage, **evidence}, attempt_id, outcome)
+        if image:
+            reported.verified_image_source = raw, response.verified_images
+        return "settled", reported, cost, final
     finally:
         if gateway is not None and (gateway_factory is None or remote):
             gateway.close()
