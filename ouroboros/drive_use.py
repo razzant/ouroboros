@@ -275,6 +275,7 @@ class DriveUse:
         self.queue = queue if queue.owns_live_queue(root) else None
         self._queue_cache = None
         self._launches = {}
+        self._known = None  # a move's probe: the pass's read, whichever of its caches a family's own read replaces
         self._drive_ledgers = {}
         self._scope_reads = {}
         self._underived = None
@@ -289,6 +290,7 @@ class DriveUse:
 
         probe = DriveUse(self.root, self.live, moving=True, stop=self.stop)
         probe._facts, probe._launches, probe._drive_ledgers = self._facts, self._launches, self._drive_ledgers
+        probe._known = self._launches.get("read")
         probe._scope_reads, probe._underived = self._scope_reads, self._underived
         if probe.queue is not None and self.live is task_settlement_liveness:
             probe._ownership = TaskOwnershipRead(self.root, signed_result=probe._ownership_row)
@@ -537,15 +539,17 @@ class DriveUse:
         installation-wide ones did.
 
         The drive's files were published after the pass's read and before any read a move takes. A launch of
-        the family that such a read names and the pass's read did not was registered in between: it may have
-        written into the drive since, and once it has ended it leaves no hold of its own. That read answers
-        ``PROCESS_PENDING``; the next pass names the launch from its start and publishes what the drive holds then.
+        the family that such a read names and the pass's read did not was first seen in between: it may have
+        written into the drive since the files were saved (a read cannot tell when), and once it has ended it
+        leaves no hold of its own. That read answers ``PROCESS_PENDING``; the next pass names the launch from its
+        start and publishes what the drive holds then. One probe proves every work of a drive in turn, so the
+        measure is the pass's read the probe was given (``for_move``), not a cache a work's own read replaces.
         """
         launches = self._launches.get("read")
         if launches is None and not self.moving:
             launches = self._launches["read"] = self._read_launches()
             self._drive_ledgers.clear()  # which rows the union covered may have changed
-        known, reads = launches, 0
+        known, reads = (self._known if self.moving else launches), 0
         if launches is not None and any(launches.holds.get(task) for task in use.stamps):
             launches = None  # the pass's read may clear a family, never keep one
         if not self.moving:

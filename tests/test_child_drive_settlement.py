@@ -433,6 +433,22 @@ def _through(door, data, kind, guard=None):
 _FAMILY = sorted(("lead", TASK, "sibling"))
 
 
+def _older_releases_command(data, monkeypatch, task, pid):
+    """A local command of ``task`` as an older release recorded it: its record on disk, named by no ownership set
+    until the start's one import of inherited records indexes it."""
+    from ouroboros import workspace_executor
+
+    monkeypatch.setattr(workspace_executor, "invocation_binding", lambda: {})
+    monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _pid: "")
+    with monkeypatch.context() as older_release:
+        older_release.setattr(owned_shutdown, "record_executor_process", lambda *_: True)
+        path = workspace_executor._register_process(data, {
+            "record_type": "foreground", "executor_type": "local", "executor_id": "host", "task_id": task,
+            "root_task_id": "lead", "host_pid": pid})
+    assert path is not None and owned_shutdown.owned_records(data) == []
+    return path
+
+
 @pytest.mark.parametrize("carrier", ["ledger", "ownership_set", "pending"])
 @pytest.mark.parametrize("door", ["pass", "free"])
 @pytest.mark.parametrize("kind", ["headless", "task_drives"])
@@ -643,6 +659,74 @@ def test_two_works_in_one_drive_read_across_a_launch_elsewhere_keep_it_and_say_s
     assert _settle(data, drive)["status"] == "removed"
 
 
+@pytest.mark.parametrize("event", [
+    "seen_before_the_first_proof",  # this task's launch is registered after the files were saved, before the first proof
+    "seen_before_the_last_check",  # between that proof and its last check under the queue lock
+    "stale_hold_on_the_other_work",  # the pass's read names an ended launch of the other work; no launch elsewhere
+    "launch_elsewhere_only",  # nothing new for either work: the drive moves through the renewal
+])
+@pytest.mark.parametrize("door", ["pass", "free"])
+@pytest.mark.parametrize("kind", ["headless", "task_drives"])
+def test_every_work_of_a_shared_drive_is_measured_against_the_passs_read(tmp_path, monkeypatch, kind, door, event):
+    """One move proves every work whose task keeps a folder in the drive, one after another, on one probe. The
+    first work's own read replaces the probe's caches; the pass's read stays the measure for the next work all the
+    same: a launch of that work the pass's read did not name keeps the drive, and the next look saves the bytes
+    it wrote. With nothing new for either work the drive still moves, launches elsewhere or not."""
+    from ouroboros import platform_layer
+
+    data, drive = _finished_family(tmp_path, kind)
+    write_task_result(data, "alpha", "completed")  # an unrelated finished work; this task kept a folder under its name
+    artifacts.task_artifact_dir_path(drive, "alpha").mkdir(parents=True)
+    table = _process_table(monkeypatch)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid not in table)
+    notes = artifacts.task_artifact_dir_path(drive, TASK) / "notes.txt"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("before", encoding="utf-8")
+    _older_releases_command(data, monkeypatch, TASK, 7_455_321)  # this task's own; ended whenever a reader asks
+    other = {"pid": 7_455_999, "owner_task": "alpha", "purpose": "query_data", "scope": "task", "fingerprint": {"start_time": "born"}}
+    if event == "stale_hold_on_the_other_work":
+        table[other["pid"]] = "born"
+        assert owned_shutdown.record_ledgered_process(data, other)  # it runs while the pass reads the carriers
+    elsewhere = _Elsewhere(data, "ledger")
+    real_probe, real_read, proofs = drive_use.DriveUse.for_move, drive_use.DriveUse._read_launches, []
+
+    def last_write():
+        assert _canonical(data, "notes.txt").read_text(encoding="utf-8") == "before", "the files were saved first"
+        assert owned_shutdown.import_inherited_records(data) == 1
+        notes.write_text("after", encoding="utf-8")
+
+    def for_move(self):
+        proofs.append(len(proofs) + 1)
+        if proofs == [1] and event in ("seen_before_the_first_proof", "stale_hold_on_the_other_work"):
+            last_write()
+        return real_probe(self)
+
+    def read(self, owners=None):
+        assert not queue._queue_lock._is_owned(), "the custody union is never read under the queue lock"
+        launches = real_read(self, owners)
+        if owners is None and other["pid"] in table:  # once the pass has read the other work's launch running, it ends
+            del table[other["pid"]]
+            assert owned_shutdown.forget_ledgered_rows(data, [other])
+        return launches
+
+    monkeypatch.setattr(drive_use.DriveUse, "for_move", for_move)
+    monkeypatch.setattr(drive_use.DriveUse, "_read_launches", read)
+    guard = _queue_guard(lambda entry: entry == 1 and (
+        last_write() if event == "seen_before_the_last_check" else elsewhere() if event == "launch_elsewhere_only" else None))
+
+    report, row = _through(door, data, kind, guard)
+
+    if event == "launch_elsewhere_only":
+        assert "path" in row and not drive.exists() and guard.entries == [1, 2], report
+        assert _canonical(data, "notes.txt").read_text(encoding="utf-8") == "before"
+        return
+    assert row == {"task_id": TASK, "reason": drive_use.PROCESS_PENDING} and drive.is_dir(), report
+    assert guard.entries == ([1] if event == "seen_before_the_last_check" else []), "held by the proof, off the lock"
+    assert "path" in _through(door, data, kind)[1] and not drive.exists()
+    saved = {path.read_text(encoding="utf-8") for path in _canonical(data, "notes.txt").parent.glob("notes*")}
+    assert saved == {"before", "after"}, "the last bytes are in canonical custody, not only in the trash"
+
+
 def test_a_family_proven_again_meets_the_whole_barrier_again(tmp_path, monkeypatch):
     """Leaving the queue lock for another proof reopens everything the barrier closes, not the process carriers
     alone: a Continue claimed on the family while it is read again is refused by the next barrier."""
@@ -677,11 +761,12 @@ def test_a_family_proven_again_meets_the_whole_barrier_again(tmp_path, monkeypat
 @pytest.mark.parametrize(("kind", "door"), [("headless", "pass"), ("task_drives", "free")])
 def test_a_family_launch_the_pass_did_not_name_keeps_the_drive_until_its_files_are_published_again(
         tmp_path, monkeypatch, kind, door, registered, named_by):
-    """A move publishes the drive's files, then proves that no process of the family runs. A family launch that is
-    registered only after that publication may have written since, and an ended one leaves no hold of its own: the
-    drive stays under the family's own reason, and the next look publishes what the drive holds now. A launch the
-    pass's read already named, ended, keeps nothing: launches elsewhere still only make the move prove again."""
-    from ouroboros import platform_layer, workspace_executor
+    """A move publishes the drive's files, then proves that no process of the family runs. A family launch first
+    seen after the pass's read may have written since the files were saved, and an ended one leaves no hold of its
+    own: the drive stays under the family's own reason, and the next look publishes what the drive holds now. A
+    launch the pass's read already named, ended, keeps nothing: launches elsewhere still only make the move prove
+    again."""
+    from ouroboros import platform_layer
 
     data, drive = _finished_family(tmp_path, kind)
     table = _process_table(monkeypatch)
@@ -691,14 +776,7 @@ def test_a_family_launch_the_pass_did_not_name_keeps_the_drive_until_its_files_a
     notes.write_text("before", encoding="utf-8")
     pid = 7_455_321  # never in the table: whenever a reader asks, the family's command has already ended
     if named_by == "imported_record":
-        monkeypatch.setattr(workspace_executor, "invocation_binding", lambda: {})
-        monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _pid: "")
-        with monkeypatch.context() as older_release:  # it wrote the record and published it to no ownership set
-            older_release.setattr(owned_shutdown, "record_executor_process", lambda *_: True)
-            assert workspace_executor._register_process(data, {
-                "record_type": "foreground", "executor_type": "local", "executor_id": "host", "task_id": "sibling",
-                "root_task_id": "lead", "host_pid": pid}) is not None
-        assert owned_shutdown.owned_records(data) == []
+        _older_releases_command(data, monkeypatch, "sibling", pid)
 
     def register():
         if named_by == "imported_record":
