@@ -1500,3 +1500,60 @@ def test_telling_receipt_checks_the_last_question_and_the_reply_in_stored_order(
     facts = journal.get(result['node_id'])['metadata']['coverage_facts']
     assert facts['last_human'] == ([_ROOM] if delayed_reply else [])
     assert ("rooms whose last taken row is my human's with no reply of mine after it: 1" in result['effect']) == delayed_reply
+
+
+@pytest.mark.parametrize('legacy', [False, True], ids=['new', 'legacy'])
+def test_shared_digest_keeps_each_rooms_copy(tmp_path, monkeypatch, legacy):
+    x, y = _row(1, 'Shared message.', chat_id=777), _row(2, 'Main only.')
+    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, x, dict(x), [y])
+    for room, expected in ((_ROOM, [0, 2, 1]), ('777', [0, 2])):
+        assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, room)] == expected
+    writer = _context(tmp_path, task=_WORK)
+    selections = [(_ROOM, _address(x)), (_ROOM, _address(y)), ('777', _copy(x, 2))]
+    for room, addr in selections:
+        _follow(writer, room, addr, addr)
+    if legacy:
+        _omit_new_copy_pins(monkeypatch)
+    node = _write(writer, 'telling', over=[{'room_id': room, 'from': addr, 'to': addr}
+                                          for room, addr in selections])['node_id']
+    reader = _context(tmp_path, task='reader03')
+    listing = _memory_read(reader, node_id=node, members=True)
+    before = journal.log_path.read_bytes()
+    for room, first, last in _ROW_ARGS.findall(listing):
+        _follow(reader, room, first, last)
+    reads = memory_reading.record_of(reader)['rooms']
+    for room, expected in ((_ROOM, {0, 1}), ('777', {2})):
+        assert {pos for pos in range(3) if memory_reading.inside(reads[room]['read'], pos)} == expected, listing
+    assert journal.log_path.read_bytes() == before
+    scope = journal.get(node)['over']['scope']
+    assert scope['stream_span'] == [0, 2]
+    for room, pos in ((_ROOM, 0), ('777', 2)):
+        assert scope['rooms'][room].get('copies', {}) == ({} if legacy else {chat_chain.source_row_id(x): pos})
+
+
+@pytest.mark.parametrize('frontier, append_copy, expected', [
+    pytest.param(3, False, {0, 1, 2, 4}, id='open-copy'),
+    pytest.param(4, False, {0, 2, 3, 4}, id='no-open-copy'),
+    pytest.param(4, True, {0, 2, 4}, id='open-copy-without-provenance'),
+])
+def test_retained_open_to_considers_open_digest(tmp_path, frontier, append_copy, expected):
+    o, x, b, t = (_row(minute, text) for minute, text in (
+        (1, 'Opening.'), (2, 'A repeated row.'), (3, 'Later range opening.'), (5, 'Newest.')))
+    journal = _stored(tmp_path, o, x, b, dict(x), t)
+    assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': frontier}}).ok
+    # A79cdfe2 wrote the first occurrence per digest. {to:T} either held both X copies or held neither.
+    up_to, later, singleton = ({'room_id': _ROOM, 'to': _address(t)},
+                               {'room_id': _ROOM, 'from': _address(b), 'to': _address(t)},
+                               {'room_id': _ROOM, 'from': _address(o), 'to': _address(o)})
+    saved = journal.publish_telling(room_id=_ROOM, text='A retained telling with an ordinary open prefix.',
+                                    author=_author('own'), request=[up_to, later, singleton],
+                                    rooms={_ROOM: [chat_chain.source_row_id(row) for row in (t, x, b, o)]},
+                                    scope={'rooms': {_ROOM: {'from': _address(o), 'to': _address(t)}},
+                                           'stream_span': [0, 4]})
+    assert saved.ok, saved
+    if append_copy:  # an open copy outside the saved span might be newer than the telling: it proves neither choice
+        dialogue_store.append(tmp_path, 'chat', dict(x))
+    reader = _context(tmp_path, task='reader03')
+    listing = _memory_read(reader, node_id=saved.record['id'], members=True)
+    _, read = _follow_all(reader, listing)
+    assert {pos for pos in range(6) if memory_reading.inside(read, pos)} == expected, listing

@@ -200,16 +200,16 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
                           for room, held in bounded.items()}} if entries else {})}
 
 
-def _pinned(selectors: List[Dict[str, Any]], entries: List[Entry], filed: Mapping[Any, Any], *,
+def _pinned(selectors: List[Dict[str, Any]], taken: List[Tuple[str, Entry]], filed: Mapping[Any, Any], *,
             mixed_rooms: bool) -> set:
     """Name a selected copy whose historical scope, open membership or task binding might be lost. Reuse
     ``first_copies``' slots: an extra row in a slot can be a rival copy or another text at the same time."""
     wide = mixed_rooms or any(selector.get("to") and not selector.get("from") for selector in selectors)
     if len(selectors) < 2 or not wide and all(selector.get("task_ids") is None for selector in selectors):
         return set()
-    here = Counter(chat_chain.row_slot(row) for row in {pos: row for _address, row, pos in entries}.values())
-    return {entry[0]["row_sha256"] for entry in entries if (wide or entry[1].get("direction") == "in")
-            and len(filed.get(slot := chat_chain.row_slot(entry[1]), ())) > here[slot]}
+    here = Counter((room, chat_chain.row_slot(row)) for room, (_address, row, _pos) in taken)
+    return {address["row_sha256"] for room, (address, row, _pos) in taken if (wide or row.get("direction") == "in")
+            and len(filed.get(slot := chat_chain.row_slot(row), ())) > here[room, slot]}
 
 
 def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
@@ -417,7 +417,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
         scope=_scope(root, rooms_out, taken, held_records, bounded, first,
                      {ref for (_room, ref), copies in picked.items() if len(copies) > 1}
-                     | _pinned(selectors, entries, memo.get("slots", {}), mixed_rooms=len(asked_rooms) > 1)),
+                     | _pinned(selectors, taken, memo.get("slots", {}), mixed_rooms=len(asked_rooms) > 1)),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
         metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries),
                   "terminal_after_pos": ends, **chronicle_lead_metadata()})
