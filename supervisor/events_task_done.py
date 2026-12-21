@@ -563,8 +563,9 @@ def complete_saved_child_ending(root, tid, ending, disposition, *, may_send=None
         if attempt != ending.get("task_attempt") or not _stored_child(tid, result):
             return True  # readable different source; this obligation has no authority there
         done = {**carry_cost_meta(result), **{key: result[key] for key in (
-                    "parent_task_id", "root_task_id", "execution_owner", "reason_code", "artifact_status",
+                    "parent_task_id", "root_task_id", "execution_owner", "artifact_status",
                     "review_projection", "model_execution", "delegated_runs_unreconciled") if key in result},
+                "task_type": str(result.get("task_type") or ""), "reason_code": result.get("reason_code"),
                 "type": "task_done", "task_id": tid, "chat_id": ending["chat_id"], "status": result["status"],
                 "task_attempt": attempt, "outcome_axes": result.get("outcome_axes") or {}, "ts": utc_now_iso()}
         from supervisor.subagent_task_truth import enrich_task_done_event

@@ -207,15 +207,18 @@ def test_stopping_the_writer_returns_the_tick_to_its_synchronous_write(published
 
 
 def test_the_supervisor_loop_starts_the_writer_with_its_tick_publisher_and_stops_it_at_every_exit():
-    """Source-order pin (the shutdown tests' style): the writer starts right after the tick publisher is named and
-    stops on the shared exit line every loop exit reaches (restart, shutdown, crash death), beside the watchdog."""
+    """Source-order pin (the shutdown tests' style): the writer starts right after the tick publisher is named,
+    inside the ``try`` whose ``finally`` is the one exit line every loop exit reaches (restart, shutdown, crash
+    death, an exception out of the loop), where the watchdog stops and then the writer."""
     import server
 
     source = inspect.getsource(server._run_supervisor)
     loop = source.index("while not _restart_requested.is_set()")
-    exit_line = source.index("_watchdog_stop.set()  # every ordinary exit")
-    assert source.index("tick_publisher_started()") < source.index("start_queue_writer()") < loop
-    assert loop < exit_line < source.index("stop_queue_writer()") < source.rindex("_supervisor_thread = None")
+    guarded = source.index("    try:\n        tick_publisher_started()")  # the start sits inside the guarded block
+    exit_block = source.rindex("\n    finally:\n")  # the loop's own finally: the last one at the function's block level
+    exit_line = source.index("_watchdog_stop.set()", exit_block)
+    assert guarded < source.index("tick_publisher_started()") < source.index("start_queue_writer()") < loop
+    assert loop < exit_block < exit_line < source.index("stop_queue_writer()", exit_line) < source.rindex("_supervisor_thread = None")
 
 
 # ---- a failed write is answered once, not on every tick while its retry is on the disk (review F2) ----------------

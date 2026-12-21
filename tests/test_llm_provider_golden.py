@@ -754,6 +754,32 @@ def test_llm_provider_route_matches_golden(subtests):
             )
 
 
+@pytest.mark.parametrize("case_id", [
+    "anthropic.dispatch.http_error_param_retry",
+    "fallback.exception.mandatory_effort_floor_learned",
+])
+def test_retry_hint_without_a_matching_response_does_not_resend(case_id):
+    """Keep the earlier incomplete transport inputs as controls for the two successful retries."""
+    case = next(case for case in _CASES if case["id"] == case_id)
+    spec = copy.deepcopy(case["spec"])
+    first = spec["transport"][0]
+    if first["kind"] == "response":
+        # The old fake showed a hint in the exception preview but returned {} from json().
+        first["text"] = json.dumps(first.pop("json"))
+        url = case["expected"]["sends"][0]["url"]
+        refused = {"type": "HTTPError", "message": f"400 Bad Request for url {url}: {first['text']}"}
+    else:
+        # The exception alone cannot establish that no billable work preceded the refusal.
+        first.pop("body")
+        refused = {"type": "FixtureProviderError", "message": first["message"]}
+
+    observed = _observe(spec)
+    assert observed["raised"] == refused
+    assert observed["sends"] == case["expected"]["sends"][:1]
+    assert observed["physical_attempts"] == case["expected"]["physical_attempts"][:1]
+    assert observed["unused_script_steps"] == 1
+
+
 def test_openrouter_target_golden_ignores_ambient_connections(monkeypatch):
     case = next(case for case in _CASES if case["id"] == "target.openrouter_default")
     monkeypatch.setenv("OUROBOROS_CONNECTIONS", '[{"kind":"openrouter","name":"default","enabled":false}]')

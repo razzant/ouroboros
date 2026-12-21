@@ -697,13 +697,14 @@ def test_skill_injection_routes_the_accepted_reply_after_dequeue(tmp_path, monke
     server._process_bridge_updates(bridge, 0, ctx)
     assert len(routed) == 1
     reply = routed[0]["task_metadata"]["reply_reference"]
-    # The dispatch carrier may add a verified full source; the durable row keeps
-    # the compact canonical reference used for routing and history.
-    assert {key: value for key, value in reply.items() if key != "text"} == chat_rows(tmp_path)[-1]["reply_to"]
+    # The dispatch carrier may add a verified full source and its canonical author;
+    # the durable row keeps the compact canonical reference used for routing and history.
+    carried = ("text", "source_author")
+    assert {key: value for key, value in reply.items() if key not in carried} == chat_rows(tmp_path)[-1]["reply_to"]
     if mode in {"named", "unnamed"}:
-        assert reply["text"] == original["text"]
+        assert (reply["text"], reply["source_author"]) == (original["text"], "Ouroboros")
     else:
-        assert "text" not in reply
+        assert not any(key in reply for key in carried)
     assert reply["address"] == body["reply_to"] and reply["excerpt"] == excerpt
 
 

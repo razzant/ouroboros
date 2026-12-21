@@ -784,7 +784,8 @@ def test_a_selected_passage_reaches_every_member_whole_at_receipt_and_the_next_h
     """Immediate delivery from its first step: the owner's Reply to a passage goes through the real ingress, which
     captures the source's words and files before it saves the row. A retry taking an owed dispatch and startup recovery
     must use that capture. The source is unavailable before the host hands it to the tree's members, but every member
-    and its next helper still get the exact author, whole text and files. Clients see only the compact reference."""
+    and its next helper still get the exact author history named at acceptance, whole text and files. Clients see
+    only the compact reference."""
     import json
 
     from ouroboros.chat_references import stored_reply
@@ -863,6 +864,10 @@ def test_a_selected_passage_reaches_every_member_whole_at_receipt_and_the_next_h
     assert expected["text"] == full and expected.get("attachments", []) == files and expected["author"]
     label, role = ("You", "user") if source_kind == "owner-with-files" else ("Ouroboros", "assistant")
     assert expected["role"] == delivered["role"] == role and delivered["author_label"] == label
+    author = {"owner-with-files": "User [source=web]", "assistant-document": "Ouroboros (task t-root)",
+              "assistant": "Ouroboros"}[source_kind]
+    assert expected["author"] == author
+    assert delivered["source_author"] == author, "the author is captured with the bytes, as history names it"
 
     # 2. It becomes unreadable before anyone gets the carried copy or attempts another history read.
     monkeypatch.setattr("ouroboros.chat_chain.resolve_row", unavailable_source)
@@ -872,7 +877,7 @@ def test_a_selected_passage_reaches_every_member_whole_at_receipt_and_the_next_h
         assert entry["host_carried"] == {"went_to": ""}
         target = entry["owner_rows"][0]["_owner_reply_target"]
         assert target["text"] == full and target.get("attachments", []) == files
-        assert (target["author"], target["role"]) == (label, role), "history can no longer expand the accepted author label"
+        assert (target["author"], target["role"]) == (author, role), "history is unreadable; the accepted author stays"
         assert full not in json.dumps(entry["relay"]), "no client-visible field holds the source"
         assert not url or url not in json.dumps(entry["relay"])
     nanny, messages = _nanny(tmp_path), [{"role": "user", "content": "your assignment"}]
@@ -884,13 +889,13 @@ def test_a_selected_passage_reaches_every_member_whole_at_receipt_and_the_next_h
     held = held_owner_messages(nanny)[format_address(row_address(saved))]
     assert held["_owner_reply_target"]["text"] == full and held["_owner_reply_target"].get("attachments", []) == files
 
-    # 3. The next helper, and the one after it, read the accepted label and the whole text and files by value.
+    # 3. The next helper, and the one after it, read the accepted author and the whole text and files by value.
     child = _owner_root(tmp_path, governing_words_for_schedule(nanny))
     for rows in (governing_words_for_schedule(nanny)[FIELD], governing_words_for_schedule(child)[FIELD]):
         [target] = [row for row in rows if row["source"] == REPLY_TARGET]
-        assert (target["author"], target["text"], target.get("attachments", [])) == (label, full, files)
+        assert (target["author"], target["text"], target.get("attachments", [])) == (author, full, files)
         rendered = render_owner_words(rows, audience="child")
-        assert f"[{label}: the message my human replied to, not my human's words · {address}]\n{full}" in rendered
+        assert f"[{author}: the message my human replied to, not my human's words · {address}]\n{full}" in rendered
         assert UNREAD_TARGET not in rendered and attachments_line(files) in rendered + ("" if files else attachments_line(files))
         assert not url or url in rendered
         assert "Sender-selected passage of" in rendered and json.dumps(excerpt["text"]) in rendered

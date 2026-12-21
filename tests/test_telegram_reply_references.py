@@ -1507,6 +1507,61 @@ def test_an_exact_replys_turn_takes_its_own_address_first_and_leaves_the_rooms_b
     assert (method, form["reply_to_message_id"], form["allow_sending_without_reply"]) == ("sendMessage", card, False)
 
 
+@pytest.mark.parametrize("route", ["exact", "late", "explicit", "absent"])
+def test_a_required_answer_preserves_its_reply_destination_through_an_unreadable_route(owner_bot, monkeypatch, route):
+    from ouroboros import dialogue_store, store, task_results, task_store
+    from ouroboros.event_bus import CHAT_OUTBOUND
+    from ouroboros.owner_quiz import record_answered, record_asked
+    from ouroboros.task_results import write_task_result
+    from supervisor.message_bus import send_with_budget
+
+    chain = owner_bot
+    room, tid = chain.project["chat_id"], "saved-turn"
+    slack = {"kind": "slack", "conversation_id": "C1"}
+    chain.bus.activate_update_transport({"chat_id": room, "transport": slack})
+    if route == "late":
+        asker = "earlier-ask"
+        record_asked(chain.data, asker, quiz_id="q", question="Which columns?", options=["A", "B"], assumption="A")
+        record_answered(chain.data, asker, quiz_id="q", option_index=0, request_id="late-accepted",
+                        answer_source="skill:telegram", answer_surface=_ROOT_ADDRESS)
+        metadata = {"late_answer": {"task_id": asker, "quiz_id": "q"}}  # old turn without a snapshot
+        exact = {**_ROOT_ADDRESS, "host_address": "reply"}
+    elif route != "absent":
+        card = _helper_card(chain, "scheduled", "🗓️ Scheduled subagent helper (reviewer): check tables")
+        [(_, kwargs)], _source = _dispatch(chain, chain.says(67, "Which tables?", reply=card), monkeypatch)
+        metadata = kwargs["task_metadata"]
+        exact = metadata["exact_reply_transport"]
+    else:
+        metadata = {}
+    write_task_result(chain.data, tid, "completed", metadata=metadata, chat_id=room)
+    outbound = {"delivery_id": "final:saved-turn:result", "_is_direct_chat": True}
+    if route == "explicit":
+        outbound["transport"] = slack
+    read_document = task_store.read_document
+    blocked_id = asker if route == "late" else tid
+    blocked = route != "absent"
+
+    def read_with_busy_route(root, task_id, **kwargs):
+        if blocked and task_id == blocked_id:
+            raise store.StoreBusy("the saved turn route is temporarily unreadable", reason="contention")
+        return read_document(root, task_id, **kwargs)
+
+    monkeypatch.setattr(task_store, "read_document", read_with_busy_route)
+    monkeypatch.setattr(task_results, "read_document", read_with_busy_route)
+    prior = len(chain.events), len(chain.calls), sum(1 for _ in dialogue_store.iter_rows(chain.data, "chat"))
+    if route in ("exact", "late"):
+        with pytest.raises(store.StoreBusy) as refusal:
+            send_with_budget(room, "The orders tables.", task_id=tid, progress_meta=outbound, require_write=True)
+        assert refusal.value.before_room_send is True
+        assert (len(chain.events), len(chain.calls), sum(1 for _ in dialogue_store.iter_rows(chain.data, "chat"))) == prior
+        blocked = False
+    send_with_budget(room, "The orders tables.", task_id=tid, progress_meta=outbound, require_write=True)
+    [sent] = [evt for topic, evt in chain.events[prior[0]:] if topic == CHAT_OUTBOUND]
+    assert sent["transport"] == (exact if route in ("exact", "late") else slack)
+    assert sum(1 for _ in dialogue_store.iter_rows(chain.data, "chat")) == prior[2] + 1
+    assert chain.bus.chat_transport(room) == slack
+
+
 @pytest.mark.parametrize("root_state", ["live", "saved"])
 def test_d8_helper_uses_its_project_reply_roots_telegram_destination(owner_bot, monkeypatch, root_state):
     from ouroboros.event_bus import CHAT_OUTBOUND, CHAT_PHOTO, CHAT_QUIZ
