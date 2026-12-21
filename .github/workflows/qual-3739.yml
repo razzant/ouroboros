@@ -1,0 +1,180 @@
+name: Post-5783 repair qualification
+run-name: Post-5783 repair qualification · ${{ github.sha }}
+'on':
+  push:
+    branches: ['qa/3739-post-5783-20261221']
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: ${{ github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == '1' }}
+    name: qualify (${{ matrix.system }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux
+            os: ubuntu-24.04
+            python: .venv/bin/python
+          - system: windows
+            os: windows-latest
+            python: .venv/Scripts/python.exe
+    env:
+      QA_REPOSITORY: razzant/ouroboros
+      QA_BRANCH: qa/3739-post-5783-20261221
+      QUAL_PARENT: b4f16dc053fca9d015c3416d349827485eb5631b
+      QUAL_CANDIDATE: 900a0312549004b0ea57fd3bf2809c2efe5edcfc
+      QUAL_TREE: 1b44878fef2bebc1fa32a325adee1aebaa0b9940
+      QUAL_TOOL_SHA256: 11de0b8aabe1a3f9865c3603d39e745296c1a3f4a997c90238d884171253f916
+      QUAL_SYSTEM: ${{ matrix.system }}
+      GIT_OPTIONAL_LOCKS: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Admit the first attempt on the new qualification branch
+        timeout-minutes: 1
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT" = "$QA_REPOSITORY:push:1"
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          [[ "$QA_BRANCH" =~ ^qa/3739-[a-z0-9-]+$ ]]
+          test "$GITHUB_REF" = "refs/heads/$QA_BRANCH"
+          test "$BEFORE:$AFTER:$GITHUB_WORKFLOW_SHA" = "0000000000000000000000000000000000000000:$GITHUB_SHA:$GITHUB_SHA"
+          for value in "$QUAL_PARENT" "$QUAL_CANDIDATE" "$QUAL_TREE"; do
+            [[ "$value" =~ ^[0-9a-f]{40}$ ]]
+          done
+          [[ "$QUAL_TOOL_SHA256" =~ ^[0-9a-f]{64}$ ]]
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 8
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind carrier, product tree and Development first-parent chain
+        id: subject
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $QUAL_CANDIDATE"
+          test "$(git rev-list --parents -n 1 "$QUAL_CANDIDATE")" = "$QUAL_CANDIDATE $QUAL_PARENT"
+          test "$(git rev-parse "$QUAL_CANDIDATE^{tree}")" = "$QUAL_TREE"
+          git rev-list --first-parent refs/remotes/origin/ouroboros | grep -Fx "$QUAL_PARENT" > /dev/null
+          expected=$(printf 'A\t.github/qual-3739.py\nA\t.github/workflows/qual-3739.yml')
+          observed=$(git diff --no-ext-diff --no-renames --name-status "$QUAL_CANDIDATE" "$GITHUB_SHA" -- | LC_ALL=C sort)
+          test "$observed" = "$expected"
+          for path in .github/qual-3739.py .github/workflows/qual-3739.yml; do
+            [[ "$(git ls-tree "$GITHUB_SHA" -- "$path")" == '100644 blob '* ]]
+          done
+          git show "$GITHUB_SHA:.github/qual-3739.py" > "$RUNNER_TEMP/qual-3739.py"
+          test "$(sha256sum < "$RUNNER_TEMP/qual-3739.py" | cut -d' ' -f1)" = "$QUAL_TOOL_SHA256"
+          git checkout --detach "$QUAL_CANDIDATE"
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        timeout-minutes: 25
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        timeout-minutes: 4
+        with:
+          node-version: '22'
+      - name: Set up Windows POSIX test utilities
+        id: posix_tools
+        if: ${{ matrix.system == 'windows' }}
+        timeout-minutes: 10
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: MSYS
+          release: false
+          update: true
+          install: rsync
+      - name: Select Windows POSIX test utilities
+        if: ${{ matrix.system == 'windows' && steps.posix_tools.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: pwsh
+        run: '"${{ steps.posix_tools.outputs.msys2-location }}\usr\bin" >> $env:GITHUB_PATH'
+      - name: Resolve the static selection and verify lane ownership
+        id: plan
+        timeout-minutes: 3
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" plan
+      - name: Check the locked interpreter, plugins, source-only imports and encoding facts
+        id: ready
+        if: ${{ steps.plan.outcome == 'success' }}
+        timeout-minutes: 3
+        run: ${{ matrix.python }} -I "$RUNNER_TEMP/qual-3739.py" ready
+      - name: Selector control, the one id with a colon pair inside its parameter
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 10
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" cli
+      - name: The 49 exact ids and the flaky test, from an id list
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 34
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" exact
+      - name: Flaky test, fresh process 1
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 9
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" flaky-1
+      - name: Flaky test, fresh process 2
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 9
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" flaky-2
+      - name: Flaky test, fresh process 3
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 9
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" flaky-3
+      - name: Adjacent progress, delivery, shutdown and final-answer controls
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 24
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" adjacent
+      - name: Size and first-request growth against the exact parent
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.system == 'linux' }}
+        timeout-minutes: 30
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" size
+      - name: History cost at k=30
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.system == 'linux' }}
+        timeout-minutes: 10
+        run: ${{ matrix.python }} -I -S "$RUNNER_TEMP/qual-3739.py" cost
+      - name: Reconcile receipts
+        id: summary
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          LOCKED_ENVIRONMENT: ${{ steps.python.outcome }}
+          STATIC_SELECTION: ${{ steps.plan.outcome }}
+          RUNTIME_CHECK: ${{ steps.ready.outcome }}
+        run: |
+          printf '\nLocked environment: **%s**; static selection: **%s**; runtime precheck: **%s**.\n' \
+            "$LOCKED_ENVIRONMENT" "$STATIC_SELECTION" "$RUNTIME_CHECK" >> "$GITHUB_STEP_SUMMARY"
+          for py in "${{ matrix.python }}" python3 python; do
+            if command -v "$py" > /dev/null 2>&1; then exec "$py" -I -S "$RUNNER_TEMP/qual-3739.py" summary; fi
+          done
+          exit 2
+      - name: Upload scoped receipts
+        id: upload
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        timeout-minutes: 5
+        with:
+          name: qual-3739-${{ matrix.system }}-${{ env.QUAL_CANDIDATE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qual-3739-public
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record the artifact identity
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        timeout-minutes: 1
+        env:
+          UPLOAD: ${{ steps.upload.outcome }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          printf '\nArtifact upload: **%s**; ID `%s`; digest `%s`.\n' \
+            "$UPLOAD" "${ARTIFACT_ID:-unavailable}" "${ARTIFACT_DIGEST:-unavailable}" >> "$GITHUB_STEP_SUMMARY"
+          test "$UPLOAD" = success && test -n "$ARTIFACT_ID" && test -n "$ARTIFACT_DIGEST"
