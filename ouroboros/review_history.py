@@ -831,8 +831,9 @@ def wave_history_input(drive_root: Any, facts: dict, subject: dict, record_id: s
             f"wave input binding could not be read ({type(exc).__name__})", record_id=record_id)]}
 
 
-def _needs_original_run_answer(seat, raw=None):
-    """Explicit history reads can fill a source gap, never recompute the seat's recorded verdict."""
+def needs_original_run_answer(seat, raw=None):
+    """Explicit history reads can fill a source gap, never recompute the seat's recorded verdict; a late room mark asks
+    the same of a seat (``review_seat_outcome.bound_run_answer``)."""
     from ouroboros.review_ledger import seat_open
 
     held = seat.get("original_run_answer") or {}
@@ -865,19 +866,10 @@ def _comparable(answer):
     return {**answer, "earlier_assistant_output": {k: v for k, v in earlier.items() if k not in ("text", "source")}}
 
 
-def retain_original_run_answers(ctx, attempt, record, result):
-    """Append only separately attested native output, already masked by its reader, as the masked copy it is
-    (``review_session_custody.answer_words``: the source's bytes are never confirmed); a run that kept only a preview
-    leaves a named gap and no words. An earlier assistant output is kept beside it as its own masked source, or as its
-    named gap; a source that could not be retained establishes nothing, so a later collection tries again. The record
-    must bind this attempt: a commit gate's by the gate's staged binding, any other wave's by its frozen subject. The
-    review decision keeps its own sources and quorum."""
-    from ouroboros import review_ledger as ledger
-    from ouroboros.review_operation import retained_original_run_answer
-    from ouroboros.review_waiting import ReviewRecordUnreadable, revise_readable
-
-    drive = ledger.ledger_root(ctx)
-    subject = result.get("subject") or {}
+def run_answer_binding(attempt, record, subject):
+    """``(retry_key, review_contract, root_task_id)`` when ``record`` binds this attempt, else None: a commit gate's by
+    the gate's staged binding, any other wave's by its frozen ``subject``. A seat's run answer is read under it alone,
+    by explicit history and by a late room mark alike."""
     fingerprints = record.get("fingerprints") or {}
     retry = fingerprints.get("retry_key") or attempt.review_retry_key
     contract = fingerprints.get("review_contract") or attempt.review_contract_fingerprint
@@ -890,6 +882,24 @@ def retain_original_run_answers(ctx, attempt, record, result):
                 (attempt.review_retry_key, retry), (attempt.review_contract_fingerprint, contract),
                 (attempt.root_task_id, root_task)))):
         return None
+    return retry, contract, root_task
+
+
+def retain_original_run_answers(ctx, attempt, record, result):
+    """Append only separately attested native output, already masked by its reader, as the masked copy it is
+    (``review_seat_outcome.answer_words``: the source's bytes are never confirmed); a run that kept only a preview
+    leaves a named gap and no words. An earlier assistant output is kept beside it as its own masked source, or as its
+    named gap; a source that could not be retained establishes nothing, so a later collection tries again. The record
+    must bind this attempt (``run_answer_binding``). The review decision keeps its own sources and quorum."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_operation import retained_original_run_answer
+    from ouroboros.review_waiting import ReviewRecordUnreadable, revise_readable
+
+    drive = ledger.ledger_root(ctx)
+    subject = result.get("subject") or {}
+    if (bound := run_answer_binding(attempt, record, subject)) is None:
+        return None
+    retry, contract, root_task = bound
     task, rid = attempt.task_id, result["record_id"]
     roster = {}
     for row in attempt.triad_raw_results or []:
@@ -904,7 +914,7 @@ def retain_original_run_answers(ctx, attempt, record, result):
         if sid in roster and len(matching) != 1:
             continue
         raw = matching[0] if matching else {"slot_id": sid, "operation_id": operation}
-        if not _needs_original_run_answer(seat, raw):
+        if not needs_original_run_answer(seat, raw):
             continue
         try:
             answer = retained_original_run_answer(drive, task_id=task, surface="multi_model_review", row=raw,
@@ -935,7 +945,7 @@ def retain_original_run_answers(ctx, attempt, record, result):
         changed = False
         for seat in current["rows"]:
             answer, raw = found.get((seat["seat_id"], seat.get("operation_id")), (None, None))
-            if (answer and _needs_original_run_answer(seat, raw) and current["subject"] == subject
+            if (answer and needs_original_run_answer(seat, raw) and current["subject"] == subject
                     and _comparable(answer) != _comparable(seat.get("original_run_answer") or {})):
                 seat["original_run_answer"] = answer
                 if answer.get("source") and answer["source"] not in seat.get("source_refs", []):
@@ -953,10 +963,12 @@ def retain_original_run_answers(ctx, attempt, record, result):
         return None
 
 
-def _read_back(ctx, task, seat, words, role):
+def _read_back(ctx, task, seat, words, role, raise_unread=False):
     """``words`` with their text read back whole, ``None`` when their provenance, role, owner or the copy's own identity
-    (``copy_sha256``/``copy_chars`` against the retained source) disagrees, or with a ``source_gap`` when unreadable."""
+    (``copy_sha256``/``copy_chars`` against the retained source) disagrees, or with a ``source_gap`` when unreadable;
+    ``raise_unread``: a read that may still heal (``review_seat_outcome.read_gap``) raises instead."""
     from ouroboros import review_ledger as ledger
+    from ouroboros.review_seat_outcome import read_gap
 
     source, named = words.get("source") or {}, words.get("copy_sha256")
     if (words.get("provenance") != "redacted_copy" or source.get("role") != role
@@ -967,14 +979,17 @@ def _read_back(ctx, task, seat, words, role):
     try:
         return {**words, "text": ledger.read_source(ledger.ledger_root(ctx), task, source).decode("utf-8")}
     except (OSError, ValueError, KeyError) as exc:
+        if raise_unread and read_gap(exc):
+            raise
         return {**words, "source_gap": str(exc)}
 
 
-def read_original_run_answers(ctx, task, rows):
+def read_original_run_answers(ctx, task, rows, *, raise_unread=False, halt=lambda: None):
     """Read each retained run answer back whole, its earlier assistant output too. An entry whose provenance, role,
     operation, owner or the copy's own identity disagrees proves nothing and is dropped (an earlier answer's stays a
     named gap beside its final); an unreadable source stays a named gap, and so does a run that kept only a preview
-    (``unavailable``), which carries no words to read."""
+    (``unavailable``), which carries no words to read. ``raise_unread``: a source that may still read raises, so its
+    reader keeps its duty owed rather than settling on that gap. ``halt``: a late duty's Stop, asked between the two."""
     for seat in rows:
         answer = seat.get("original_run_answer")
         if not answer:
@@ -984,16 +999,17 @@ def read_original_run_answers(ctx, task, rows):
             continue
         earlier = answer.get("earlier_assistant_output")
         if isinstance(earlier, dict) and earlier.get("source"):
-            earlier = _read_back(ctx, task, seat, earlier, _EARLIER_ANSWER_ROLE) or {
+            earlier = _read_back(ctx, task, seat, earlier, _EARLIER_ANSWER_ROLE, raise_unread) or {
                 "source_gap": "the retained earlier assistant output failed its identity check"}
             answer = {**answer, "earlier_assistant_output": earlier}
+            halt()  # Stop may arrive during that read: the final is another source
         if _unavailable(answer):
             if {"source", "text"} & set(answer):
                 seat.pop("original_run_answer")
             else:
                 seat["original_run_answer"] = answer
             continue
-        final = _read_back(ctx, task, seat, answer, _RUN_ANSWER_ROLE)
+        final = _read_back(ctx, task, seat, answer, _RUN_ANSWER_ROLE, raise_unread)
         if final is None:
             seat.pop("original_run_answer")
         else:

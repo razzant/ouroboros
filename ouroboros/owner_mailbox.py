@@ -538,6 +538,76 @@ def acknowledge_transcript_entry(
     return True
 
 
+def accepted_mail_words(row: dict) -> str:
+    """The verified inbound row's exact words for mail, apart from a display-only attachment placeholder."""
+    return "" if row.get("text_placeholder") is True else row["text"]
+
+
+def _retained_mail_source(ctx: Any, witness: Any, ref: Any, client_message_id: str,
+                          text: str, attachment_authority: Any) -> Optional[dict]:
+    """An already accepted row in local owner mail is usable only for that exact canonical source."""
+    from ouroboros.dialogue_store import ROW_SHA_KEY
+    from ouroboros.owner_relay import owner_row_source, owner_source_row
+    from ouroboros.project_dialogue import owner_message_ref_is_valid
+    from ouroboros.tool_access_paths import optional_canonical_data_root
+
+    if not (isinstance(witness, dict) and isinstance(row := witness.get("row"), dict)
+            and (root := optional_canonical_data_root(ctx)) is not None and witness.get("root") == str(root)
+            and owner_message_ref_is_valid(ref) and ref.get("row_sha256") and client_message_id
+            and row.get("direction") == "in" and row.get("client_message_id") == client_message_id
+            and isinstance(row.get("text"), str)
+            and ROW_SHA_KEY not in row and owner_source_row(row) == row):
+        return None  # named ingress carries the full canonical row, never a projected row's digest as proof of its bytes
+    if owner_row_source(row)[0] != ref:
+        return None
+    if not isinstance(attachment_authority, dict) or any(
+            row.get(key) != attachment_authority.get(key) for key in ("late_answer", "card_press")):
+        return None  # copying a valid owner's words does not authorize another card or its choice
+    words = accepted_mail_words(row)
+    if text != words:
+        from ouroboros.server_owner_routing import mailbox_attachment_note
+
+        # Only the host's reproducible rendering of the staged files may trail the accepted body.
+        if text != words + mailbox_attachment_note(attachment_authority):
+            return None
+    return row
+
+
+def stamp_owner_delivery(
+    owner_ctx: Any, *, msg_id: str, client_message_id: str, text: str, ts: str, source_ref: Any = None,
+    origin_suppressed: bool = False, reply: Any = None, origin_message_row: Any = None, attachment_authority: Any = None,
+) -> Any:
+    """Record the latest owner message this turn actually DRAINED (latest wins); returns the chat row held for it.
+
+    The steer relay reads this fact to attach its acknowledgement to the owner
+    message delivered this round. Receipt identity does not grant owner authority:
+    a task's relay remains task-authored, including during this drain window.
+    Only owner DIALOGUE stamps it: typed controls (task messages, quiz answers,
+    hurry, finalize-now, revocations) are not the owner's steering text, and a
+    message merely WRITTEN to a mailbox has not been delivered at all. The fact
+    lives for one drain: ``_drain_incoming_messages`` clears it before reading
+    the mailbox, so a later relay cannot borrow an earlier round's receipt identity.
+    """
+    if owner_ctx is None:
+        return None
+    from ouroboros.chat_chain import format_address
+    from ouroboros.owner_relay import owner_row_identity, retain_owner_message
+
+    retained = (_retained_mail_source(owner_ctx, origin_message_row, source_ref, client_message_id, text, attachment_authority)
+                if origin_message_row is not None else None)
+    if origin_message_row is not None and (retained is None or origin_suppressed):
+        return None  # invalid new witness: context only; never move the last owner-delivery stamp
+    held = None if origin_suppressed else retain_owner_message(
+        owner_ctx, row=retained, client_message_id=client_message_id, source_ref=source_ref, direct=True, reply=reply)
+    identity = owner_row_identity(held) if held else None
+    owner_ctx.last_owner_delivery = {
+        "msg_id": msg_id, "client_message_id": client_message_id, "text": text, "ts": ts,
+        **({"origin_suppressed": True} if origin_suppressed else {}),
+        **({"chat_id": identity["chat_id"], "source_row_address": format_address(identity)} if identity else {}),
+    }
+    return held
+
+
 def write_owner_message(
     drive_root: pathlib.Path,
     text: str,
@@ -560,6 +630,7 @@ def write_owner_message(
     once: bool = False,
     attachment_route: Optional[Dict[str, Any]] = None,
     require_absent_on_failure: bool = False,
+    origin_message_row: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Write an owner message or typed control entry to a task's mailbox.
 
@@ -580,6 +651,7 @@ def write_owner_message(
     ``reply_reference``: the door's typed reference to the message these words reply to.
     ``origin_message_ref`` / ``origin_suppressed``: the door's source or known absence, separate from Reply and ``msg_id``.
     ``require_absent_on_failure`` protects the sole reader when its visible row might outlive a failed append receipt.
+    ``origin_message_row``: the verified live door's canonical row by value, in this private mailbox only.
     """
     from ouroboros.install_identity import StoreForeign, require_owned_root
     from ouroboros.store import StoreError
@@ -610,6 +682,8 @@ def write_owner_message(
         entry["origin_suppressed"] = True
     elif origin_message_ref is not None:
         entry["origin_message_ref"] = dict(origin_message_ref)
+        if kind == KIND_OWNER_TEXT and origin_message_row is not None:
+            entry["origin_message_row"] = origin_message_row
     from ouroboros.owner_quiz import late_answer_ref
 
     if quiz_delivery:
@@ -1171,7 +1245,8 @@ def drain_owner_entries(
                 # Carry the host's typed source and delivery facts through the drain, by value.
                 for relay_field in ("relay", "owner_rows", "source_task_id", "source_row", "quiz_delivery", "card_delivery",
                                     "card_press", "relay_canonical_root", "sender_origin", "reply_reference", "host_carried",
-                                    "origin_message_ref", "origin_suppressed", "work_reply", "work_reply_fallback"):
+                                    "origin_message_ref", "origin_message_row", "origin_suppressed", "work_reply",
+                                    "work_reply_fallback"):
                     if relay_field in entry:
                         drained[relay_field] = entry[relay_field]
                 if isinstance(entry.get("late_answer"), dict):

@@ -578,8 +578,11 @@ def test_cold_paired_output_uses_only_the_saved_question_without_a_model(tmp_pat
     if case == "narrative":
         assert actor["usage"]["verdict_method"] == "paired_verdict_unavailable"
         assert actor["raw_text"] == "" and not actor["quorum_contribution"]
+        # #3813 R3 (b): both texts reach the room, voting nothing; the receipt keeps them in its message alone
+        assert actor["usage"]["paired_output"] == {"votes": False, "final": {"text": text}, "earlier": {"text": earlier}}
+        assert "paired_output" not in read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]["usage"]
     else:
-        assert actor["usage"]["verdict_method"] == "strict"
+        assert actor["usage"]["verdict_method"] == "strict" and "paired_output" not in actor["usage"]
         assert list(actor["outcome"]["answers"]) == [part]
         assert actor["outcome"]["answers"][part]["verdict"] == "PASS"
 
@@ -726,7 +729,8 @@ def test_a_saved_final_counts_only_once_its_earlier_answer_was_looked_for(tmp_pa
     one read against the run's own terminal before the seat counts. One that records its look reads nothing more."""
     from ouroboros.observability import persist_call
     from ouroboros.review_dispatch import review_operation_binding
-    from ouroboros.review_session_custody import _SESSION_ANSWER, delivered_answer
+    from ouroboros.review_seat_outcome import SESSION_ANSWER_CHECKPOINT
+    from ouroboros.review_session_custody import delivered_answer
 
     final = json.dumps([{"item": "completeness", "verdict": "PASS", "severity": "advisory", "reason": "14 tests passed"}])
     detail, opted = _paired_terminal(final, "The latch is missing (critical).")
@@ -739,7 +743,8 @@ def test_a_saved_final_counts_only_once_its_earlier_answer_was_looked_for(tmp_pa
     roster = run["slot_roster"][0]
     slot = ReviewSlot(**{**roster, "route": ReviewRouteKind(roster["route"])})
     binding = review_operation_binding(ReviewRequest(**copy.deepcopy(run["request"])), slot, "op-session")
-    persist_call(tmp_path, task_id=TASK, call_id=f"op-session_{_SESSION_ANSWER}", call_type=_SESSION_ANSWER,
+    persist_call(tmp_path, task_id=TASK, call_id=f"op-session_{SESSION_ANSWER_CHECKPOINT}",
+                 call_type=SESSION_ANSWER_CHECKPOINT,
                  keep_raw=False, manifest={"review_operation_binding": binding,
                                            "verified_answer": delivered_answer(detail["primaryOutput"], final)},
                  payload={"run_id": "run-live", "invocation_id": "inv-op-session", "text": final,
@@ -753,6 +758,126 @@ def test_a_saved_final_counts_only_once_its_earlier_answer_was_looked_for(tmp_pa
     else:
         assert not [call for call in calls if call[0] in {"catalog", "get_earlier"}]
         assert actor["usage"]["verdict_method"] == "strict" and actor["outcome"]["answers"]["result"]["verdict"] == "PASS"
+
+
+class _FinalArtifactGateway(ObservingGateway):
+    """The owned daemon whose artifact reads of the final do in turn what ``served`` holds: raise the exception there,
+    else serve those bytes. It offers no earlier-output read, so any look for the earlier answer fails the test."""
+
+    def __init__(self, detail, calls, served):
+        super().__init__(detail, calls)
+        self.served = served
+
+    def get_run_artifact(self, run_id, path):
+        self.calls.append(("artifact", path))
+        outcome = self.served.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+@pytest.mark.parametrize("heal", ["served", "gone"])
+def test_a_stopped_runs_whole_output_stays_owed_while_its_artifact_read_may_still_succeed(
+        tmp_path, forbid_effects, monkeypatch, heal):
+    """#3813: a cancelled run reported its findings truncated, with a valid artifact path, and the artifact GET timed
+    out once. That read stays owed at $0: the seat defers without a receipt, and the next pass keeps the whole findings
+    as the stop's transcript. An artifact that can never be read still closes the seat with its named gap."""
+    from ouroboros.observability import call_manifest_path, read_call_payload
+    from tests._terminal_answer_pair import B_PATH, meta, permanent, transient
+
+    findings = "1. lock.py:2 lacks the latch (critical).\n" + "Other notes stay advisory.\n" * 30
+    detail = {"summary": {"state": "cancelled", "outputConformance": "",
+                          "failure": {"code": "run_cancelled", "safeMessage": "The run was cancelled"}},
+              "primaryOutput": meta(B_PATH, findings, preview=findings[:40])}
+    calls = []
+    second = findings.encode() if heal == "served" else permanent("the stop's artifact")
+    gateway = _FinalArtifactGateway(detail, calls, [transient("the stop's artifact"), second])
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
+    _started(tmp_path, run_id="run-stopped")
+    actor, fact = _collect(_session_run(), tmp_path, _ctx(tmp_path))
+    assert fact == review_operation.DEFERRED and actor["operation_state"] not in {"custody_lost", "late_settled"}, actor
+    for receipt in ("op-session_response", "op-session_error"):
+        assert not call_manifest_path(tmp_path, TASK, receipt).exists(), f"an owed read keeps no {receipt}"
+    assert not actor.get("quorum_contribution") and not actor.get("raw_text"), "an owed read votes nothing"
+    actor, fact = _collect(_session_run(), tmp_path, _ctx(tmp_path))
+    assert fact == "collected" and actor["status"] == "error" and actor["failure_code"] == "review_run_cancelled"
+    assert not actor["quorum_contribution"], "a stopped run votes nothing"
+    message = read_call_payload(tmp_path, task_id=TASK, call_id=actor["response_ref"]["call_id"])[1]["message"]
+    if heal == "served":
+        assert message["session_transcript"] == findings and not message.get("session_transcript_gap"), message
+    else:
+        assert message["session_transcript"] == "" and "truncated primary output" in message["session_transcript_gap"]
+    assert [call for call in calls if call[0] == "artifact"] == [("artifact", B_PATH)] * 2
+
+
+@pytest.mark.parametrize("heal", ["served", "gone"])
+def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_a_vote(
+        tmp_path, forbid_effects, monkeypatch, heal):
+    """#3813 R3 (c): the live reader kept the run's earlier answer whole while its final could not be read then, so its
+    checkpoint holds the earlier answer beside the final's gap. Cold collection opens that checkpoint once: while the
+    final's read fails for now, the seat defers with only that read owed under the checkpoint's digest, run and
+    invocation, and an unchanged pass retries the final alone, neither reopening the checkpoint nor looking for the
+    earlier answer again. Once the final reads whole, or can never be read, the seat settles without a combined
+    verdict, both texts (or the final's gap) reaching its room masked, voting nothing (base: a manifest without a whole
+    final was never pinned, so every pass reopened the checkpoint and its earlier words never reached the room)."""
+    from ouroboros import observability
+    from ouroboros.observability import persist_call, read_call_payload
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_seat_outcome import SESSION_ANSWER_CHECKPOINT, delivered_answer, read_session_answer_checkpoint
+    from tests._terminal_answer_pair import A_PATH, B_PATH, meta, permanent, transient
+
+    early = "The latch is missing (critical)."
+    final = "Tests: 14 passed. The fixture keeps auth_token = compute_digest(payload) for later.\n" + "No other notes.\n" * 20
+    detail = {"summary": {"id": "run-live", "state": "succeeded", "outputConformance": ""}, "lastSeq": 17,
+              "attemptExecution": [{"attemptId": "a02"}], "primaryOutput": meta(B_PATH, final, preview=final[:40])}
+    calls = []
+    gateway = _FinalArtifactGateway(detail, calls, [transient("the final's artifact"), transient("the final's artifact"),
+                                                    final.encode() if heal == "served" else permanent("the final's artifact")])
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
+    _started(tmp_path, run_id="run-live")
+    run = _session_run()
+    request = ReviewRequest(**copy.deepcopy(run["request"]))
+    roster = run["slot_roster"][0]
+    slot = ReviewSlot(**{**roster, "route": ReviewRouteKind(roster["route"])})
+    binding = review_operation_binding(request, slot, "op-session")
+    checkpoint = f"op-session_{SESSION_ANSWER_CHECKPOINT}"
+    persist_call(tmp_path, task_id=TASK, call_id=checkpoint, call_type=SESSION_ANSWER_CHECKPOINT, keep_raw=False,
+                 manifest={"review_operation_binding": binding, "verified_answer": None,
+                           "verified_earlier": delivered_answer(meta(A_PATH, early), early)},
+                 payload={"run_id": "run-live", "invocation_id": "inv-op-session", "text": "", "conformance_passed": False,
+                          "earlier_assistant_output": {"text": early, "official_final_retry": "transient",
+                                                       "official_final_unavailable": "daemon_unreachable: no answer"}})
+    digest = read_session_answer_checkpoint(tmp_path, binding, manifest_only=True)["manifest_sha256"]
+    opened, read_payload, wait = [], observability.read_call_payload, {}
+
+    def counted(*args, **kwargs):
+        opened.append(kwargs.get("call_id"))
+        return read_payload(*args, **kwargs)
+
+    monkeypatch.setattr(observability, "read_call_payload", counted)
+
+    def collect():
+        opened.clear()
+        calls.clear()
+        actor, fact = review_operation._collect_pending_row(tmp_path, request, slot, copy.deepcopy(run["actors"][0]),
+                                                            _ctx(tmp_path), None, wait=wait)
+        return dataclasses.asdict(actor), fact, opened.count(checkpoint), [call[0] for call in calls]
+
+    _actor, fact, opened_checkpoint, reads = collect()
+    assert (fact, opened_checkpoint, reads) == ("deferred", 1, ["get_run", "artifact", "close"])
+    assert wait["final_owed"] == [digest, "run-live", "inv-op-session"] and "earlier_owed" not in wait
+    _actor, fact, opened_checkpoint, reads = collect()
+    assert (fact, opened_checkpoint, reads) == ("deferred", 0, ["get_run", "artifact", "close"])
+    actor, fact, opened_checkpoint, reads = collect()
+    assert (fact, opened_checkpoint, reads) == ("collected", 1, ["get_run", "artifact", "close"])
+    assert actor["status"] == "empty" and not actor["raw_text"] and not actor["quorum_contribution"]
+    kept = actor["usage"]["paired_output"]
+    assert kept["votes"] is False and kept["earlier"] == {"text": early}
+    if heal == "served":
+        assert kept["final"] == {"text": final.replace("compute_digest(payload)", "***REDACTED***")}
+    else:
+        assert set(kept["final"]) == {"gap"} and kept["final"]["gap"].startswith("http_404")
+    assert "paired_output" not in read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]["usage"]
 
 
 def test_an_unreadable_catalog_never_turns_an_older_engines_answer_into_a_pair(tmp_path, forbid_effects, monkeypatch):
@@ -1007,3 +1132,15 @@ def test_a_final_record_keeps_the_engines_reason_and_a_lost_seats_own_cause(tmp_
     rows = {row["seat_id"]: row for row in settled["rows"]}
     assert rows["s2"]["reported_cause"] == "Account limit reached"
     assert rows["s3"]["reported_cause"] == f"its start was never bound to a run; {review_pause.AUTHOR_ENDED_CAUSE}"
+
+
+def test_the_seat_outcome_module_stands_without_the_session_custody_it_feeds():
+    """The whole-answer collector lives beside the reader it calls (``review_session_custody.full_session_answer``), so
+    the dependency runs one way: the outcome module loads without session custody, which imports it."""
+    probe = ("import sys, ouroboros.review_seat_outcome as outcome\n"
+             "assert 'ouroboros.review_session_custody' not in sys.modules\n"
+             "assert not hasattr(outcome, 'collected_session_answer')\n"
+             "from ouroboros.review_session_custody import collected_session_answer, full_session_answer\n"
+             "assert collected_session_answer.__module__ == full_session_answer.__module__\n")
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr

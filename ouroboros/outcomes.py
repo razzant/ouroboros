@@ -923,11 +923,11 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     # A run folder an older receipt printed unnamed is evidence here as well; every ref keeps its stored readers.
     public = project_task_output_readers(public, readers=False)
     from ouroboros.history_retention import retention_summary
+    from ouroboros.task_finalization import UNREGISTERED_FINAL_DELIVERY, terminal_host_notice_text
 
     if retention := retention_summary(result):
         public["history_retention"] = retention
-    from ouroboros.task_finalization import terminal_host_notice_text
-
+    public.pop(UNREGISTERED_FINAL_DELIVERY, None)
     if notice := terminal_host_notice_text(public):
         public["terminal_host_notice"] = notice
     plan_state = public.get("plan_review_state")

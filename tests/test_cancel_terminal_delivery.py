@@ -672,7 +672,11 @@ def test_unsent_receipts_and_new_stop_episodes_do_not_inherit_delivery(tmp_path,
         return load_task_result(tmp_path, "origin-seven")
 
     def fail(*_a, **_k):
-        raise RuntimeError("transport rejected")
+        from ouroboros.store import StoreError
+
+        refused = StoreError("the receipt's room cannot be read now")
+        refused.before_room_send = True  # the sender's proven pre-effect refusal; a raw error is an unknown effect
+        raise refused
 
     event = build("cancel:origin-seven:one")
     assert text in _completion_excerpt(stored(), chat_id=7)

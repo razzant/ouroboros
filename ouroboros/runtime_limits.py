@@ -143,6 +143,8 @@ WORKER_READY_CEILING_SEC = 300.0
 SUPERVISOR_EVENT_TAKE_MAX_EVENTS = 100
 SUPERVISOR_EVENT_BATCH_MAX_EVENTS = 500
 SUPERVISOR_EVENT_BATCH_MAX_SEC = 2.0
+# A held progress write's bridge wait observes plain stop Events without acquiring the inbox from the signal path.
+SUPERVISOR_BRIDGE_STOP_CHECK_SEC = 0.1
 # Existing body bookkeeping cadence; unchanged technical debt waits for the next
 # pass while current observation and explicit requests remain independent.
 BODY_MAINTENANCE_INTERVAL_SEC = 20.0

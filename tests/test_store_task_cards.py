@@ -247,3 +247,84 @@ def test_the_merge_sql_runs_on_the_engine_floor(tmp_path):
     assert cards.merge(txn, "t", {"last_line_at": "9"}) == 0  # a stamp without its line is no card fact
     assert dict(cards.read(txn, "t")) == {"tool_calls": 2, "last_line": "a", "last_line_at": "2"}
     conn.close()
+
+
+@pytest.fixture
+def ledger(monkeypatch):
+    """This process's narration lines (``task_activity_facts``), fresh for one test."""
+    from collections import OrderedDict
+
+    from ouroboros import task_activity_facts as facts
+
+    for name, value in (("_newest", OrderedDict()), ("_owed", OrderedDict()), ("_late", {}), ("_arrivals", 0)):
+        monkeypatch.setattr(facts, name, value)
+    return facts
+
+
+STAMP = "2026-12-17T10:00:00.000001+00:00"
+
+
+def _line(task_id, text, ts=STAMP):
+    return {"task_id": task_id, "narration": True, "text": text, "ts": ts}
+
+
+def test_lines_of_one_stamp_follow_their_dialogue_position_and_a_stale_document_keeps_them(tmp_path, ledger):
+    write_task_result(tmp_path, "work", "running")
+    ledger.record_narration(tmp_path, _line("work", "second"), seq=20)
+    ledger.record_narration(tmp_path, _line("work", "first"), seq=10)  # delivered after it, written before it
+    assert _stored(tmp_path, "work")[4]["last_line"] == "second"
+    ledger.record_narration(tmp_path, _line("work", "third"), seq=30)
+    assert _stored(tmp_path, "work")[4]["last_line"] == "third"
+    # A whole-document write read before "third" carries an older line of the same stamp (store.py's merge).
+    write_task_result(tmp_path, "work", "running", last_line="second", last_line_at=STAMP)
+    assert _stored(tmp_path, "work")[4]["last_line"] == "third"
+
+
+def test_a_line_without_a_stamp_lands_on_a_row_holding_only_a_count(tmp_path, ledger):
+    write_task_result(tmp_path, "work", "running")
+    record_tool_count(_context(tmp_path, calls=2), {"read_file": {"calls": 2}})
+    ledger.record_narration(tmp_path, {"task_id": "work", "narration": True, "text": "Hello"})
+    assert _stored(tmp_path, "work")[4] == {"tool_calls": 2, "last_line": "Hello", "last_line_at": ""}
+
+
+@pytest.mark.parametrize("mode", ["PERSIST", "WAL"])
+def test_a_refused_line_stays_owed_newest_only_and_a_pass_writes_it_without_waiting(tmp_path, monkeypatch, ledger,
+                                                                                    mode):
+    use_journal(monkeypatch, mode)
+    write_task_result(tmp_path, "work", "running")
+    with database_reader(tmp_path, write=True):
+        for number in (1, 2):
+            ledger.record_narration(tmp_path, _line("work", f"line {number}", f"2026-12-17T10:00:0{number}+00:00"),
+                                    seq=number)
+        ledger.record_narration(tmp_path, _line("missing", "never a card"))
+        started = time.monotonic()
+        ledger.write_owed()  # the delivery duty's pass: no wait
+        assert time.monotonic() - started < 1.0 and _stored(tmp_path, "work")[4] is None
+        assert [entry[1] for entry in ledger._owed.values()] == ["line 2", "never a card"]
+    ledger.write_owed()
+    assert _stored(tmp_path, "work")[4]["last_line"] == "line 2"
+    assert not ledger._owed and load_task_result(tmp_path, "missing") is None  # owed no longer, never created
+
+
+def test_a_late_line_replaces_at_its_stamp_only_a_late_line_this_process_installed(tmp_path, ledger):
+    for task_id in ("work", "same"):
+        write_task_result(tmp_path, task_id, "running")
+
+    def late(task_id, text):
+        ledger.owe_late_narration(tmp_path, _line(task_id, text))
+        ledger.write_owed()
+
+    late("work", "P1")
+    late("work", "P2")  # two rows the retry buffer saved in order: the second follows the first
+    assert _stored(tmp_path, "work")[4]["last_line"] == "P2"
+    ledger.record_narration(tmp_path, _line("work", "current"), seq=5)
+    late("work", "P3")  # a current line of the stamp outranks a late one ...
+    ledger._newest.clear()
+    ledger._late.clear()
+    late("work", "P4")  # ... in the store too, once this process forgot it
+    assert _stored(tmp_path, "work")[4]["last_line"] == "current"
+    # An equal line already held (here a document's) is not one this write installed: no witness of it.
+    write_task_result(tmp_path, "same", "running", last_line="P1", last_line_at=STAMP)
+    late("same", "P1")
+    late("same", "P2")
+    assert _stored(tmp_path, "same")[4]["last_line"] == "P1" and not ledger._late

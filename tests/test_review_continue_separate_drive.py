@@ -780,7 +780,8 @@ def test_maintenance_of_old_and_two_generation_duties_keeps_active_choice_and_ne
     posts_now = len(a.engine.posts)
 
     # 1) Missing attempt or addressed CAS refusal (row no longer names supersedes): stays pending, never marks not_dispatched.
-    assert not review_continuation.unsent_decisions(canonical, record_id, [], author=SUCCESSOR, attempt=None, attempt_root=root)
+    assert not review_continuation.unsent_decisions(canonical, load_record(canonical, record_id), [], author=SUCCESSOR,
+                                                attempt=None, attempt_root=root)
     update_state(root, lambda st: st.latest_attempt_for(task_id=predecessor, attempt=ref["attempt"]).triad_raw_results[2].update(
         operation_id="op-unexpected"))
     assert review_pause.ended_left_review(coords2) == "waiting"
@@ -792,7 +793,8 @@ def test_maintenance_of_old_and_two_generation_duties_keeps_active_choice_and_ne
     attempt_roster(root, att).transition("third", dec3, lambda cur: {
         **review_continuation.continued_row(cur, dec3, {}),
         "usage": {"pending_invocation_id": dec3["invocation_id"], "review_controller": {"pid": os.getpid()}}})
-    assert not review_continuation.unsent_decisions(canonical, record_id, [], author=SUCCESSOR, attempt=att, attempt_root=root)
+    assert not review_continuation.unsent_decisions(canonical, load_record(canonical, record_id), [], author=SUCCESSOR,
+                                                attempt=att, attempt_root=root)
     assert review_pause.ended_left_review(coords2) == "waiting"
     after_carried = load_record(canonical, record_id)
     assert after_carried["state"] == "pending" and len(a.engine.posts) == posts_now
@@ -806,7 +808,8 @@ def test_maintenance_of_old_and_two_generation_duties_keeps_active_choice_and_ne
         2, copy.deepcopy(orig_third_row)))
     settlement: dict = {}
     candidates = review_continuation.unsent_decisions(
-        canonical, record_id, [], author=SUCCESSOR, attempt=att, attempt_root=root, settlement=settlement)
+        canonical, load_record(canonical, record_id), [], author=SUCCESSOR, attempt=att, attempt_root=root,
+        settlement=settlement)
     assert len(candidates) == 1
     assert load_state(root).latest_attempt_for(task_id=predecessor, attempt=ref["attempt"]).triad_raw_results[2]["operation_id"] == orig_third_row["operation_id"]
     a.ctx.task_metadata = {"root_task_id": s2}
@@ -1068,10 +1071,34 @@ def test_reselected_predecessor_token_and_negative_control_settle_by_exact_holde
     # Ledger-lock accept also rejects a stale custody_lost settlement while S still holds P's unbound token on ``second``.
     stale_settlement: dict = {}
     _, stale_seats, _ = review_pause._left_seats(legacy_duty)
-    review_continuation.unsent_decisions(canonical, record_id, stale_seats, author=predecessor, settlement=stale_settlement)
+    review_continuation.unsent_decisions(canonical, load_record(canonical, record_id), stale_seats, author=predecessor,
+                                         settlement=stale_settlement)
     lost_raw = [{"slot_id": "second", "operation_id": mid["rows"][1]["operation_id"], "operation_state": "custody_lost",
                  "status": "error", "verdict": "ERROR", "reported_cause": review_pause.AUTHOR_ENDED_CAUSE}]
     assert rl.settle_from_collected(canonical, record_id, lost_raw, accept=stale_settlement["accept"])["state"] == "pending"
+
+    # #3813 R3(1): P's final pass read the record strictly; every later read of it fails. The settlement plans from that
+    # strict read and keeps the locked checks, so S's held START stays in flight (base: a second read failed silently,
+    # planned nothing and closed ``second`` custody_lost with no lock check).
+    real_left_record, real_load_record, strictly_read = review_pause._left_record, rl.load_record, []
+
+    def strict_read(record, attempt=None, *, strict=False):
+        found = real_left_record(record, attempt, strict=strict)
+        strictly_read.append(strict)
+        return found
+
+    def unreadable_after_strict(drive_root, rid):
+        if any(strictly_read) and rid == record_id:
+            raise OSError("synthetic: the record reads no more after the strict read")
+        return real_load_record(drive_root, rid)
+
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(review_pause, "_left_record", strict_read)
+        unreadable.setattr(rl, "load_record", unreadable_after_strict)
+        assert review_pause.ended_left_review(legacy_duty) == "waiting"
+    held = load_record(canonical, record_id)
+    assert any(strictly_read) and held["state"] == "pending" and len(a.engine.posts) == posts_before
+    assert next(r for r in held["rows"] if r["seat_id"] == "second")["operation_state"] == "in_flight"
 
     owner_pause.release_fence(canonical, SUCCESSOR, reason="synthetic-resume-reselect")
     with _scope(a, SUCCESSOR):

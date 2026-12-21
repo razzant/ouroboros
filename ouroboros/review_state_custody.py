@@ -109,6 +109,31 @@ def _attempt_has_active_review_custody(item: "CommitAttemptRecord") -> bool:
     )
 
 
+def _stop_read_hold(item: "CommitAttemptRecord") -> bool:
+    """A whole wave held only because its stopped seat still owes its run's words (#3813)."""
+    from ouroboros.review_pause import _owes_stop_read
+
+    if not item.late_result_pending:
+        return False
+    roster = _attempt_review_roster_rows(item)
+    return _owes_stop_read(roster) and not any(map(_review_roster_row_is_pending, roster))
+
+
+def _stop_read_held(item: "CommitAttemptRecord") -> bool:
+    """``_stop_read_hold`` while no duty owes that read with its roster pinned (``owed_roster_publication``): its hold
+    stands through a merge, an exact repair and its owner's death, findable by the derived pass."""
+    return _stop_read_hold(item) and not getattr(item, "owed_roster_publication", False)
+
+
+def _end_stop_read_hold(item: "CommitAttemptRecord") -> bool:
+    """Under its state lock, once a duty owing the stop's read is written with this row pinned, that hold ends (the
+    roster is then the pin's); a row with a seat still pending keeps it. ``True``: ended, to be saved."""
+    if not (getattr(item, "owed_roster_publication", False) and _stop_read_hold(item)):
+        return False
+    item.late_result_pending = False
+    return True
+
+
 def counted_roster_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The seats whose answers count for the verdict: every row but an additional adviser's."""
     return [row for row in rows if not (row.get("additional") or (row.get("review_plan") or {}).get("additional"))]
@@ -391,8 +416,13 @@ def _strip_attempt_heavy_payload(item: CommitAttemptRecord, *, force: bool = Fal
     dropping their source. A stamped commit's checked whole-roster non-send keeps
     only its digest, for comparison with its own settled ledger record.
     ``raw_stripped`` marks the loss of raw rows. A forced late merge re-strips its
-    payload; it can preserve or invalidate old proof, never mint it for a legacy row."""
+    payload; it can preserve or invalidate old proof, never mint it for a legacy row.
+    A row whose roster an owed late publication still needs (``owed_roster_publication``, pinned by a dead owner's
+    ``_owe_closed_waves`` or another duty's ``owe_with_roster``) keeps that roster, force included, until the last
+    duty naming it is discharged or frozen (``release_owed_roster``)."""
     if _attempt_has_active_review_custody(item):
+        return
+    if bool(getattr(item, "owed_roster_publication", False)):
         return
     if bool(getattr(item, "raw_stripped", False)) and not force:
         return
@@ -732,11 +762,16 @@ def record_explicit_selection(
         if created_duty_id and canonical is not None:
             try:
                 probe_duty = {"task_id": actor, "record_id": record_id, "selected_operations": selected_ops}
+                retired = None
                 if selection_duty_unrecorded(canonical, probe_duty):
                     with store.open_store(canonical, write=True) as txn:
                         cur_row = txn.get_row(OWED_SET, created_duty_id) or {}
                         if (cur_row.get("left_review") or {}).get("selected_operations") == selected_ops:
                             txn.delete_row(OWED_SET, created_duty_id)
+                            retired = cur_row["left_review"]
+                if retired is not None:  # its pin ends with it, once the owed store is closed (D06 lazy both ways)
+                    from ouroboros.review_owner_custody import release_duty_roster
+                    release_duty_roster(retired)
             except Exception:
                 log.debug("pre-choice continuation duty %s left for after-end check", created_duty_id, exc_info=True)
         raise
@@ -792,8 +827,8 @@ def plan_unsent_continuation_rows(
         if not op_id or not sup or cur is None:
             continue
         cur_op, cur_state = str(cur.get("operation_id") or ""), str(cur.get("operation_state") or "")
-        try:
-            inv = delegate_invocation.invocation_record(drive, tok) if tok else None
+        try:  # its identity, state, handoff and receipt only: the START body is read under the lock that retires it
+            inv = delegate_invocation.invocation_state(drive, tok)
         except Exception:
             live_ops.add(op_id)
             continue
@@ -1030,18 +1065,20 @@ def open_review_checkout_gap(ctx, root, attempt, invocation):
 def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: Dict[str, Any], token: str,
                                        *, subject_error: str = "", attach_only: bool = False,
                                        decision_attempt: Any = None, usage_ctx: Any = None,
-                                       decide_plan_claim: bool = False) -> tuple[str, Any]:
+                                       decide_plan_claim: bool = False, known: Any = None) -> tuple[str, Any]:
     """Reconcile the exact recorded invocation without handing off a start.
 
     Returns ``(run_id, None)`` for a corroborated ``STARTED``; otherwise returns the seat's observation.
     The addressed author may seek a claim decision through adviser collection or a repeated Plan choice.
-    Other reads only observe. Source delivery comes from the verified invocation.
+    Other reads only observe. Source delivery comes from the verified invocation. ``known``: this exact
+    invocation as the caller's pass already read it, so the same pass reads no second copy; one that carries
+    only its credit gate (``PENDING_PROJECTION``) attaches first, and its envelope is read only once the engine answers.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_accepted import NO_REPLAY
     from ouroboros.delegate_engine_claims import opted_in, resolution, review_cost_gap, settle_saved, words
-    from ouroboros.delegate_invocation import CLAIM_FAILURE, RECEIPT
+    from ouroboros.delegate_invocation import CLAIM_FAILURE, PENDING_PROJECTION, RECEIPT
     from ouroboros.execution_domain import run_gateway, seat_gateway
     from ouroboros.review_continuation import PREFIX
     from ouroboros.review_dispatch import invocation_mismatch, recorded_invocation_tokens
@@ -1064,11 +1101,17 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
               "this continuation's recorded start is not proven unsent")
     reason += "; no accepted run could be bound now, nothing was re-posted and its outcome stays unknown"
     try:
-        current = custody.invocation_record(root, token)
+        current = known if (known or {}).get("invocation_id") == token else custody.invocation_record(root, token)
         expected = {"task_id": request.task_id, "surface": request.surface, "slot_id": slot.slot_id,
                     "operation_id": operation_id,
                     "root_task_id": (request.reconciliation_identity or {}).get("root_task_id") or request.task_id}
         tokens = recorded_invocation_tokens(row)
+        if current and current.get(PENDING_PROJECTION):  # a credit gate an earlier pass of its wait read whole
+            if attach_only and tokens == {token} and not invocation_mismatch(current, expected, set()):
+                state = "in_flight"  # attach first: an engine that cannot answer costs this pass no envelope read
+                gateway = run_gateway(current, read_owned_gateway, attach=False)
+                gateway.handshake()
+            current = custody.invocation_record(root, token)  # nothing projected reaches recovery or replay
         if not current or tokens != {token} or invocation_mismatch(current, expected, set()):
             raise ReviewRouteUnavailable("the original start does not belong to this review operation",
                                          code="review_recovery_request_mismatch")
@@ -1090,10 +1133,11 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
                 claimant_task_id=str(request.task_id or ""), claimant_surface=str(request.surface or ""),
                 claimant_slot_id=str(slot.slot_id or ""), claimant_operation_id=operation_id)
             owned = recorded_source_delivery(record)  # only now proven this seat's: what it recorded is said below
-            gateway = (run_gateway(record, read_owned_gateway, attach=False) if attach_only else
-                       seat_gateway(record, str(request.session_root or ""), custody_root=root)[1])
-            if attach_only:
-                gateway.handshake()
+            if gateway is None:  # a projected gate attached above
+                gateway = (run_gateway(record, read_owned_gateway, attach=False) if attach_only else
+                           seat_gateway(record, str(request.session_root or ""), custody_root=root)[1])
+                if attach_only:
+                    gateway.handshake()
             if "creditApproval" in run_request:
                 state = "in_flight"
                 if not attach_only:
@@ -1173,12 +1217,15 @@ def observe_recorded_review_start(root, request, slot, row, *, usage_ctx, subjec
 
 
 def pending_claim_observation(root, request, slot, row, operation_id, record, *, decide, usage_ctx, prompt_ref=None,
-                              raise_source_busy=False, delivery_status=None):
+                              raise_source_busy=False, delivery_status=None, wait=None, stop=None):
     """A verified seat joins its claim. Only an admitted recovery can ask for a decision. An unresolved
-    start retains the transport status its producer recorded; it says nothing about execution or spend."""
+    start retains the transport status its producer recorded; it says nothing about execution or spend.
+    The claim settles from the store's own START (``settle_saved``), never a pass's projection of it. A run it binds is
+    read only against the schema it was asked for: its ``wait``'s verified wire, else its START read strictly; a START
+    that cannot be read now defers that read to a later pass, never an answer read without it."""
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_engine_claims import closed_result, opted_in, resolution, review_cost_gap, settle_saved, words
-    from ouroboros.delegate_invocation import CLAIM, CLAIM_FAILURE, RECEIPT, invocation_record
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_FAILURE, PENDING_PROJECTION, RECEIPT, read_review_invocation
     from ouroboros.execution_domain import run_gateway
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_operation import (
@@ -1202,28 +1249,29 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
     token = record.get("invocation_id")
     credit = "creditApproval" in (record.get("request") or {})
     if record.get("state") == "pending" and token:
+        held, bound = None, {}
+        addressed = {k: v for k, v in record.items() if k not in ("request", PENDING_PROJECTION)}  # no projected START
         try:
             with run_gateway(record, lambda: read_owned_gateway(timeout_sec=_OBSERVE_TIMEOUT_SEC),
                              timeout_sec=_OBSERVE_TIMEOUT_SEC, attach=False) as gateway:
                 gateway.handshake()
-                held, read = settle_saved(root, gateway, record,
-                                         decide=decide and _can_decide_review_claim(root, record, usage_ctx),
-                                         raise_source_busy=raise_source_busy)
-            bound = (invocation_record(root, token) or {}) if held is not None and held.invocation_id == token else {}
+                held, read = settle_saved(root, gateway, addressed, raise_source_busy=raise_source_busy,
+                                         decide=decide and _can_decide_review_claim(root, record, usage_ctx))
+            if held is not None and held.run_id and held.invocation_id == token:
+                bound = read_review_invocation(root, operation_id, str(slot.slot_id), token, wait, strict=True) or {}
         except Exception as exc:
             raise_review_read_contention(exc, enabled=raise_source_busy)
             log.debug("The claimed start of seat %s is not yet observable", operation_id, exc_info=True)
-        else:
-            if held is not None and held.run_id and (bound.get("state"), bound.get("run_id")) == ("started", held.run_id):
-                # The addressed invocation reader omits its key; attach to the newly bound STARTED, not the old request.
-                observed = _attach_only_run(root, request, slot, operation_id, held.run_id, {**bound, "invocation_id": token},
-                                            usage_ctx, prompt_ref, raise_source_busy=raise_source_busy)
+        if held is not None and held.run_id and held.invocation_id == token:
+            if (bound.get("state"), bound.get("run_id")) == ("started", held.run_id):  # the newly bound STARTED as read
+                observed = _attach_only_run(root, request, slot, operation_id, held.run_id, bound,
+                                            usage_ctx, prompt_ref, wait, raise_source_busy=raise_source_busy, stop=stop)
                 if observed is not None and observed is not False:
                     return observed, COLLECTED
-                pending = bound_run_pending(_frozen_actor(row, slot), held.run_id, gap, lookup_only=True)
-                if credit:
-                    pending.usage["start_lookup"] = "bound"
-                return pending, DEFERRED
+            pending = bound_run_pending(_frozen_actor(row, slot), held.run_id, gap, lookup_only=True)
+            if credit:
+                pending.usage["start_lookup"] = "bound"
+            return pending, DEFERRED
     facts = read.get("claim_resolution") or retained
     if read.get("action") == "invocation_closed" or (
             record.get("state") == "failed_definite" and CLAIM in record and record[CLAIM] is None and not facts):

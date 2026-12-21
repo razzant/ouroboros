@@ -516,7 +516,7 @@ def _event_shape(evt: Any) -> Dict[str, Any]:
             "value_chars": sum(len(value) for value in evt.values() if isinstance(value, str))}
 
 
-def dispatch_event(evt: Dict[str, Any], ctx: Any) -> Any:
+def dispatch_event(evt: Dict[str, Any], ctx: Any, *, progress_writer=None, first_put: float | None = None) -> Any:
     """Dispatch one event; only a proven unsent progress row can ask for restoration."""
     if not isinstance(evt, dict):
         ctx.append_jsonl(
@@ -558,7 +558,20 @@ def dispatch_event(evt: Dict[str, Any], ctx: Any) -> Any:
         return
 
     try:
-        if handler(evt, ctx) is RETRY_PROGRESS:
+        if event_type == "send_message" and progress_writer is not None:
+            from supervisor.event_observation import PROGRESS_LANE, event_lane, progress_lineage
+
+            barrier = event_lane(evt) != PROGRESS_LANE
+            if not barrier or evt.get("delivery_id"):
+                outcome = handler(evt, ctx, progress_writer=progress_writer, first_put=None if barrier else first_put,
+                                  progress_lineage=progress_lineage(evt, barrier=barrier))
+            else:
+                outcome = handler(evt, ctx)
+        elif event_type == "task_done" and progress_writer is not None:
+            outcome = handler(evt, ctx, progress_writer=progress_writer)
+        else:
+            outcome = handler(evt, ctx)
+        if outcome is RETRY_PROGRESS:
             return RETRY_PROGRESS
     except Exception as e:
         # Surface the failure with a full traceback. Previously this only wrote a

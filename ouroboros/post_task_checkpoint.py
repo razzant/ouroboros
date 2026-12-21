@@ -29,6 +29,7 @@ from ouroboros.cost_projection import (
 )
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.install_identity import TASK_ROOT_FIELDS
+from ouroboros.task_finalization import UNREGISTERED_FINAL_DELIVERY
 from ouroboros.task_results import (
     TASK_COST_META_FIELDS,
     STATUS_COMPLETED,
@@ -306,7 +307,7 @@ CANONICAL_CUSTODY_FIELDS = ("launch_handoffs", "retired_tool_invocations", "reti
 _ENDING_FIELDS = (
     "status", "result", "error", "ts", "reason_code", "outcome_axes", "loop_outcome", "review_status",
     "final_answer", "terminal_origin", "terminal_host_notice", "terminal_provider_notice", "terminal_provider_cause",
-    "terminal_salvage_path",
+    "terminal_salvage_path", UNREGISTERED_FINAL_DELIVERY,
     "trace_summary", "trace_refs", "model_execution", "completion_observations", "tool_calls", "resource_limit",
     "child_status", "wake_summary", "wake_summary_own", "suggested_name", "model_coined_name", "own_time_title", "wake_silent", "fold_read", "read_spans",
     "owner_message_sent", "main_message_sent", "main_message_sent_latest",

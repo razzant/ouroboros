@@ -13,6 +13,8 @@ _MAPS = ("held_owner_messages", "open_relays")
 DIRECT = "_owner_direct_delivery"  # this work's own accepted chat input; never follows the quote to another work
 REPLY_RECEIPT = "schedule_reply_receipt"  # kept on host succession; stripped with carried when relaying the row
 ATTACHMENT_SELECTION_UPPER = "attachment_selection_chat_upper"  # exclusive canonical chat coordinate
+FILES_UNDECIDED = "attachment_cut_unresolved"  # carried: True, words shown, their files pending; False once decided
+PENDING_COPY = "copy pending: decided once this row's history can be read"
 
 
 def upgrade_unconfirmed_birth_rows(inherited, reached):
@@ -243,6 +245,8 @@ def merge_row(old, new):
             and first and is_addressed(current) and current.get("work_reply") is True
             and (not latest or latest.get("holder") == first.get("holder"))):
         new = {**new, "carried": {**current, REPLY_RECEIPT: first}}
+    if isinstance(new.get("carried"), dict) and (files := _files_state(old, new)) is not None:
+        new = {**new, "carried": {**new["carried"], FILES_UNDECIDED: files}}  # a decision, never its stale duty, wins
     target = old.get("_owner_reply_target")
     return {**new, "_owner_reply_target": target} if takes_source(new, target) else new
 
@@ -424,10 +428,14 @@ def attachment_after_cut(upper, seq) -> bool:
     return type(upper) is int and type(seq) is int and 0 <= upper <= seq
 
 
-def attachment_source_after_cut(root, address, upper, *, digest: str) -> bool:
-    """Seek the exact first occurrence by its indexed address; missing evidence never makes it later."""
+def attachment_source_after_cut(root, address, upper, *, digest: str) -> bool | None:
+    """Seek the exact first occurrence by its indexed address; missing evidence never makes it later.
+
+    ``None`` when the dialogue cannot be read now (a held writer, a migrating store): neither a birth file nor a
+    later one is proven. The caller's acquisition budget applies: a birth view waits as ever and reads ``None`` as no
+    later row; a delivery asks ``files_after_cut``, which never waits."""
     from ouroboros.chat_chain import parse_address, resolve_row
-    from ouroboros.store import StoreError
+    from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 
     if type(upper) is not int or upper < 0 or not isinstance(digest, str) or not _FULL_DIGEST.fullmatch(digest):
         return False
@@ -438,9 +446,87 @@ def attachment_source_after_cut(root, address, upper, *, digest: str) -> bool:
             return False
         # A hint may name a replay, not the earliest occurrence of the same row.
         _, found = resolve_row(root, {**address, "row_sha256": digest, "hint": {}})
+    except (StoreBusy, StoreMigrating):
+        return None
     except (OSError, StoreError, ValueError):
         return False
     return attachment_after_cut(upper, found.get("seq"))
+
+
+def files_after_cut(root, row, upper) -> bool | None:
+    """The cut check at delivery: it never waits behind a held progress commit (``None`` while unreadable)."""
+    from ouroboros.store import acquisition_budget
+
+    identity = owner_row_identity(row)
+    with acquisition_budget(0):
+        return attachment_source_after_cut(root, identity, upper, digest=identity["row_sha256"])
+
+
+def files_undecided(row) -> bool:
+    return isinstance(row, dict) and isinstance(fact := row.get("carried"), dict) and fact.get(FILES_UNDECIDED) is True
+
+
+def _files_state(*rows):
+    """Order-free (a merge may swap its rows by standing): any copy that records the decision outranks any copy of the
+    duty, so neither a restored record nor a write-back that has not landed yet makes it pending again."""
+    states = {fact.get(FILES_UNDECIDED) for row in rows if isinstance(fact := row.get("carried"), dict)}
+    return False if False in states else True if True in states else None
+
+
+def show_files_decision(row, files: list, *, pending: bool) -> None:
+    """The files' decision shown with the words. A pending one names the files so (no copy, no birth receipt yet) and
+    keeps the duty on the held row, persisted with it, for ``settle_carried_files``; words already in view keep the
+    duty alone. A decision shown now records the end of a duty that a merged copy of the row carried. A recorded
+    decision is never reopened."""
+    fact = row.get("carried")
+    if not pending:
+        if isinstance(fact, dict) and FILES_UNDECIDED in fact:
+            fact[FILES_UNDECIDED] = False
+        return
+    if isinstance(fact, dict) and fact.get(FILES_UNDECIDED) is not False:
+        fact[FILES_UNDECIDED] = True
+    for ref in files:
+        ref["staged"] = PENDING_COPY
+
+
+def settle_carried_files(ctx, messages: list) -> bool:
+    """At each drain, decide the files that words already shown left pending, once their first occurrence reads
+    without waiting: a later row stages its copy and shows the delivery, a birth file shows the birth receipt, an
+    unreadable history keeps the duty. The words never show twice. The carried fact alone says whether the decision
+    was shown: it records it (``False``) and every merge keeps that over a copy of the duty, so no second frame or
+    read follows; no text in the transcript, which may quote the frame's header, counts for it. True when a decision
+    was shown: no final, an authored stop included, may outrun it, so the drain asks one round to read it
+    (``agent_note`` and ``files_decided``), no arrival of my human's; forced stops stay as they were."""
+    held = getattr(ctx, "_held_owner_messages", None)
+    pending = [(address, row) for address, row in held.items() if files_undecided(row)] if isinstance(held, dict) else []
+    if not pending:
+        return False
+    from ouroboros import loop
+    from ouroboros.chat_uploads import retained_attachments_note, row_attachments, selected_birth_files
+    from ouroboros.delegate_documents import task_contract
+    from ouroboros.owner_relay import quote_content
+    from ouroboros.tool_access import canonical_data_root
+
+    root, upper = canonical_data_root(ctx), (getattr(ctx, "task_metadata", None) or {}).get(ATTACHMENT_SELECTION_UPPER)
+    changed = False
+    for address, row in pending:
+        later = files_after_cut(root, row, upper)
+        if later is None:
+            continue  # still unreadable: the duty stays for the next drain
+        header = f"[Host fact: the files of the row {address}, pending under its words, are decided]"
+        if later:  # the root the words were decided under: a late card answer's files are found through it
+            content = quote_content(ctx, {"relay_canonical_root": str(root)}, row, header)
+        else:
+            files = row_attachments(row, row.get("_owner_source_root") or root)
+            selected_birth_files(ctx.drive_root, ctx.task_id, [{"attachments": files}], task_contract(ctx),
+                                 late_rows=set())
+            content = f"{header}\n{retained_attachments_note(files)}"
+        loop._append_or_merge_user_message(messages, content, slot=ctx)
+        row["carried"][FILES_UNDECIDED] = False
+        changed = True
+    if changed:
+        persist_held_state(ctx)
+    return changed
 
 
 def capture_held_rows(ctx) -> dict:

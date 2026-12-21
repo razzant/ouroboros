@@ -1283,7 +1283,9 @@ def _run_change_wave(ctx, wave, retention, unfrozen):
         kind = wave.request.surface if wave.request.surface in SINGLE_QUESTION else "change"
         settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
         review_pause.bind_wave_settlement(ctx, settled, surface=kind, retry_key=wave.retry_key,
-                                          durable=settled.get("durable"), skill_lifecycle=kind == SKILL)
+                                          durable=settled.get("durable"), skill_lifecycle=kind == SKILL,
+                                          seats=[*(getattr(ctx, "_last_triad_raw_results", None) or ()),
+                                                 getattr(ctx, "_last_scope_raw_result", None)])
     return {**settled, **_allowance(ctx, wave)}
 
 

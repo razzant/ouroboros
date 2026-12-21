@@ -22,9 +22,9 @@ TELEGRAM_SOURCE = "skill:telegram"  # the bundled owner bridge's authenticated i
 # and ``exact_reply`` (``LocalChatBridge.activate_update_transport``).
 ADDRESS, REPLY_ADDRESS, ROOT_ADDRESS = "host_address", "reply", "root"
 
-# A selected passage's source as acceptance captured it (words and files). It rides the delivery's ``reply_reference``
+# A selected passage's source as acceptance captured it. It rides the delivery's ``reply_reference``
 # by value, so a work reads it when history cannot (``owner_words.reply_target``), and is never stored on the owner row.
-SOURCE_KEYS = ("text", "attachments")
+SOURCE_KEYS = ("text", "attachments", "source_author")
 
 
 def stored_reply(reply):
@@ -662,7 +662,7 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
         return ({**resolved, "work_task_id": resolved.get("task_id", "")}
                 if route_work and address.startswith("task:") else resolved)
     try:
-        row, _ = (resolve_row(root, address) if selected else resolve_history_row(root, address))
+        row, resolved_at = (resolve_row(root, address) if selected else resolve_history_row(root, address))
     except (ValueError, StoreError, OSError) as exc:
         if selected:
             raise ReplyExcerptUnavailable("The quoted message is unavailable. Retry or clear the quote.") from exc
@@ -680,6 +680,7 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
     source = excerpt_source_text(row)  # captured now, before the owner row is saved: delivery needs no later history read
     files = excerpt_source_attachments(row)
     resolved = {**reference, **_preview(source), "excerpt": ref["excerpt"], "text": source,
+            "source_author": "Ouroboros" if project_answer_text(row) else _author(root, row, resolved_at.get("seq")),
             **({"attachments": files} if files else {})}
     return _with_reply_work(root, row, resolved) if route_work else resolved
 

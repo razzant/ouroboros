@@ -12,6 +12,7 @@ from ouroboros.runtime_limits import SUPERVISOR_EVENT_TAKE_MAX_EVENTS
 
 log = logging.getLogger(__name__)
 _RELEASE_FAILURES_SEEN: set[str] = set()
+_SERVED_FAILURES_SEEN: set[str] = set()
 _STOP_LOG = RecordHandoff("supervisor-telemetry-stop")
 _TELEMETRY_LOCK = threading.Lock()  # process-local binding and stop intent; never held across a bus RPC or handler
 _TELEMETRY: _TelemetryConsumer | None = None
@@ -60,6 +61,23 @@ def restore_unserved(event_q: Any, first_seq: int, *, retry_first: bool = False)
     except Exception:
         log.error("Could not return the unserved supervisor events from seq %d", first_seq, exc_info=True)
         return None
+
+
+def note_served_prefix(event_q: Any, count: int | None) -> None:
+    """The consumer's stall receipt that a taken batch's dispatched prefix published or
+    withdrew its rows. A plain queue or a broken proxy cannot acknowledge the hold; the
+    rows keep counting and the hold stays conservative, never longer than the batch it
+    already owns."""
+    if not count:
+        return
+    try:
+        event_q.note_served_prefix(int(count))
+    except Exception as exc:
+        failure_class = type(exc).__name__
+        if failure_class not in _SERVED_FAILURES_SEEN:
+            _SERVED_FAILURES_SEEN.add(failure_class)
+            log.warning("Progress-hold served receipt failed (%s); the row keeps counting",
+                        failure_class, exc_info=True)
 
 
 class _TelemetryConsumer:

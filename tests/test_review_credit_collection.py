@@ -457,8 +457,8 @@ def test_change_reference_collects_a_paid_start_and_its_money_without_repurchase
     assert _assert_collection(a.data, accepted, token, case, attempts, "second") == recorded
 
 
-@pytest.mark.parametrize("first_read", ["ready", "daemon-offline", "lookup-offline", "binding-busy", "not-found", "refused",
-                                        "unsupported", "foreign-handshake", "foreign-receipt"])
+@pytest.mark.parametrize("first_read", ["ready", "start-body-busy", "receipt-lost-offline", "daemon-offline", "lookup-offline", "binding-busy",
+                                        "not-found", "refused", "unsupported", "foreign-handshake", "foreign-receipt"])
 def test_ended_change_collects_accepted_credit_start_without_a_reference_read(stopped_wave, lost_ack, start_workers,
                                                                             monkeypatch, first_read):
     from ouroboros.late_review_marks import replay_owed_late_reviews
@@ -476,8 +476,32 @@ def test_ended_change_collects_accepted_credit_start_without_a_reference_read(st
     attempts = _money_detail(FakeGateway.get_run, monkeypatch, case="exact", accepted=accepted)
     write_task_result(a.data, a.ctx.task_id, "completed", chat_id=1, result="The author ended.")
 
-    no_lookup = {"daemon-offline", "unsupported", "foreign-handshake"}
+    no_lookup = {"start-body-busy", "receipt-lost-offline", "daemon-offline", "unsupported", "foreign-handshake"}
+    repeated = first_read in {"receipt-lost-offline", "daemon-offline"}  # one unchanged request, engine down
     lookup = FakeGateway.lookup_run
+    from ouroboros import delegate_invocation, observability, review_state_custody
+
+    op = _seat(a, record_id)["operation_id"]
+    start_ref = delegate_invocation.snapshot(a.data, [token])[token][0]["request"]["request_ref"]
+    # The lookup-only receipt its worker kept beside that START (lost with it in the receipt-lost variants).
+    receipt_ref = (observability.read_call_manifest(a.data, task_id=a.ctx.task_id, call_id=f"{op}_error")[0]["full_payload_ref"]
+                   if first_read == "daemon-offline" else None)
+    read_blob, start_reads, receipt_reads, offline_attaches, lookup_attaches = observability.read_blob_ref, [], [], [], []
+    lookup_start = review_state_custody.lookup_recorded_continuation_start
+
+    def counted(root, ref, **kwargs):
+        start_reads.extend([ref] if ref == start_ref else [])
+        receipt_reads.extend([ref] if receipt_ref and ref == receipt_ref else [])
+        return read_blob(root, ref, **kwargs)
+
+    monkeypatch.setattr(observability, "read_blob_ref", counted)
+
+    def observed_lookup(*args, **kwargs):  # every argument passes through; it notes the attachments one lookup tried
+        tried = len(offline_attaches)
+        try:
+            return lookup_start(*args, **kwargs)
+        finally:
+            lookup_attaches.append(len(offline_attaches) - tried)
 
     def read(self, *args, **kwargs):
         reply = lookup(self, *args, **kwargs)  # records the exact key and body even when the reply is unavailable
@@ -488,6 +512,7 @@ def test_ended_change_collects_accepted_credit_start_without_a_reference_read(st
         return {**reply, "storeId": "another-store"}
 
     def offline_gateway(**kwargs):
+        offline_attaches.append(kwargs)
         raise ClaudexorUnavailable("daemon_unreachable", "review engine is temporarily down")
 
     def busy_binding(*args, **kwargs):
@@ -499,7 +524,20 @@ def test_ended_change_collects_accepted_credit_start_without_a_reference_read(st
         pytest.fail("no detail or money read before the original run is durably bound")
 
     with monkeypatch.context() as fault:
-        if first_read == "daemon-offline":
+        if first_read in {"start-body-busy", "receipt-lost-offline"}:
+            # A crash lost the START acknowledgement AND the producer receipt, not the raw envelope's address.
+            for suffix in ("response", "error"):
+                observability.call_manifest_path(a.data, a.ctx.task_id, f"{op}_{suffix}").unlink(missing_ok=True)
+        if first_read == "start-body-busy":
+            from ouroboros.evidence_packs import EvidenceUnavailable
+
+            def busy_start(root, ref, **kwargs):
+                if ref == start_ref:
+                    raise EvidenceUnavailable("the retained START envelope is temporarily busy", reason="busy")
+                return counted(root, ref, **kwargs)
+
+            fault.setattr(observability, "read_blob_ref", busy_start)
+        if first_read in {"daemon-offline", "receipt-lost-offline"}:
             fault.setattr(claudexor_daemon, "read_owned_gateway", offline_gateway)
         if first_read in {"lookup-offline", "refused", "foreign-receipt"}:
             fault.setattr(FakeGateway, "lookup_run", read)
@@ -511,7 +549,21 @@ def test_ended_change_collects_accepted_credit_start_without_a_reference_read(st
             fault.setattr(FakeGateway, "store_identity", "another-store")
         if first_read != "ready":
             fault.setattr(FakeGateway, "get_run", early_detail)
-        report = replay_owed_late_reviews(a.data)
+        if repeated:
+            fault.setattr(review_state_custody, "lookup_recorded_continuation_start", observed_lookup)
+        passes, pass_reads, pass_receipts = (3 if repeated else 1), [], []
+        for _ in range(passes):
+            reads, receipts = len(start_reads), len(receipt_reads)
+            report = replay_owed_late_reviews(a.data)
+            pass_reads.append(len(start_reads) - reads)
+            pass_receipts.append(len(receipt_reads) - receipts)
+        if repeated:
+            # Every pass tried its one attachment; only the first read the START envelope. The zeros need the caller
+            # to hand its pass's record to the lookup (``known=record``, the review_operation call-site patch), and a
+            # kept lookup-only receipt read once: its verified seat and its start's credit gate stay in the same wait.
+            assert lookup_attaches == [1] * passes, lookup_attaches
+            assert pass_reads == [1, 0, 0], pass_reads
+            assert pass_receipts == ([1, 0, 0] if receipt_ref else [0] * passes), pass_receipts
         initial_lookups = [] if first_read in no_lookup else calls
         assert lookups[before:] == initial_lookups
         if first_read != "ready":
@@ -523,7 +575,9 @@ def test_ended_change_collects_accepted_credit_start_without_a_reference_read(st
     expected_lookups = initial_lookups
     if first_read != "ready":
         accepted["visible"] = True
+        reads = len(start_reads)
         replay_owed_late_reviews(a.data)  # the next ordinary reconcile, not a second create or an author read
+        assert not repeated or len(start_reads) > reads, "a returned engine's lookup reads it whole"
         expected_lookups = initial_lookups + calls
     seat = _seat(a, record_id)
     assert seat["status"] == "responded" and lookups[before:] == expected_lookups, (seat, lookups)
@@ -898,3 +952,70 @@ def test_closed_credit_stamp_failure_retains_collectable_not_dispatched_outcome(
     recovered = review_operation.recover_review_producer(engine.root, request, slot, asdict(actor))
     assert recovered.operation_state == "not_dispatched" and recovered.outcome == actor.outcome
     assert recovered.error == actor.error and not engine.posts and not engine.lookups
+
+
+@pytest.mark.parametrize("credit, continued", [(True, False), (False, False), (False, True)],
+                         ids=["credited", "subscription", "subscription-continuation"])
+def test_an_unresolved_claim_start_body_is_read_once_per_wait(tmp_path, monkeypatch, credit, continued):
+    """#3813: after a lost create reply the engine answers each claim settle with 503. A subscription reviewer's
+    claim (no credit approval) keeps the verified absence of credit on its wait, as a credited one keeps its gate:
+    later polls of the same unresolved START ask the claim again without reopening its envelope. A review Continue's
+    START is recorded ``unsent`` and its handoff entered before the send: the current record, not that frozen row,
+    decides."""
+    from ouroboros import delegate_invocation, observability, review_operation
+    from ouroboros.delegate_invocation import CLAIM_SENDER, HANDOFF_UNSENT
+    from tests.test_review_claim_cost_projection import _credited_claim_seat
+
+    if continued:
+        recorded = delegate_custody.record_start_requested
+
+        def continuation_start(root, **fields):
+            written = recorded(root, **fields, handoff=HANDOFF_UNSENT)
+            sender = {CLAIM_SENDER: review_operation.controller_identity()}
+            assert delegate_custody.emit(root, delegate_custody.START_HANDOFF,
+                                         {"invocation_id": fields["invocation_id"], "task_id": "buyer", **sender})
+            return written
+
+        monkeypatch.setattr(delegate_custody, "record_start_requested", continuation_start)
+    body = {"prompt": "Review it", **({"creditApproval": dict(GRANT)} if credit else {})}
+    seat = _credited_claim_seat(tmp_path, monkeypatch, body)
+    record = delegate_invocation.snapshot(tmp_path, ["credit"])["credit"][0]
+    assert record["request"].get("handoff") == (HANDOFF_UNSENT if continued else None)
+    assert record.get("handoff") == ("entered" if continued else None)
+    monkeypatch.setattr(review_operation, "_attach_only_run", lambda *a, **k: pytest.fail("no run is bound"))
+    readable, reads = observability.read_blob_ref, []
+
+    def counted(root, ref, **kwargs):
+        if isinstance(ref, dict) and ref.get("sha256") == seat.sha:
+            reads.append(ref["sha256"])
+        return readable(root, ref, **kwargs)
+
+    monkeypatch.setattr(observability, "read_blob_ref", counted)
+    settles = len(seat.engine.settle_requests)
+    first = seat.collect()
+    assert first["late_result_pending"] and first["usage"]["engine_claim"] == "unknown", first
+    for polls in (2, 3):
+        assert seat.collect() == first, "an unchanged pass answers the same owed seat"
+        assert len(seat.engine.settle_requests) == settles + polls and len(seat.engine.creates) == 1
+    assert len(reads) == 1, "the unresolved START envelope is opened once for the whole wait"
+    kept = seat.wait["credit_start"]
+    assert kept == {"source": kept["source"], **({} if credit else {"credit": False})}
+
+
+def test_a_still_unsent_claim_start_keeps_its_whole_body_for_its_reader(tmp_path, monkeypatch):
+    """#3813: only a START that has left keeps the verified absence of credit; one still ``unsent`` now answers its
+    whole body on every pass, since its own first send reads it."""
+    from ouroboros import delegate_invocation
+
+    body, reads = {"prompt": "Review it"}, []
+    start = {"invocation_id": "credit", "task_id": "buyer", delegate_invocation.MODE: True}
+    monkeypatch.setattr(delegate_invocation, "_source", lambda start: {"invocation_id": start["invocation_id"]})
+    monkeypatch.setattr(delegate_invocation, "_owed_body", lambda root, start: reads.append(1) or dict(body))
+    wait = {}
+    for _ in range(3):
+        assert delegate_invocation._pending_review_wire(tmp_path, start, wait, unsent=True) == (body, False)
+    assert len(reads) == 3 and "credit_start" not in wait
+    assert delegate_invocation._pending_review_wire(tmp_path, start, wait, unsent=False) == (body, False)
+    assert wait["credit_start"] == {"source": {"invocation_id": "credit"}, "credit": False}
+    assert delegate_invocation._pending_review_wire(tmp_path, start, wait, unsent=False) == ({}, True)
+    assert len(reads) == 4

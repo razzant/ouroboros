@@ -99,14 +99,14 @@ test('an expiry kill still reads Stopped — honesty outranks the soft-stop labe
 });
 
 test('the chat terminal seam shares one note with the owner marker in its body', () => {
-    assert.match(chat, /const summary = taskTerminalSummary\(\{ \.\.\.msg, task_id: taskId \}\)/);
-    const summary = taskTerminalSummary(softStop);
+    const summary = taskTerminalSummary({ ...softStop, task_id: 'wrapped-task', system_type: 'task_summary' });
+    assert.equal(summary.dedupeKey, 'task_done|wrapped-task');
     assert.equal(summary.phase, 'done');
     assert.equal(summary.headline, 'Done');
     assert.equal(summary.body, OWNER_STOP_DETAIL_MARKER);
     assert.equal(summary.visible, true);
     assert.equal(summary.terminal, true);
-    assert.deepEqual(summarizeChatLiveEvent(softStop), summary);
+    assert.deepEqual(summarizeChatLiveEvent({ ...softStop, task_id: 'wrapped-task' }), summary);
     const priorDocument = globalThis.document;
     globalThis.document = { createElement: () => ({ textContent: '', get innerHTML() { return this.textContent; } }) };
     try {
