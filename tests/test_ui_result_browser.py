@@ -13,7 +13,7 @@ from tests._shared import producer_evidence_dir
 from tests.test_ui_coherence_browser import pill_landing
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data  # noqa: F401
 from tests.ui_console_errors import PageErrors
-from tests.test_chat_history_paging_browser import _OBSERVE_HISTORY, _FRAMES, _idle, _reads
+from tests.test_chat_history_paging_browser import _OBSERVE_HISTORY, _FRAMES, _idle
 from tests.system_e2e.harness import (
     ArtifactOracle, KeylessIsolatedServer, ScriptedStubModel, keyless_settings,
     wait_durable_result, wait_until, write_settings_file,
@@ -25,13 +25,15 @@ pytestmark = [pytest.mark.browser]
 
 def _journey_history_painted(page, project, task_id, since):
     """Synchronize with the newly opened room's source, never with its desired title."""
-    page.wait_for_function("""([since, cid, tid]) => window.__historyReads.slice(since).some(r =>
-        r.chatId === cid && r.done && r.body?.messages.some(m => m.task_id === tid && m.is_progress))""",
-        arg=[since, project['chat_id'], task_id], timeout=30000)
+    # The room's reads since it opened that answered with this work's rows. A later read may still be under way or
+    # withdrawn by the page: it has no body, so it is not a source.
+    answered = """([since, cid, tid]) => window.__historyReads.slice(since).filter(r =>
+        r.chatId === cid && r.done && r.body?.messages.some(m => m.task_id === tid && m.is_progress))"""
+    args = [since, project['chat_id'], task_id]
+    page.wait_for_function(f"args => ({answered})(args).length > 0", arg=args, timeout=30000)
     feed = f'#pchat-{project["id"]}-messages'
     _idle(page, feed)
-    read = next(read for read in reversed(_reads(page, project['chat_id']))
-                if any(row.get('task_id') == task_id and row.get('is_progress') for row in read['body']['messages']))
+    read = page.evaluate(f"args => ({answered})(args).at(-1)", args)
     witness = next(row for row in read['body']['messages'] if row.get('role') == 'user' and row.get('history_id'))
     page.locator(f'{feed} [data-history-id="{witness["history_id"]}"]').wait_for(state='attached')
     return {'paint_witness': witness['history_id'], 'page_cursor': read['body']['page_cursor'],

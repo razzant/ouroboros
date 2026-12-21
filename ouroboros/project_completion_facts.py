@@ -721,6 +721,15 @@ def recorded_ending_details(row: dict) -> dict:
     return details
 
 
+def completed_tool_metrics(row: dict) -> dict:
+    observations = row.get("completion_observations")
+    metrics = observations.get("tool_metrics") if isinstance(observations, dict) else None
+    if not isinstance(metrics, dict) or recorded_attempt(metrics) != recorded_attempt(row):
+        return {}
+    return {key: metrics[key] for key in ("tool_calls", "tool_errors", "routing_tool_calls", "completion_tool_calls",
+                                          "tool_call_counts", "wait_ended_invocation_ids") if key in metrics}
+
+
 def remember_terminal(latest: dict, row: dict) -> dict:
     """The compact receipt of this publication and the newest such receipt represented on this page."""
     from ouroboros.project_dialogue import historical_terminal_projection
@@ -813,6 +822,8 @@ def copy_task_summary_metadata(rec: dict, entry: dict) -> None:
             rec[key] = None if entry[key] is None else int(entry[key])
     if "tool_call_counts" in entry:
         rec["tool_call_counts"] = dict(entry["tool_call_counts"]) if isinstance(entry["tool_call_counts"], dict) else None
+    if isinstance(entry.get("wait_ended_invocation_ids"), list):  # which counted errors were waits (task_tool_metrics)
+        rec["wait_ended_invocation_ids"] = [str(item) for item in entry["wait_ended_invocation_ids"]]
     # The row's own direct-turn fact (pruned-result fallback; the persisted
     # result overrides it) and the typed routing action as `addressing_only`.
     if "_is_direct_chat" in entry:

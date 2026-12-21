@@ -5,14 +5,9 @@
 // is still Reconnecting..., and the error text is never the header's.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-    bootPhase,
-    createStateSnapshotSequencer,
-    startingStatus,
-    supervisorReady,
-} from '../modules/chat_activity.js';
+import { createStateSnapshotSequencer } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
-import { startFailureCause } from '../modules/host_starting_status.js';
+import { bootPhase, startFailureCause, startingStatus, supervisorReady } from '../modules/host_starting_status.js';
 import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
