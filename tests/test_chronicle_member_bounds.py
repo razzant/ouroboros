@@ -676,6 +676,51 @@ def test_a_released_telling_takes_the_copy_its_first_selector_to_hold_one_yielde
     assert journal.log_path.read_bytes() == before
 
 
+@pytest.mark.parametrize(('frontier', 'legacy', 'taken'), [
+    (4, False, 3), (4, True, 3), (2, True, 2),
+], ids=['new-task-open', 'retained-task-open', 'retained-open-digest'])
+def test_a_task_selector_before_a_range_respects_what_was_open(copied_room, tmp_path, monkeypatch,
+                                                              frontier, legacy, taken):
+    journal, (delayed, early, closing), opening = copied_room
+    assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': frontier}}).ok
+    if legacy:
+        _omit_new_copy_pins(monkeypatch)
+    start, stop, end = map(_address, (opening, early, closing))
+    writer = _context(tmp_path)
+    if frontier == 4:
+        _follow(writer, _ROOM, start, stop)  # only A3 had read credit when the range took it
+        _credit(writer, row=closing)
+    else:
+        _credit(writer, row=opening)
+        _follow(writer, _ROOM, stop, end)  # only A2 had credit; legacy still chose it by stream position
+    requested = [{'task_ids': [_WORK]}, {'from': start, 'to': stop}]
+    node = _write(writer, 'telling', over=requested)['node_id']
+    saved = journal.get(node)['over']
+    assert saved['scope']['stream_span'] == [0, 4]
+    assert Counter(saved['rooms'][_ROOM]) == Counter(map(chat_chain.source_row_id, (opening, delayed, early, closing)))
+    before = journal.log_path.read_bytes()
+    listing = _memory_read(_context(tmp_path), node_id=node, members=True)
+    _, reading = _follow_all(_context(tmp_path, task='reader03'), listing)
+    assert {pos for pos in range(5) if memory_reading.inside(reading, pos)} == {0, 1, 4, taken}, listing
+    assert f'room:{_ROOM} 4 recorded, 4 found, 0 missing' in listing, listing
+    assert saved['scope']['rooms'][_ROOM].get('copies', {}) == ({} if legacy else {chat_chain.source_row_id(delayed): 3})
+    assert journal.log_path.read_bytes() == before
+
+
+def test_a_retained_task_telling_can_fall_back_to_rows_below_the_frontier(copied_room, tmp_path, monkeypatch):
+    journal, (delayed, early, closing), _ = copied_room
+    assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 5}}).ok
+    _omit_new_copy_pins(monkeypatch)
+    writer = _context(tmp_path)
+    _follow(writer, _ROOM, _address(early), _address(closing))
+    node = _write(writer, 'telling', over=[{'task_ids': [_WORK]}])['node_id']
+    listing = _memory_read(_context(tmp_path), node_id=node, members=True)
+    opened, reading = _follow_all(_context(tmp_path, task='reader03'), listing)
+    assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    assert Counter(opened) == Counter(map(_address, (delayed, early, closing))), listing
+    assert {pos for pos in range(5) if memory_reading.inside(reading, pos)} == {1, 2, 4}, listing
+
+
 @pytest.mark.parametrize('bound', [False, True], ids=['range-first-copy', 'task-second-copy'])
 def test_owner_words_no_task_names_are_read_at_the_copy_the_range_held(tmp_path, monkeypatch, bound):
     """A mixed telling remembers the copy it took: the range's first copy (3), or the task's other copy (2)

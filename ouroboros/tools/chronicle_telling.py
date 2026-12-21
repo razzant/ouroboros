@@ -208,8 +208,8 @@ def _pinned(selectors: List[Dict[str, Any]], taken: List[Tuple[str, Entry]], fil
     if len(selectors) < 2 or not wide and all(selector.get("task_ids") is None for selector in selectors):
         return set()
     here = Counter((room, chat_chain.row_slot(row)) for room, (_address, row, _pos) in taken)
-    return {address["row_sha256"] for room, (address, row, _pos) in taken if (wide or row.get("direction") == "in")
-            and len(filed.get(slot := chat_chain.row_slot(row), ())) > here[room, slot]}
+    return {address["row_sha256"] for room, (address, row, _pos) in taken
+            if len(filed.get(slot := chat_chain.row_slot(row), ())) > here[room, slot]}
 
 
 def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:

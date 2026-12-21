@@ -713,15 +713,15 @@ def _unseen(root: Path, entries: List[memory_inventory.Entry], matched: List[mem
 
 
 def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals: List[tuple], at: Mapping[int, int],
-            read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
-    """The first selector that held a copy yielded it. Unproved room selectors share the writer's default room;
-    a conversation can hold a copy even if those selectors could not. Different possible choices leave a gap."""
+            read: Optional[Tuple[int, int]], present: set, frontier: int, opened: set, open_tasks: set, earlier: dict, unseen: set) -> Optional[memory_inventory.Entry]:
+    """First selector wins. Unproved selectors share a default room; a conversation may hold other rooms.
+    When different copies or a task's historical open-set fallback are uncertain, keep only a provable choice."""
     sha, room_taken = copies[0][0]["row_sha256"], False
     read, below, deferred, possible = read if sha in unseen else None, sha not in present, [], set()
     for (start, _end, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
         stream = conversation or tasks is not None
-        if (maybe_open := not (start or stream or sha in opened)) and sha not in unseen:
-            continue  # legacy {to} required an open copy of this digest: all are below the frontier
+        if (maybe_open := not (start or conversation or sha in opened)) and sha not in unseen and (tasks is None or tasks & open_tasks):
+            continue  # {to} requires openness; tasks fall back only if none were open
         floor = frontier if conversation else 0
         if (before := earlier.get(sha)) and (before[1] is None or before[1] >= floor) and low <= before[0] <= high:
             return None  # a possibly revised earlier occurrence could already have met this selector
@@ -817,9 +817,10 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                     slots = whole["(first copies)"]["slots"]
                     unseen = {a["row_sha256"] for a, row, _ in matched if gaps or ROW_SHA_KEY in row
                               or not (seqs := slots.get(chat_chain.row_slot(row))) or not kept.issuperset(seqs)}
-                frontier = legacy_frontier(store).get("pos") if any(not start and tasks is None for start, _, _, tasks, _ in asked) else None
+                frontier = legacy_frontier(store).get("pos", 0) if any(not a[0] for a in asked) else 0
                 frontier = frontier if type(frontier) is int else 0
                 opened = {a["row_sha256"] for a, _, pos in entries if pos >= frontier and (not span or pos <= span[1])}
+                open_tasks = {str(row[field]) for _, row, pos in matched if pos >= frontier for field in chat_chain._LINEAGE_FIELDS if row.get(field)}
                 unseen.update(a["row_sha256"] for a, _, pos in entries if span and pos > span[1])
                 moved = {sha: seq for a, row, pos in matched if (sha := a["row_sha256"]) in unseen and sha not in named_here
                          and (seq := _earliest(root, whole, row, at[pos], kept)) < at[pos]}
@@ -827,8 +828,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                              if moved else {})
                 earlier = {sha: (seq, positions.get(seq)) for sha, seq in moved.items() if not settled or seq in positions}
                 choice = (asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
-                          {entry[0]["row_sha256"] for entry in matched if entry[2] in firsts},
-                          frontier, opened, earlier, unseen)
+                          {a["row_sha256"] for a, _, pos in matched if pos in firsts}, frontier, opened, open_tasks, earlier, unseen)
             matched = [entry for entry in matched if any(low <= at[entry[2]] <= high for low, high, *_ in proven)]
         return (*_taken(matched, firsts, named_here, settled, choice), firsts)
 
