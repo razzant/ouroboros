@@ -446,6 +446,92 @@ def _background_owners(monkeypatch, tmp_path, order, armed):
     return owners
 
 
+@pytest.mark.parametrize("door", ["switch", "reset"])
+def test_restart_census_holds_store_transfer_until_the_supervisor_writer_exits(tmp_path, monkeypatch, request, door):
+    import server
+    from ouroboros import dialogue_import, dialogue_store
+    from supervisor import queue, state_initialization
+    from supervisor.progress_writer import ProgressWriter
+
+    root = tmp_path / "data"
+    root.mkdir()
+    ensure_current_store(root)
+    _background_owners(monkeypatch, root, [], [])
+    monkeypatch.setattr(server, "stop_owned_work", lambda *_: {"state": "completed", "unconfirmed": []})
+    monkeypatch.setattr(server, "_managed_update_pending_kwargs", lambda: {})
+    monkeypatch.setattr(server, "drain_display_projections", lambda _share: True)
+    monkeypatch.setattr(queue, "PENDING", [])
+    monkeypatch.setattr(state_initialization, "_requested_reset", None)
+    repo, old, new = request.getfixturevalue("target_repo") if door == "switch" else (None, None, None)
+    exports = []
+    export = dialogue_import.export_for_older_body
+
+    def record_export(drive):
+        exports.append(drive)
+        return export(drive)
+
+    monkeypatch.setattr(dialogue_import, "export_for_older_body", record_export)
+
+    def record_intent():
+        if door == "reset":
+            return state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
+        return store_switch.record_switch_intent(root, target_sha=old, target_ref="older", reason="test", door="ui_rollback")
+
+    if door == "switch":
+        monkeypatch.setattr(store_switch, "switching_owner", lambda _: Owner(repo))
+    requested = record_intent()
+    entered, release, stopped = (threading.Event() for _ in range(3))
+    writer = ProgressWriter(root, signal=threading.Condition(), stopping=stopped.is_set)
+    row = {"task_id": "turn", "chat_id": 1, "text": "Still writing", "ts": "2026-01-01T00:00:00+00:00"}
+    append = dialogue_store.append_progress
+
+    def held_append(drive, value):
+        entered.set()
+        assert release.wait(30)
+        return append(drive, value)
+
+    monkeypatch.setattr(dialogue_store, "append_progress", held_append)
+
+    def generation():
+        writer.offer(row, lambda _: pytest.fail("the stopped generation cannot publish"), lambda: None)
+        stopped.wait(30)
+        writer.close()  # the real generation keeps its thread until this join returns
+
+    thread = threading.Thread(target=generation)
+    monkeypatch.setattr(server, "_supervisor_thread", thread)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        stopped.set()
+        cleanup = server._emergency_process_cleanup()
+        assert thread.is_alive() and cleanup["live_children"] == []
+        outcome = store_switch.switch_at_restart(root, repo, cleanup, restart_drained=True)
+        assert not exports and thread.is_alive()
+        if door == "reset":
+            assert outcome == {"status": "reset_interrupted"}
+            status = state_initialization.reset_status(root)
+            assert status["reset_id"] == requested and status["error"] == "supervisor_alive"
+        else:
+            assert (outcome["status"], outcome["reason"], outcome["blockers"]) == (
+                "refused", "quiescence_unconfirmed", ["supervisor_alive"])
+            assert git(repo, "rev-parse", "HEAD") == new
+    finally:
+        stopped.set()
+        release.set()
+        thread.join(10)
+
+    assert not thread.is_alive()  # a stale handle is not a blocker
+    assert [entry.row["text"] for entry in dialogue_store.newest(root, "progress", limit=1)] == [row["text"]]
+    record_intent()
+    outcome = store_switch.switch_at_restart(root, repo, server._emergency_process_cleanup(), restart_drained=True)
+    if door == "reset":
+        assert outcome == {"status": "reset_requested"} and not exports
+    else:
+        assert outcome["status"] == "switched" and exports == [root] and git(repo, "rev-parse", "HEAD") == old
+        lines = (root / dialogue_store.LIVE_REL["progress"]).read_text(encoding="utf-8").splitlines()
+        assert [json.loads(line)["text"] for line in lines] == [row["text"]]
+
+
 @pytest.mark.parametrize("row", ["maintenance", "count", "free", "history"])
 def test_the_restart_cleanup_stops_and_counts_each_background_child(tmp_path, monkeypatch, row):
     """Each owner is asked to stop and its live child

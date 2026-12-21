@@ -506,38 +506,63 @@ def test_phase_seconds_ignore_wall_clock_reversal_and_preserve_exceptions(monkey
     assert obs.task_timing() is None
 
 
-def test_failed_sender_keeps_retry_and_timing_write_cannot_block_receipt(tmp_path, monkeypatch):
-    from ouroboros import observability as obs
-    from supervisor import terminal_delivery as td
+def test_rolled_back_send_keeps_retry_and_timing_failure_cannot_block_receipt(tmp_path, monkeypatch):
+    import sqlite3
 
+    from ouroboros import dialogue_store, observability as obs
+    from supervisor import message_bus, terminal_delivery as td
+    from tests.test_dialogue_retry import bridge
+
+    dialogue_test.confirm_first_use(tmp_path)
+    frames = bridge(tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.utils._log_sink", None)
     monkeypatch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
     with obs.task_timing_scope():
         usage = {}
         obs.mark_last_answer(usage)
-    event = {"type": "send_message", "task_id": "send", "chat_id": 1, "text": "Answer.",
-             "delivery_id": td.delivery_id_for("send", "Answer."),
-             "_finalization_timing": usage["_finalization_timing"]}
-    event = obs.stamp_finalization_enqueue(event)
-    calls = []
+    # The journal exists but the sender must leave no timing row on rollback.
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "events.jsonl").touch()
+    did = td.delivery_id_for("send", "Answer.")
+    buffered = {"type": "send_message", "task_id": "send", "chat_id": 1, "text": "Answer.",
+                "delivery_id": did, "_finalization_timing": usage["_finalization_timing"]}
+    assert td.register_pending_delivery(tmp_path, buffered)
+    host = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl,
+                           send_with_budget=message_bus.send_with_budget)
+    insert = dialogue_store.insert_row
+    rejected = []
 
-    def send(*args, **kwargs):
-        calls.append("send")
-        if len(calls) == 1:
-            raise RuntimeError("sender unavailable")
+    def refuse_chat_write(conn, stream, seq, row, *args, **kwargs):
+        insert(conn, stream, seq, row, *args, **kwargs)
+        if stream == "chat" and row.get("delivery_id") == did:
+            rejected.append(did)
+            raise sqlite3.OperationalError("database is locked")  # rolls back before transport
 
-    host = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl, send_with_budget=send)
-    delivery._handle_send_message(event, host)
-    assert not td.already_delivered(tmp_path, event["delivery_id"])
-    assert not (tmp_path / "logs/events.jsonl").exists()
+    with monkeypatch.context() as fault:
+        fault.setattr(dialogue_store, "insert_row", refuse_chat_write)
+        assert not delivery._handle_send_message(obs.stamp_finalization_enqueue(buffered), host)
+    assert rejected == [did] and frames == []
+    assert all(row.get("delivery_id") != did for row in dialogue_test.chat_rows(tmp_path))
+    assert [row["delivery_id"] for row in td.pending_deliveries(tmp_path)] == [did]
+    assert not td.already_delivered(tmp_path, did) and timing_rows(tmp_path) == []
 
-    def unavailable_log(*args, **kwargs):
-        raise OSError("journal unavailable")
+    failed_timing = []
 
-    monkeypatch.setattr("ouroboros.utils.append_jsonl", unavailable_log)
-    delivery._handle_send_message(event, host)
-    assert td.already_delivered(tmp_path, event["delivery_id"])
-    delivery._handle_send_message(event, host)
-    assert calls == ["send", "send"]
+    def unavailable_timing_log(path, row, *args, **kwargs):
+        if row.get("type") == "task_finalization_timing":
+            failed_timing.append((row["delivery_id"], row["basis"]))
+            raise OSError("timing journal unavailable")
+        return append_jsonl(path, row, *args, **kwargs)
+
+    monkeypatch.setattr("ouroboros.utils.append_jsonl", unavailable_timing_log)
+    # The producer's buffered copy still has its timing; a durable replay has no live clock.
+    assert delivery._handle_send_message(buffered, host)
+    assert td.already_delivered(tmp_path, did) and td.pending_deliveries(tmp_path) == []
+    delivery._DELIVERED_MESSAGE_IDS.clear()
+    assert delivery._handle_send_message(dict(buffered), host)
+    assert [frame["content"] for frame in frames] == ["Answer."]
+    assert [row["text"] for row in dialogue_test.chat_rows(tmp_path) if row.get("delivery_id") == did] == ["Answer."]
+    assert failed_timing == [(did, "send_handler_returned")] and timing_rows(tmp_path) == []
 
 
 def test_the_dequeue_stamp_is_taken_only_from_a_live_final_and_never_raises():

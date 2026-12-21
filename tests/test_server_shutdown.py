@@ -1764,7 +1764,7 @@ def test_real_loop_intakes_bridge_after_first_handler_while_worker_events_remain
                 updates = bridge.get_updates(0, timeout=0)
                 assert bridge.requeue_updates(updates) == 1
 
-    def intake(connected, offset, _ctx, *, timeout):
+    def intake(connected, offset, _ctx, *, timeout, offset_state=None):
         [update] = connected.get_updates(offset, timeout=timeout)
         trace.append(("inbox", update["message"]["text"], timeout))
         rec.stop.set()
@@ -1810,7 +1810,7 @@ def test_real_loop_checks_short_served_pass_before_idling(monkeypatch, tmp_path,
         polls.append((limit, remaining, len(batch), late))
         return batch, left, late
 
-    def intake(_bridge, offset, _ctx, *, timeout):
+    def intake(_bridge, offset, _ctx, *, timeout, offset_state=None):
         trace.append(("wait", timeout))
         return offset
 
@@ -1887,7 +1887,7 @@ def test_real_loop_paces_only_the_refused_progress_and_never_waits_in_panic(monk
             return {"withheld": "task_room_unreadable", "room_busy": True}
         return None
 
-    def intake(connected, offset, _ctx, *, timeout):
+    def intake(connected, offset, _ctx, *, timeout, offset_state=None):
         waits.append(timeout)
         if len(waits) == 2:  # a bridge message arrives part-way through the first bounded wait
             now[0] += ACQUISITION_SLICE_SEC / 2
@@ -1998,6 +1998,55 @@ def test_manager_read_failure_reaches_the_main_loop_fault_check(monkeypatch, tmp
     assert not worker.thread.is_alive() and not worker.drained
     assert rec.exit.is_set() and not rec.ready.is_set() and len(rec.backstops) == 1
     assert "last drain is unconfirmed" in caplog.text and "EOFError" in caplog.text
+
+
+def test_signal_handler_does_not_wait_for_the_running_supervisors_inbox(monkeypatch, tmp_path):
+    """Exercise the real generation's bridge wiring without delivering a signal or starting Uvicorn."""
+    import signal
+    import threading
+
+    import server
+    import uvicorn
+    from ouroboros import server_process
+    from supervisor.message_bus import LocalChatBridge
+
+    exit_flag = type(server_process._exit_signalled)()
+    stop_flag = type(server_process._supervisor_stop)()
+    bridge = LocalChatBridge()
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"])
+    for module in (server, server_process):
+        monkeypatch.setattr(module, "_exit_signalled", exit_flag)
+        monkeypatch.setattr(module, "_supervisor_stop", stop_flag)
+    monkeypatch.setattr(server, "_open_dialogue", lambda *_a, **_k: bridge)
+    monkeypatch.setattr(server, "_start_preparation_generation", lambda **_k: None)
+
+    calls, observations = [], []
+    monkeypatch.setattr(uvicorn.Server, "handle_exit", lambda *_: calls.append((exit_flag.is_set(), stop_flag.is_set())))
+    term = server_process._SignalStopServer(None)
+
+    def drain(*_a, **_k):
+        holding, returned = threading.Event(), threading.Event()
+
+        def hold_bridge():
+            with bridge.inbox_signal:
+                holding.set()
+                observations.append(returned.wait(3))  # let a faulty handler return so the test can fail
+
+        holder = threading.Thread(target=hold_bridge)
+        holder.start()
+        try:
+            assert holding.wait(5)
+            with bridge._inbox.mutex:  # the place a signal can interrupt an ordinary Queue.put
+                term.handle_exit(signal.SIGTERM, None)
+                returned.set()
+        finally:
+            holder.join(5)
+        return False
+
+    monkeypatch.setattr(server, "_drain_foreground", drain)
+    _run(rec, server)
+    assert observations == [True], "ordinary signal handling waited for the inbox condition"
+    assert calls == [(True, True)], "both flags must be latched before Uvicorn handles the exit"
 
 
 @pytest.mark.parametrize(("places_state", "restored", "fenced", "expected"), [
@@ -2243,7 +2292,8 @@ def test_lifespan_teardown_stops_and_joins_the_loop_before_the_bus_goes_down():
     assert source.index("_supervisor_stop.clear()") < source.index("_start_supervisor_if_needed(settings)")
     finally_idx = source.index("\n    finally:\n") + 1
     stop_idx = source.index("_supervisor_stop.set()")
-    join_idx = source.index("supervisor_thread.join(timeout=2)")
+    assert server.SUPERVISOR_JOIN_SEC == 2.0
+    join_idx = source.index("supervisor_thread.join(timeout=SUPERVISOR_JOIN_SEC)")
     kill_idx = source.index("kill_workers(")
     bridge_idx = source.index("get_bridge().shutdown()")
     bus_idx = source.index("_shutdown_supervisor_event_bus()")
@@ -2276,7 +2326,8 @@ def test_terminal_custody_precedes_every_best_effort_wait_in_the_teardown():
     teardown = inspect.getsource(server.lifespan).split("\n    finally:\n", 1)[1]
     stop_idx = teardown.index("_supervisor_stop.set()")
     entry_idx = teardown.index("begin_owned_stop(lifespan_drive_root, cause=server_stop_cause())")
-    join_idx = teardown.index("supervisor_thread.join(timeout=2)")
+    assert server.SUPERVISOR_JOIN_SEC == 2.0
+    join_idx = teardown.index("supervisor_thread.join(timeout=SUPERVISOR_JOIN_SEC)")
     kill_idx = teardown.index("kill_workers(")
     append_idx = teardown.index('"server_shutdown"')
     display_idx = teardown.index("finish_display_and_socket_lines()")

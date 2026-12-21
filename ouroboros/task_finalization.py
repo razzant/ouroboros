@@ -24,7 +24,6 @@ and sealed post-task ground truth.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -32,7 +31,7 @@ import pathlib
 import stat
 from typing import Any, Dict, List
 
-from ouroboros.utils import json_dumps_utf8, path_for_prose, sanitize_tool_result_for_log, truncate_review_artifact
+from ouroboros.utils import json_dumps_utf8, path_for_prose, sanitize_tool_result_for_log, truncate_review_artifact, utc_now_iso
 from ouroboros.observability import stamp_finalization_enqueue
 
 log = logging.getLogger(__name__)
@@ -429,28 +428,20 @@ def presence_root_project_room(env_drive_root: Any, task: Dict[str, Any]) -> int
         return None
 
 
-def recovered_final_already_sent(row: dict, event: dict) -> bool:
-    """Use the saved current-attempt receipt even after outbox eviction; neither another room nor an unknown is proof."""
-    from ouroboros.project_completion_facts import projected_delivery
-
-    sent = projected_delivery(row)
-    return (isinstance(sent, dict) and sent.get("state") == "delivered"
-            and type(sent.get("chat_id")) is int and sent["chat_id"] > 0
-            and sent["chat_id"] == event.get("chat_id") and sent.get("delivery_id") == event["delivery_id"])
-
-
 def prepare_terminal_send_event(
     env_drive_root: Any, task: Dict[str, Any], text: str,
     usage: Dict[str, Any], send_event: Dict[str, Any],
     *, presence: bool, custody_audit: Dict[str, Any] | None = None, ctx: Any = None,
 ) -> Dict[str, Any]:
     """Preserve raw host salvage, then build the one live/replay projection."""
-    timing = usage.get("_finalization_timing")
-    if timing and not presence:
+    usage.pop(UNREGISTERED_FINAL_DELIVERY, None)  # a replacement candidate (including silence) starts without this fact
+    metadata = task.get("metadata") or {}
+    direct = task.get("_is_direct_chat")
+    if (timing := usage.get("_finalization_timing")) and not presence:
         timing.update(task_attempt=task.get("_attempt"), task_type=task.get("type"),
-                      is_direct_chat=bool(task.get("_is_direct_chat")),
+                      is_direct_chat=bool(direct),
                       delegation_role=task.get("delegation_role", ""),
-                      initiator=(task.get("metadata") or {}).get("initiator", ""))
+                      initiator=metadata.get("initiator", ""))
         send_event["_finalization_timing"] = timing
     from ouroboros.terminal_time import source_task_attempt
 
@@ -461,36 +452,32 @@ def prepare_terminal_send_event(
         # A Place's own row and payload keep their shape; its owner reads these facts on the work's card.
         send_event.setdefault("progress_meta", {})["model_execution"] = (
             owner_only_execution(model_execution) if presence else model_execution)
-    if not presence and task.get("_is_direct_chat") and (task.get("metadata") or {}).get("_host_operation"):
+    if not presence and direct and metadata.get("_host_operation"):
         correlation = host_operation_reply_kwargs(task.get("origin_message_ref"))
         send_event.setdefault("progress_meta", {}).update(correlation.get("progress_meta", {}))
     # Cleanup may settle a run after the model observed it. Read only this task's
     # current rows; annotation and result persistence follow the live queue put.
     from ouroboros.delegate_terminal import terminal_custody_disclosure
 
+    root, tid = task.get("budget_drive_root") or env_drive_root, str(task.get("id") or "")
     if custody_audit is None:
-        custody_audit = terminal_custody_disclosure(
-            pathlib.Path(task.get("budget_drive_root") or env_drive_root), str(task.get("id") or ""),
-            usage.get("delegate_terminal_reconciliation"),
-        )
+        custody_audit = terminal_custody_disclosure(pathlib.Path(root), tid, usage.get("delegate_terminal_reconciliation"))
     usage["delegate_terminal_reconciliation"] = custody_audit
     origin = str(usage.get("terminal_origin") or "")
-    if (not presence and task.get("_is_direct_chat") and origin == TERMINAL_ORIGIN_MODEL_FINAL
-            and (work := usage.get("about_work_task_id"))):
-        send_event.setdefault("progress_meta", {})["about_work_task_id"] = work
-    if not presence and origin == TERMINAL_ORIGIN_MODEL_FINAL and usage.get("wake_silent") is not True:
-        from ouroboros.delivery_facts import author_of  # its run's record of who wrote exactly these bytes, not us
-        send_event.update({} if (said := author_of(ctx, text)) is None else {"reply_attempt": said})
-    notice = str(usage.get("terminal_provider_notice") or "")
-    # One voice: the host disclosure stays a typed field OF THE RESULT (CLI
-    # stderr, --jsonl, parent handoff, reviewers, synthesis, the child-result
-    # hash) and never becomes a second chat row. Current delegated custody
-    # still travels in its own field so the delivery seam can type it as a
-    # card row (#1006).
-    custody_notice = terminal_custody_notice_text(usage)
-    if not presence and custody_notice:
-        send_event["terminal_custody_notice"] = custody_notice
-    if not presence:  # Wrap up's receipt: its own row, one Stop identity on every carrier
+    if not presence:
+        if direct and origin == TERMINAL_ORIGIN_MODEL_FINAL and (work := usage.get("about_work_task_id")):
+            send_event.setdefault("progress_meta", {})["about_work_task_id"] = work
+        if origin == TERMINAL_ORIGIN_MODEL_FINAL and usage.get("wake_silent") is not True:
+            from ouroboros.delivery_facts import author_of  # its run's record of who wrote exactly these bytes, not us
+            send_event.update({} if (said := author_of(ctx, text)) is None else {"reply_attempt": said})
+        # One voice: the host disclosure stays a typed field OF THE RESULT (CLI
+        # stderr, --jsonl, parent handoff, reviewers, synthesis, the child-result
+        # hash) and never becomes a second chat row. Current delegated custody
+        # still travels in its own field so the delivery seam can type it as a
+        # card row (#1006).
+        if custody_notice := terminal_custody_notice_text(usage):
+            send_event["terminal_custody_notice"] = custody_notice
+        # Wrap up's receipt: its own row, one Stop identity on every carrier.
         from ouroboros.owner_stop_receipt import retained_work_fields
 
         try:  # a receipt that cannot render never holds the answer
@@ -506,25 +493,22 @@ def prepare_terminal_send_event(
         # the notice beside it, and the result keeps the record's sentence.
         send_event.update(text=str(row["text"]), log_text=str(row["text"]), terminal_record=text)  # recovery's result
         send_event.setdefault("progress_meta", {})["notice"] = dict(row["notice"])
-    canonical_root = pathlib.Path(task.get("budget_drive_root") or env_drive_root)
-    preserved_path = ""
+    canonical_root = pathlib.Path(root)
     if text and origin == TERMINAL_ORIGIN_HOST_SALVAGE:
         try:
             from ouroboros.observability import preserve_salvaged_output
 
-            preserved_path = preserve_salvaged_output(
-                canonical_root, str(task.get("id") or ""), text,
-            )
+            usage["terminal_salvage_path"] = preserve_salvaged_output(canonical_root, tid, text)
         except Exception:
             log.warning("Failed to pre-preserve terminal host salvage", exc_info=True)
-        usage["terminal_salvage_path"] = preserved_path
+            usage["terminal_salvage_path"] = ""
     if presence:
         return send_event  # Presence's existing body renderer owns its delivery outcome.
     from supervisor.terminal_delivery import project_terminal_result_event
 
     return project_terminal_result_event(
-        canonical_root, task, str(task.get("id") or ""),
-        result_text=text, terminal_origin=origin, base_event=send_event, provider_notice=notice,
+        canonical_root, task, tid, result_text=text, terminal_origin=origin, base_event=send_event,
+        provider_notice=str(usage.get("terminal_provider_notice") or ""),
         provider_cause=str(usage.get("terminal_provider_cause") or ""),
     )
 
@@ -546,15 +530,20 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     origin = str(usage.get("terminal_origin") or "")
     if origin in _STAMPED_TERMINAL_ORIGINS:
         fields["terminal_origin"] = origin
+    if UNREGISTERED_FINAL_DELIVERY in usage or (
+        isinstance(early := prior.get(UNREGISTERED_FINAL_DELIVERY), dict) and early.get("delivery_id", "") is None
+    ):
+        fields[UNREGISTERED_FINAL_DELIVERY] = usage.get(UNREGISTERED_FINAL_DELIVERY)
     if isinstance(stamp := usage.get("peer_reply"), dict):  # what a letter root's final gives its sender (peer_letters)
         fields["peer_reply"] = dict(stamp) if origin == TERMINAL_ORIGIN_MODEL_FINAL else {}
     path = str(usage.get("terminal_salvage_path") or "")
     if path:
         fields["terminal_salvage_path"] = path
-    if usage.get("wake_silent") is True:
-        fields["wake_silent"] = True
-    if usage.get("presence_explicit_silence") is True:
-        fields["presence_explicit_silence"] = True  # a conscious accepted silence with no delivered answer
+    # Presence silence records a conscious accepted silence with no delivered answer.
+    for key in ("wake_silent", "presence_explicit_silence", "owner_message_sent", "main_message_sent",
+                "main_message_sent_latest", "terminal_plan_review_open"):
+        if usage.get(key) is True:
+            fields[key] = True
     if usage.get("wake_summary"):
         fields["wake_summary"] = str(usage["wake_summary"])  # a self-started run's name, never over a title
         if summary_names_run(metadata, task_contract) and not str(title or prior.get("title") or "").strip():
@@ -564,25 +553,16 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
         fields.update(own_summary(usage.get("wake_summary_own"), prior))
     from ouroboros.memory_reading import finish_stamp  # what this work was shown whole or read; empty: nothing
     fields["read_spans"] = finish_stamp(usage)
-    if usage.get("owner_message_sent") is True:
-        fields["owner_message_sent"] = True
-    if usage.get("main_message_sent") is True:
-        fields["main_message_sent"] = True
-    if usage.get("main_message_sent_latest") is True:
-        fields["main_message_sent_latest"] = True
-    if usage.get("terminal_plan_review_open") is True:
-        fields["terminal_plan_review_open"] = True
     for key in ("terminal_provider_notice", "terminal_provider_cause", "terminal_host_notice"):
         if isinstance(usage.get(key), str) and usage[key]:
             fields[key] = usage[key]
     handovers = usage.get("authoring_handovers")
     if isinstance(handovers, list) and handovers:
         fields["authoring_handovers"] = handovers
-    for key in ("cancel_origin", "cancel_origin_copy"):  # the typed Stop and its logical owner, when copied
+    # Keep both the typed Stop and its logical owner when copied (owner_stop_terminal_fields).
+    for key in ("cancel_origin", "cancel_origin_copy", "terminal_connection_refusal"):
         if isinstance(usage.get(key), dict) and usage[key]:
             fields[key] = dict(usage[key])
-    if isinstance(usage.get("terminal_connection_refusal"), dict) and usage["terminal_connection_refusal"]:
-        fields["terminal_connection_refusal"] = dict(usage["terminal_connection_refusal"])
     return fields
 
 
@@ -659,14 +639,10 @@ def deliver_final_message_live(
     this frame (``register_final_answer_owed`` ran just before): the row is not
     registered a second time.
 
-    The buffer can also hold proactive ``send_user_message`` events that fell
-    back to deferred delivery mid-task (live-first frames stamp ``task_id``
-    too). Their typed rows (``proactive_message``, ``main_notice``) are never
-    candidates, and the final answer is selected as the LAST send_message matching
-    the finalizing task's id — the host appends the terminal frame after all
-    tool-time frames, so it wins the last-match scan — never the first match,
-    which would ship a proactive text early while the answer stayed hostage
-    to blocking post-task.
+    The host appends the terminal frame after deferred tool-time messages,
+    which can share its ``task_id``. Take the newest eligible send for this
+    task, or the newest eligible send as a legacy fallback if none matches.
+    Proactive messages, Main notices and relay replies are never eligible.
 
     Never lost, never doubled — without treating ``queue.put()`` as a delivery
     receipt: the buffered copy is KEPT (an event can still die between put and
@@ -685,20 +661,20 @@ def deliver_final_message_live(
     registration failure only costs the crash insurance, never the send.
     """
     tid = str(task_id or "")
-    final = fallback = None
-    for event in pending_events:
-        # A mid-task reply, relay return or Main notice is never the answer, even with no final after it.
+    final = None
+    for event in reversed(pending_events):
         if (isinstance(event, dict) and event.get("type") == "send_message"
                 and event.get("system_type") not in ("proactive_message", "main_notice", "relay_reply")):
-            fallback = event
             if str(event.get("task_id") or "") == tid:
                 final = event
-    final = final if final is not None else fallback
+                break
+            if final is None:
+                final = event
     if final is None:
         return False
     if not str(final.get("delivery_id") or "").strip():
-        digest = hashlib.sha256(str(final.get("text") or "").encode("utf-8")).hexdigest()[:16]
-        final["delivery_id"] = f"final:{tid}:{digest}"
+        from supervisor.terminal_delivery import delivery_id_for  # the identity the owed row and its marker share
+        final["delivery_id"] = delivery_id_for(tid, final.get("text"))
     if register and drive_root is not None and str(drive_root).strip() and final.get("chat_id"):
         # OWED before ENQUEUED. Rows without a chat id are not registered (the
         # replay could never send them, so they would only age into a false
@@ -722,10 +698,32 @@ def deliver_final_message_live(
 
 
 OWED_REGISTERED, OWED_UNREGISTERED, OWED_SKIPPED = "registered", "unregistered", "skipped"
+UNREGISTERED_FINAL_DELIVERY = "_unregistered_final_delivery"
+
+
+def _unregistered_delivery_fields(delivery_id: Any, attempt: Any) -> dict:
+    if type(attempt) is int and attempt >= 0 and (delivery_id is None or isinstance(delivery_id, str) and delivery_id):
+        return {UNREGISTERED_FINAL_DELIVERY: {"delivery_id": delivery_id, "task_attempt": attempt}}
+    return {}
+
+
+def unregistered_exception_answer(task: dict, text: str | None, *, will_enqueue: bool) -> dict:
+    """Keep the first failure before its send. With a live carrier but no selected final (`text=None`),
+    record the pending decision, not an inferred ID or a replayable message."""
+    from ouroboros.terminal_time import source_task_attempt
+    from supervisor.terminal_delivery import delivery_id_for
+
+    if not will_enqueue or not (tid := str(task.get("id") or "")):
+        return {}
+    if text is not None and (type(chat := task.get("chat_id")) is not int or chat <= 0):
+        return {}
+    did = None if text is None else delivery_id_for(tid, text)
+    return _unregistered_delivery_fields(did, source_task_attempt(task))
 
 
 def register_final_answer_owed(
     task: Dict[str, Any], send_event: Dict[str, Any], *, env_drive_root: Any, publication=None,
+    result_usage: Dict[str, Any] | None = None,
 ) -> str:
     """GR2-5 (§8-A2, ONE outbox for EVERY root): owe the final answer durably.
 
@@ -752,30 +750,32 @@ def register_final_answer_owed(
     already delivered — the answer is durably tracked), ``unregistered`` (a
     disclosed write failure: the send still happens, without crash insurance)
     or ``skipped`` (no chat id / no canonical root: nothing to owe).
+    For a live root, ``result_usage`` carries the refused answer's identity into
+    the same write as its terminal result; the summary can find the live owner
+    even if the first put is itself waiting on that write. It carries no payload
+    or replay authority.
     """
     from ouroboros.delegate_resume import AnswerHeld
-    if not send_event.get("chat_id") and send_event.get("address") != PROJECT_ROOM_ADDRESS:
-        return OWED_SKIPPED
     try:
         # The CANONICAL data root the supervisor's boot/tick replay reads: the
         # parent/budget root for split children, the task's own drive for an
         # ordinary root (whose ``budget_drive_root`` is legitimately empty).
         outbox_root = str(task.get("budget_drive_root") or env_drive_root or "").strip()
-        if not outbox_root:
+        if not outbox_root or (not send_event.get("chat_id") and send_event.get("address") != PROJECT_ROOM_ADDRESS):
             return OWED_SKIPPED
-        from supervisor.terminal_delivery import register_pending_delivery
+        from supervisor.terminal_delivery import delivery_id_for, register_pending_delivery
 
-        tid = str(task.get("id") or "")
         if not str(send_event.get("delivery_id") or "").strip():
-            digest = hashlib.sha256(str(send_event.get("text") or "").encode("utf-8")).hexdigest()[:16]
-            send_event["delivery_id"] = f"final:{tid}:{digest}"
+            send_event["delivery_id"] = delivery_id_for(str(task.get("id") or ""), send_event.get("text"))
         registered = register_pending_delivery(pathlib.Path(outbox_root), dict(send_event),
                                               **({"publication": publication} if publication else {}))
     except AnswerHeld:
         raise
     except Exception:
         log.debug("final-answer owed registration failed for %s", task.get("id"), exc_info=True)
-        return OWED_UNREGISTERED
+        registered = False
+    if not registered and result_usage is not None:
+        result_usage.update(_unregistered_delivery_fields(send_event.get("delivery_id", ""), send_event.get("task_attempt")))
     return OWED_REGISTERED if registered else OWED_UNREGISTERED
 
 
@@ -796,7 +796,6 @@ def build_completion_observations(drive_root: Any, task: Dict[str, Any], trace: 
     from ouroboros.observability import redact_projection
     from ouroboros.skill_readiness import acceptance_skill_lifecycle
     from ouroboros.tool_capabilities import OWNER_DELIVERY_TOOL_NAMES
-    from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
     calls = trace.get("tool_calls")
     displaced = [str(text) for text in trace.get(DISPLACED_ANSWER_KEY) or () if str(text) not in str(final_text or "")]
@@ -891,27 +890,34 @@ def displaced_answer_note(result: Dict[str, Any]) -> str:
     return f"[{said}; each call reads one whole, as a JSON string: " + "; ".join(calls) + more + "]"
 
 
-def completion_source_projection(
-    drive_root: Any, task_id: str, result: Dict[str, Any], start_char: Any = None, end_char: Any = None,
+def _retained_text_projection(
+    drive_root: Any, task_id: str, ref: dict, unavailable: dict, start_char: Any, end_char: Any,
+    *, read_facts: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
-    """Read the selected task's complete stored observations through its canonical root."""
+    """Read one retained text range; add provenance only if reading the source succeeds."""
     from ouroboros.artifacts import read_actor_source_bytes, text_source_range_projection
 
-    unavailable = {"schema": 1, "kind": "task_completion_observations", "status": "unavailable"}
-    observations = result.get("completion_observations")
-    ref = observations.get("source_ref") if isinstance(observations, dict) else None
-    if not isinstance(ref, dict) or ref.get("kind") != "task_source":
-        return {**unavailable, "reason": "source_unavailable"}
     try:
-        raw = read_actor_source_bytes(drive_root, str(result.get("task_id") or task_id), ref)
+        raw = read_actor_source_bytes(drive_root, task_id, ref)
         projection, reason = text_source_range_projection(raw.decode("utf-8"), unavailable["kind"], start_char, end_char)
     except ValueError as exc:
         reason = "source_identity_mismatch" if "verification" in str(exc) else "source_ref_invalid"
         return {**unavailable, "reason": reason}
     except (OSError, RuntimeError):
         return {**unavailable, "reason": "source_unavailable"}
-    payload = projection or unavailable
-    return {**payload, **({"reason": reason} if reason else {})}
+    return {**(projection or unavailable), **(read_facts or {}), **({"reason": reason} if reason else {})}
+
+
+def completion_source_projection(
+    drive_root: Any, task_id: str, result: Dict[str, Any], start_char: Any = None, end_char: Any = None,
+) -> Dict[str, Any]:
+    """Read the selected task's complete stored observations through its canonical root."""
+    unavailable = {"schema": 1, "kind": "task_completion_observations", "status": "unavailable"}
+    observations = result.get("completion_observations")
+    ref = observations.get("source_ref") if isinstance(observations, dict) else None
+    if not isinstance(ref, dict) or ref.get("kind") != "task_source":
+        return {**unavailable, "reason": "source_unavailable"}
+    return _retained_text_projection(drive_root, str(result.get("task_id") or task_id), ref, unavailable, start_char, end_char)
 
 
 # The store's own class marker for a retained focus answer (``source_handles/
@@ -934,7 +940,7 @@ def focus_source_projection(
     its own evidence for that row's.  The store is write-once and digest-named,
     so the selector resolves to exactly one immutable file or to nothing.
     """
-    from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path, text_source_range_projection
+    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.focus import compact_focus
 
     unavailable = {"schema": 1, "kind": "task_focus_source", "status": "unavailable"}
@@ -967,17 +973,8 @@ def focus_source_projection(
         focus = None  # a historical selector carries no current source_ref/authored_at claim
     if not isinstance(handle, dict):
         return {**unavailable, "reason": "source_unavailable"}
-    try:
-        raw = read_actor_source_bytes(drive_root, str(task_id), handle)
-        projection, reason = text_source_range_projection(raw.decode("utf-8"), unavailable["kind"], start_char, end_char)
-    except ValueError as exc:
-        reason = "source_identity_mismatch" if "verification" in str(exc) else "source_ref_invalid"
-        return {**unavailable, "reason": reason}
-    except (OSError, RuntimeError):
-        return {**unavailable, "reason": "source_unavailable"}
-    payload = projection or unavailable
     current = {"source_ref": focus["source_ref"], "authored_at": focus["authored_at"]} if focus else {"historical": True}
-    return {**payload, **current, **({"reason": reason} if reason else {})}
+    return _retained_text_projection(drive_root, str(task_id), handle, unavailable, start_char, end_char, read_facts=current)
 
 
 def host_acceptance_source(drive_root: Any, task_id: str, digest: str, *, anchor: Any = None) -> tuple:

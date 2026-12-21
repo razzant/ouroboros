@@ -122,9 +122,10 @@ def test_a_new_owed_primary_is_not_masked_by_an_older_delivered_receipt(tmp_path
 
 @pytest.mark.parametrize(("ended", "facts_attempt"), [("observed", 2), ("unrecorded", 2), ("observed", 1)],
                          ids=["own-clock", "no-clock", "other-attempt"])
-def test_the_visible_facts_row_keeps_the_proven_end_while_the_answer_is_owed(tmp_path, ended, facts_attempt):
-    """The primary is still owed, so the terminal row waits; on reload the same attempt's facts row is final and
-    carries the stored end. An unrecorded end stays unknown, and another attempt's row keeps only its own reading."""
+def test_the_visible_facts_row_waits_for_the_owed_answer_then_carries_the_proven_end(tmp_path, ended, facts_attempt):
+    """While the primary is owed the facts row holds: finalizing, no end, no status. The acknowledgement alone
+    releases it (the card may still be unpublished): the same attempt's row is final and carries the stored end.
+    An unrecorded end stays unknown, and another attempt's row keeps only its own reading beside it."""
     import asyncio
 
     from ouroboros.gateway.history import make_chat_history_endpoint
@@ -140,14 +141,27 @@ def test_the_visible_facts_row_keeps_the_proven_end_while_the_answer_is_owed(tmp
     task = {"id": tid, "chat_id": 1, "_attempt": facts_attempt}
     _record_task_facts(types.SimpleNamespace(drive_root=tmp_path), task, {"rounds": 3}, {"tool_calls": []},
                        tmp_path / "logs")
-    request = types.SimpleNamespace(query_params={"chat_id": "1"})
-    response = asyncio.run(make_chat_history_endpoint(tmp_path)(request))
-    assert response.status_code == 200
-    [row] = [r for r in json.loads(response.body)["messages"]
-             if r.get("task_id") == tid and r.get("system_type") == "task_summary"]
-    assert row["task_attempt"] == facts_attempt
+
+    def facts_row():  # a fresh page read each time: the card's truth is read, never cached
+        request = types.SimpleNamespace(query_params={"chat_id": "1"})
+        response = asyncio.run(make_chat_history_endpoint(tmp_path)(request))
+        assert response.status_code == 200
+        [row] = [r for r in json.loads(response.body)["messages"]
+                 if r.get("task_id") == tid and r.get("system_type") == "task_summary"]
+        assert row["task_attempt"] == facts_attempt
+        return row
+
+    held = facts_row()  # owed: no clock and no status, not Done
+    assert held["outcome_final"] is False and "task_terminal_status" not in held and "terminal_time" not in held
+    assert held["task_phase"] == ("finalizing" if facts_attempt == 2 else "unfinished")
+    assert td.register_delivery(tmp_path, owed["delivery_id"], emitted=owed)  # only the acknowledgement, no settle
+    assert td.terminal_answer_receipts(tmp_path, tid)["state"] != "owed" and _terminal_rows(tmp_path, tid) == []
+    row = facts_row()  # delivered: the proven end shows whether or not the card is out yet
     if facts_attempt == 2:
         assert row["outcome_final"] is True and row["task_terminal_status"] == "completed"
+        assert row.get("task_phase") != "finalizing"
+    else:
+        assert "task_terminal_status" not in row
     if (ended, facts_attempt) == ("observed", 2):
         assert row["terminal_time"] == stored["terminal_time"]
         assert row["terminal_time"]["source"] == "executor_terminal"
@@ -232,7 +246,7 @@ def test_running_cancel_owes_the_salvage_before_its_terminal_row_and_the_card_fo
     real_register = td.register_pending_delivery
     monkeypatch.setattr(
         "supervisor.terminal_delivery.register_pending_delivery",
-        lambda root, evt: order.append(("owed", str(evt.get("delivery_id") or ""))) or real_register(root, evt),
+        lambda root, evt, **kw: order.append(("owed", str(evt.get("delivery_id") or ""))) or real_register(root, evt, **kw),
     )
     from ouroboros import task_results as tr
 
@@ -296,7 +310,7 @@ def test_pending_deadline_expiry_owes_the_salvage_before_its_terminal_row(host, 
     real_register = td.register_pending_delivery
     monkeypatch.setattr(
         "supervisor.terminal_delivery.register_pending_delivery",
-        lambda root, evt: order.append(("owed", str(evt.get("delivery_id") or ""))) or real_register(root, evt),
+        lambda root, evt, **kw: order.append(("owed", str(evt.get("delivery_id") or ""))) or real_register(root, evt, **kw),
     )
     real_write = tr.write_task_result
     probes: list = []
@@ -421,6 +435,127 @@ def test_published_delivery_uses_the_recorded_attempt_and_address(tmp_path, monk
     for detail in (card["text"], card["completion_notice"]["detail"]):
         assert (path in detail) is (binding == "current")
         assert ("affected answer is unknown" in detail) is (binding == "unbound")
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["root", "restarted-child"])
+def test_exact_unconfirmed_first_send_says_so_with_the_saved_answer(tmp_path, child):
+    from ouroboros.late_review_marks import current_outcome
+    from ouroboros.terminal_outbox import retain_unconfirmed_first
+    from ouroboros.terminal_projection import current_answer_delivery
+    from supervisor.progress_delivery import child_delivery_disposition
+
+    tid, words, attempt, chat = "unconfirmed-answer", "An answer we still have.", 7, 9
+    event = {"type": "send_message", "chat_id": chat, "task_id": tid, "text": words,
+             "task_attempt": attempt, "delivery_id": td.delivery_id_for(tid, words)}
+    child_facts = {"parent_task_id": "parent", "root_task_id": "parent", "delegation_role": "subagent"} if child else {}
+    if child:
+        event["child_completion"] = {"task_attempt": attempt, "chat_id": chat}
+    assert td.register_pending_delivery(tmp_path, event)
+    write_task_result(tmp_path, tid, "completed", _terminal_observed=True, chat_id=chat,
+                      result=words, task_attempt=attempt, terminal_origin="model_final", **child_facts)
+    saved, mark, evicted = retain_unconfirmed_first(tmp_path, event)
+    assert saved and mark["attempts"] == 0 and evicted == []
+    td._disclose_exhausted_delivery(tmp_path, mark, reason=td.FIRST_SEND_UNCONFIRMED, may_send=lambda: False)
+    registry = td._read_registry(tmp_path)
+    path = registry["exhausted"][event["delivery_id"]]["preserved_path"]
+    assert pathlib.Path(path).read_text(encoding="utf-8") == words
+    expected = {"state": "exhausted", "delivery_id": event["delivery_id"], "chat_id": chat,
+                "preserved_path": path, "reason": td.FIRST_SEND_UNCONFIRMED}
+    stored = load_task_result(tmp_path, tid)
+    assert current_outcome(stored, expected)["terminal_delivery"] == expected
+    assert "reason" not in current_outcome(stored, {**expected, "reason": "outbox_capacity"})["terminal_delivery"]
+    if child:
+        assert child_delivery_disposition(registry, event, root=tmp_path) == expected  # the copy is byte-checked there
+        assert child_delivery_disposition(registry, {**event, "task_attempt": attempt + 1}) == {"state": "unknown"}
+        td._kept_send_facts(tmp_path)  # Restart continuation from the existing outbox locator
+    else:
+        assert settle_terminal_projection(tmp_path, tid) == SETTLEMENT_SETTLED
+    (card,) = _terminal_rows(tmp_path, tid)
+    assert card["terminal_delivery"] == expected
+    assert card["reason_detail"] == ("The first attempt to send the final answer could not be confirmed"
+                                     f"; a copy of the answer is saved at {path}.")
+    assert "attempts ran out" not in card["text"]
+    td._registry_path(tmp_path).unlink()
+    assert current_answer_delivery(tmp_path, load_task_result(tmp_path, tid), destination_chat_id=chat) == expected
+
+
+def _detail(root, tid):
+    """``GET /api/tasks/<id>``: the record a card closes from when it missed its repaint frame."""
+    from ouroboros.gateway.tasks import _task_get_response
+
+    response = _task_get_response(types.SimpleNamespace(
+        path_params={"task_id": tid}, app=types.SimpleNamespace(state=types.SimpleNamespace(drive_root=root))))
+    assert response.status_code == 200, response.body
+    return json.loads(response.body)
+
+
+def test_the_task_detail_holds_a_card_for_its_owed_answer_then_states_the_exhausted_delivery(tmp_path, monkeypatch):
+    """A card closed from the detail says what the published card says. While the answer is owed the detail reads
+    finalizing; once the replays ran out it carries the card's delivery (saved copy included) and its warning beside
+    the stored axes, which keep no trace of it."""
+    monkeypatch.setattr("supervisor.message_bus.send_with_budget", lambda *_a, **_k: None)  # the exhaustion's notice
+    tid, words = "root-detail-exhausted", "the answer nobody confirmed"
+    event = {"type": "send_message", "chat_id": 9, "task_id": tid, "text": words,
+             "delivery_id": td.delivery_id_for(tid, words)}
+    assert td.register_pending_delivery(tmp_path, event)
+    write_task_result(tmp_path, tid, "completed", _terminal_observed=True, chat_id=9, result=words)
+    assert settle_terminal_projection(tmp_path, tid) == SETTLEMENT_DEFERRED, "owed holds the card"
+    held = _detail(tmp_path, tid)
+    assert held["task_phase"] == "finalizing" and "terminal_delivery" not in held
+    for _ in range(td._PENDING_MAX_REPLAYS):
+        assert td.record_replay_dispatch(tmp_path, event["delivery_id"])
+    (owed,) = td.pending_deliveries(tmp_path)
+    td._retire_exhausted(tmp_path, [owed])
+    (mark,) = td.terminal_answer_receipts(tmp_path, tid)["exhausted"]
+    (card,) = _terminal_rows(tmp_path, tid)
+    detail = _detail(tmp_path, tid)
+    assert detail["terminal_delivery"] == card["terminal_delivery"] == {
+        "state": "exhausted", "delivery_id": event["delivery_id"], "chat_id": 9, "preserved_path": mark["preserved_path"]}
+    assert "terminal_delivery_exhausted" in detail["outcome_axes"]["objective"]["warnings"]
+    assert "task_phase" not in detail
+    assert "terminal_delivery_exhausted" not in json.dumps(load_task_result(tmp_path, tid).get("outcome_axes") or {})
+
+
+def test_the_task_detail_names_only_the_task_when_the_exhausted_answer_is_unidentified(tmp_path, monkeypatch):
+    """No address binds the saved answer to this task (as on its card): the detail says only that this task's
+    delivery is unconfirmed, without an id or a copy, and warns."""
+    tid, words = "source-address", "Answer"
+    event = {"task_id": tid, "chat_id": 0, "progress_meta": {"task_attempt": 1}, "text": words,
+             "delivery_id": td.delivery_id_for(tid, words)}
+    assert td.register_pending_delivery(tmp_path, event)
+    with monkeypatch.context() as worker:
+        worker.setattr("ouroboros.utils.in_worker_process", lambda: True)
+        td._retire_exhausted(tmp_path, [event])
+    write_task_result(tmp_path, tid, "completed", _terminal_observed=True, chat_id=None, result=words, task_attempt=1)
+    detail = _detail(tmp_path, tid)
+    assert detail["terminal_delivery"] == {"state": "exhausted", "scope": "task"}
+    assert "terminal_delivery_exhausted" in detail["outcome_axes"]["objective"]["warnings"]
+    assert "task_phase" not in detail
+
+
+@pytest.mark.parametrize("case", ["owed", "earlier-attempt", "delivered", "no-debt"])
+def test_a_child_owes_its_exact_answer_over_a_restart_before_it_reads_done(tmp_path, case):
+    """The outbox keeps a child's answer and its summary (``child_completion``) over a Restart: until the answer is
+    sent, the page view (history) and the detail say finalizing, never done. Another attempt's debt, an acknowledged
+    answer and no debt at all leave it closed."""
+    from ouroboros.terminal_projection import terminal_answer_page_view
+
+    tid, attempt = "child-owed", 7
+    owed_attempt = attempt - 1 if case == "earlier-attempt" else attempt
+    words = f"The sample is intact (attempt {owed_attempt})."
+    event = {"type": "send_message", "chat_id": 1, "task_id": tid, "text": words, "task_attempt": owed_attempt,
+             "delivery_id": td.delivery_id_for(tid, words),
+             "child_completion": {"task_attempt": owed_attempt, "chat_id": 1}}
+    if case != "no-debt":
+        assert td.register_pending_delivery(tmp_path, event)
+    write_task_result(tmp_path, tid, "completed", _terminal_observed=True, chat_id=1, task_attempt=attempt,
+                      result="The sample is intact (attempt 7).", terminal_origin="model_final",
+                      parent_task_id="root-9", root_task_id="root-9", delegation_role="subagent")
+    if case == "delivered":
+        assert td.register_delivery(tmp_path, event["delivery_id"], emitted=event)
+    held = case == "owed"
+    assert terminal_answer_page_view(tmp_path)(tid, load_task_result(tmp_path, tid)) is held
+    assert (_detail(tmp_path, tid).get("task_phase") == "finalizing") is held
 
 
 @pytest.mark.parametrize("registry", ["absent", "unreadable", "id-only"])
@@ -684,6 +819,72 @@ def test_the_card_says_its_stored_answer_reached_its_room_only_from_that_sending
     if case != "host_salvage":
         assert said == {stated, decided[kind]} and card["outcome_phase"] == "warn", card["text"]
     assert "terminal_delivery" not in card and "delivered this answer" not in card["text"], card["text"]
+
+
+@pytest.mark.parametrize("kind, to, stated", [
+    ("same", None, "answer_sent"), ("revised", None, "answer_sent"), ("same", 8, "answer_delivery_unconfirmed")])
+def test_the_task_detail_states_an_unsigned_finishs_sending_as_history_does(tmp_path_factory, kind, to, stated):
+    """A card that missed both updates closes from the detail: it says the sending history and a repaint say, from the
+    publication marker once the registry forgot it, beside the detail's own review and the untouched stored axes."""
+    from ouroboros.late_review_marks import current_card_outcome
+
+    answer, axes = _decided(tmp_path_factory, kind)
+    root, tid = tmp_path_factory.mktemp("room"), "finish-detail"
+    _sent_card(root, _stored(root, tid, answer, axes), to=to)
+    saved = load_task_result(root, tid)
+    for _ in range(2):
+        detail = _detail(root, tid)
+        current = current_card_outcome(root, {**saved, "task_id": tid})
+        assert _stated(detail["outcome_axes"]) == _stated(current["outcome_axes"]) == _reloaded(root, tid) == [stated]
+        assert "terminal_delivery" not in detail and "task_phase" not in detail
+        assert detail["outcome_axes"]["review"]["author_finish_over"] == axes["review"]["author_finish_over"]
+        (root / "state" / "terminal_deliveries.json").unlink(missing_ok=True)
+    assert load_task_result(root, tid)["outcome_axes"] == saved["outcome_axes"] and _stated(saved["outcome_axes"]) == []
+
+
+@pytest.mark.parametrize("provider_failed", [False, True])
+@pytest.mark.parametrize("now", ["same_unconfirmed", "other_answer", "confirmed", "other_answer_owed",
+                                 "registry_unreadable"])
+def test_the_task_detail_shows_a_saved_copy_only_while_it_is_the_current_answers(tmp_path, now, provider_failed):
+    """A stored ``terminal_delivery`` is evidence, not what the detail says: its copy shows only while it is the current
+    answer's unconfirmed one, never beside another answer (sent or still owed) or a confirmed sending, in the card's
+    delivery or a failed task's completion notice."""
+    tid, words = "detail-saved-copy", "Current words"
+    old = words if now in ("same_unconfirmed", "confirmed") else "Older words"
+    copy = tmp_path / "retained-copy.txt"
+    copy.write_text(old, encoding="utf-8")
+    stored = {"state": "exhausted", "delivery_id": td.delivery_id_for(tid, old), "chat_id": 7,
+              "preserved_path": str(copy)}
+    failed = {"reason_code": "provider_unavailable", "terminal_provider_cause": "auth_error"} if provider_failed else {}
+    write_task_result(tmp_path, tid, "failed" if provider_failed else "completed", _terminal_observed=True, chat_id=7,
+                      result=words, task_attempt=1, terminal_origin="model_final", terminal_delivery=stored, **failed)
+    event = {"type": "send_message", "chat_id": 7, "task_id": tid, "text": words, "task_attempt": 1,
+             "delivery_id": td.delivery_id_for(tid, words)}
+    if now == "other_answer_owed":
+        assert td.register_pending_delivery(tmp_path, event)
+        assert settle_terminal_projection(tmp_path, tid) == SETTLEMENT_DEFERRED
+    else:
+        if now == "confirmed":
+            assert td.register_delivery(tmp_path, event["delivery_id"], emitted=event)
+        elif now == "registry_unreadable":
+            (tmp_path / "state").mkdir(exist_ok=True)
+            (tmp_path / "state" / "terminal_deliveries.json").write_text("{", encoding="utf-8")
+        assert settle_terminal_projection(tmp_path, tid) == SETTLEMENT_SETTLED
+    detail = _detail(tmp_path, tid)
+    assert (detail.get("task_phase") == "finalizing") is (now == "other_answer_owed")
+    assert ("completion_notice" in detail) is provider_failed
+    if now == "same_unconfirmed":
+        assert detail["terminal_delivery"] == stored
+        assert "terminal_delivery_exhausted" in detail["outcome_axes"]["objective"]["warnings"]
+        assert not provider_failed or str(copy) in detail["completion_notice"]["detail"]
+    else:
+        assert "retained-copy.txt" not in json.dumps(detail)
+        assert detail.get("terminal_delivery") == (
+            {"state": "unknown", "registry": "unreadable"} if now == "registry_unreadable" else None)
+        assert not (provider_failed and now == "registry_unreadable") or (
+            "delivery registry could not be read" in detail["completion_notice"]["detail"])
+        assert "terminal_delivery_exhausted" not in (detail["outcome_axes"]["objective"].get("warnings") or [])
+    assert load_task_result(tmp_path, tid)["terminal_delivery"] == stored
 
 
 @pytest.mark.parametrize("owner_only", [False, True])
@@ -1467,6 +1668,28 @@ def test_a_late_acknowledged_sending_repaints_the_open_card_in_its_own_room(tmp_
     pushed.clear()
     _send(root, event, register=False)  # a duplicate acknowledgement changes nothing a reader sees
     assert not [f for f in pushed if f.get("type") == "task_outcome_updated"]
+
+
+def test_a_recovery_pass_that_mints_and_publishes_the_card_in_one_call_repaints_it(tmp_path, monkeypatch):
+    """The usual order acknowledges the answer before any pass minted the card's readiness, so that acknowledgement
+    settles nothing. With no live ``task_done`` frame left to close the open card, the recovery pass mints and
+    publishes in one call, and its own ``task_outcome_updated`` repaints the card in its room, once."""
+    tid, words = "root-recovered-repaint", "Current primary answer."
+    owed = {"type": "send_message", "chat_id": 7, "task_id": tid, "text": words,
+            "delivery_id": td.delivery_id_for(tid, words)}
+    assert td.register_pending_delivery(tmp_path, owed)
+    write_task_result(tmp_path, tid, "completed", _terminal_observed=True, chat_id=7, task_attempt=ATTEMPT, result=words)
+    assert td.register_delivery(tmp_path, owed["delivery_id"], emitted=owed)  # acknowledged: nothing owed, no card yet
+    assert _terminal_rows(tmp_path, tid) == []
+    pushed = _repaints(monkeypatch)
+    assert settle_terminal_projection(tmp_path, tid) == SETTLEMENT_SETTLED
+    assert len(_terminal_rows(tmp_path, tid)) == 1
+    (frame,) = [f for f in pushed if f.get("type") == "task_outcome_updated" and f.get("task_id") == tid]
+    assert (frame["chat_id"], frame["task_attempt"]) == (7, ATTEMPT), frame
+    assert (frame["current_outcome"]["task_id"], frame["current_outcome"]["task_attempt"]) == (tid, ATTEMPT), frame
+    pushed.clear()
+    assert settle_terminal_projection(tmp_path, tid) == SETTLEMENT_NONE
+    assert not pushed, "a repeated pass has nothing to repaint"
 
 
 def _bindings(root):

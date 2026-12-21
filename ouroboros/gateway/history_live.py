@@ -23,6 +23,7 @@ def capture(root, selectors):
     from ouroboros.skill_lifecycle_queue import queue_snapshot
     from ouroboros.utils import utc_now_iso
     from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.progress_delivery import held_terminal_answers
 
     # Addressable registry rows do not prove liveness for another drive (or an
     # entry without an actor). Keep the witness roots, not just task ids.
@@ -50,5 +51,6 @@ def capture(root, selectors):
             "controller": controller_identity(), "review_operations": live_review_owner_ids(),
             "skill": active if isinstance(active, dict) and active.get("status") == "running" else None,
             "presence": snapshot_local_presence_tasks(), "direct": direct, "synthesis": synthesis,
+            "held_terminal_answers": list(held_terminal_answers(root)),
             "epoch": time.time(), "observed_at": utc_now_iso(), "language": current_language(),
             "managed_roles": sorted(managed_model_roles())}

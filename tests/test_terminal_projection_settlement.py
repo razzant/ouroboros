@@ -629,6 +629,105 @@ def test_main_address_and_retry_claim_are_durable_before_live_queue(project_root
     assert settle_terminal_projection(project_root.root, 'root-1', task=project_root.task) == SETTLEMENT_SETTLED
 
 
+@pytest.mark.parametrize("close_busy", [False, True], ids=["live-close", "registry-only-on-restart"])
+def test_unconfirmed_first_main_send_retires_only_its_mirror(project_root, monkeypatch, close_busy):
+    from ouroboros import dialogue_store, observability, store, terminal_projection as projection
+    from supervisor import events_chat_delivery as sender, progress_delivery, terminal_delivery as td
+    from tests._cancel_intents_shared import local_answer_host
+
+    root, task = project_root.root, project_root.task
+    tid, answer = task["id"], "The original saved answer."
+    copy = pathlib.Path(observability.preserve_undelivered_output(root, tid, answer))
+    _store(root, chat_id=task["chat_id"], result=answer)
+    ctx, _frames = local_answer_host(root, monkeypatch)
+    monkeypatch.setattr(progress_delivery, "_unconfirmed", {})
+    monkeypatch.setattr(td, "enqueue_terminal_delivery", lambda *a, **kw:
+                        td.enqueue_terminal_delivery_outcome(*a, **kw) == td.ENQUEUE_QUEUED)
+    assert settle_terminal_projection(root, tid, task=task, event_queue=ctx.EVENT_Q) == SETTLEMENT_DEFERRED
+    event = ctx.EVENT_Q.get_nowait()
+    did, token = event["delivery_id"], event["terminal_projection_token"]
+    saved = load_task_result(root, tid)["canonical_terminal_projection_ready"]["main_delivery"]
+    assert saved["attempts"] == 1
+    append, acknowledge = dialogue_store.append, projection.acknowledge_main_delivery
+
+    def lose_receipt(drive, stream, row, *a, **kw):
+        receipt = append(drive, stream, row, *a, **kw)
+        if stream == "chat" and row.get("delivery_id") == did:
+            raise store.StoreLost("the Main chat commit lost its receipt")
+        return receipt
+
+    def refuse_close(*a, **kw):
+        if kw.get("disposition") == td.FIRST_SEND_UNCONFIRMED:
+            raise OSError("canonical result writer unavailable")
+        return acknowledge(*a, **kw)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(dialogue_store, "append", lose_receipt)
+        if close_busy:
+            blocked.setattr(projection, "acknowledge_main_delivery", refuse_close)
+        assert not sender._handle_send_message(event, ctx)
+    ctx.EVENT_Q.release_delivery(did)
+    kept = td._read_registry(root)["exhausted"][did]
+    assert (kept["reason"], kept["terminal_projection_token"]) == (td.FIRST_SEND_UNCONFIRMED, token)
+    assert not kept.get("emitted") and td.pending_deliveries(root) == []
+    stored = load_task_result(root, tid)
+    if close_busy:
+        assert stored["canonical_terminal_projection_ready"]["main_delivery"] == saved
+        progress_delivery._unconfirmed.pop((*progress_delivery.delivery_key(root, event), token), None)
+        assert settle_terminal_projection(root, tid, task=task, event_queue=ctx.EVENT_Q) == SETTLEMENT_SETTLED
+        stored = load_task_result(root, tid)
+    marker = stored["canonical_terminal_projection"]
+    assert stored["canonical_terminal_projection_ready"] is None
+    assert (marker["main_delivery_id"], marker["main_disposition"]) == (did, td.FIRST_SEND_UNCONFIRMED)
+    assert "main_delivered_at" not in marker and not td.already_delivered(root, did, task_id=tid, publication_token=token)
+    assert copy.read_text(encoding="utf-8") == answer  # a mirror cannot overwrite the answer's saved copy
+
+    # The exact canonical fact outlives its bounded registry and later buffered copies.
+    progress_delivery._unconfirmed.clear()
+    td._registry_path(root).unlink()
+    assert settle_terminal_projection(root, tid, task=task, event_queue=ctx.EVENT_Q) == SETTLEMENT_NONE
+    sender._handle_send_message(dict(event), ctx)
+    assert ctx.EVENT_Q.empty() and len([r for r in _chat_rows(root) if r.get("delivery_id") == did]) == 1
+    assert len(_project_rows(root, tid)) == 1
+
+
+def test_a_proven_main_rollback_preserves_the_same_delivery(project_root, monkeypatch):
+    import sqlite3
+
+    from ouroboros import dialogue_store
+    from supervisor import events_chat_delivery as sender, terminal_delivery as td
+    from tests._cancel_intents_shared import local_answer_host
+
+    root, task = project_root.root, project_root.task
+    tid = task["id"]
+    _store(root, chat_id=task["chat_id"])
+    ctx, _frames = local_answer_host(root, monkeypatch)
+    monkeypatch.setattr(td, "enqueue_terminal_delivery", lambda *a, **kw:
+                        td.enqueue_terminal_delivery_outcome(*a, **kw) == td.ENQUEUE_QUEUED)
+    assert settle_terminal_projection(root, tid, task=task, event_queue=ctx.EVENT_Q) == SETTLEMENT_DEFERRED
+    event = ctx.EVENT_Q.get_nowait()
+    did = event["delivery_id"]
+    insert = dialogue_store.insert_row
+
+    def rolled_back(conn, stream, seq, row, *a, **kw):
+        receipt = insert(conn, stream, seq, row, *a, **kw)
+        if stream == "chat" and row.get("delivery_id") == did:
+            raise sqlite3.OperationalError("database is locked")
+        return receipt
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(dialogue_store, "insert_row", rolled_back)
+        assert not sender._handle_send_message(event, ctx)
+    ctx.EVENT_Q.release_delivery(did)
+    assert not [r for r in _chat_rows(root) if r.get("delivery_id") == did]
+    assert did not in td._read_registry(root).get("exhausted", {})
+    assert load_task_result(root, tid)["canonical_terminal_projection_ready"]["main_delivery"]["attempts"] == 1
+    # Proven rollback, so the ordinary held-send lane may resume this exact publication.
+    assert td.replay_pending_deliveries(root, event_queue=ctx.EVENT_Q) == [did]
+    assert len([r for r in _chat_rows(root) if r.get("delivery_id") == did]) == 1
+    assert load_task_result(root, tid)["canonical_terminal_projection"]["main_disposition"] == "delivered"
+
+
 def test_append_receipt_crash_dedupes_by_the_stored_publication(project_root, monkeypatch):
     from ouroboros import project_dialogue as dialogue
     from ouroboros.terminal_projection import reconcile_terminal_projections

@@ -11,6 +11,7 @@ import {
     OWNER_STOP_DETAIL_MARKER,
     summarizeChatLiveEvent,
     summarizeLogEvent,
+    isTerminalTaskDetail,
     taskDoneIsTerminal,
     taskPresentation,
     taskReasonDetail,
@@ -83,11 +84,14 @@ test('factual task presentation uses the approved five-word family', () => {
 
 test('live task_done and replay/log task truth have phase and headline parity', () => {
     for (const [name, payload, expected] of terminalCases) {
-        const evt = { type: 'task_done', ...payload };
+        const evt = { type: 'task_done', task_id: 'parity-task', ...payload };
         const live = summarizeChatLiveEvent(evt);
         const replay = summarizeLogEvent(evt);
         assert.deepEqual({ phase: live.phase, headline: live.headline }, expected, `${name}/live`);
         assert.deepEqual({ phase: replay.phase, headline: replay.headline }, expected, `${name}/replay`);
+        const history = taskTerminalSummary({ ...payload, task_id: evt.task_id, system_type: 'task_summary' });
+        assert.deepEqual([history.phase, history.headline, history.dedupeKey],
+            [live.phase, live.headline, `task_done|${evt.task_id}`], `${name}/history`);
         assert.doesNotMatch(`${live.headline} ${replay.headline}`, /Issue|Notice|delegated_custody_unreconciled/);
         if (payload.reason_code) {
             // The card body says the cause in words; the raw code stays in the
@@ -97,7 +101,6 @@ test('live task_done and replay/log task truth have phase and headline parity', 
             assert.ok(replay.meta.includes('delegated_custody_unreconciled'));
         }
     }
-    assert.match(chatSource, /const summary = taskTerminalSummary\(\{ \.\.\.msg, task_id: taskId \}\)/);
     const finalizing = taskTerminalSummary({ status: 'completed', task_phase: 'finalizing' });
     assert.deepEqual({ phase: finalizing.phase, terminal: finalizing.terminal }, { phase: 'working', terminal: false });
 });
@@ -465,12 +468,12 @@ test('a late dictionary repaints the held Stop and settled chip without replacin
 });
 
 test('task-detail healing keeps the terminal predicate and missing-task summary projection', () => {
-    const cancelHeal = chatSource.slice(
-        chatSource.indexOf('function reconcileCancelCardFromDetail'),
-        chatSource.indexOf('async function cancelRunFromCard'),
-    );
-    // Keep the predicate seam without inventing detail states the server never emits.
-    assert.match(cancelHeal, /taskDoneIsTerminal\(stored\)/);
+    for (const status of ['completed', 'failed']) {
+        const detail = { status, root_phase_checkpoint: { post_task_synthesis: 'completed' } };
+        assert.equal(isTerminalTaskDetail(detail), true);
+        assert.equal(isTerminalTaskDetail({ ...detail, task_phase: 'finalizing' }), false);
+    }
+    assert.equal(isTerminalTaskDetail({ status: 'cancelled', task_phase: 'finalizing' }), true, 'a stale display hold cannot override a settled Stop');
 
     // reconcileMissingManagedTask is callback-based now (readMissingCardDetail), not async;
     // the seam itself — which branch may finish the card — is what the pins below guard.
@@ -480,7 +483,6 @@ test('task-detail healing keeps the terminal predicate and missing-task summary 
     );
     assert.notEqual(missingHeal, '', 'reconcileMissingManagedTask seam not found — update this test');
     assert.match(missingHeal, /isTerminalTaskDetail\(detail\)/);
-    assert.match(missingHeal, /appendTaskSummaryToLiveCard\(\{ \.\.\.detail, task_id: taskId \}\)/);
     // A retained typed historical lifecycle may finish the card only in the
     // proven-absent result branch after complete fresh activity excluded it:
     // the settleMissingTaskRecord call must sit inside that branch, not anywhere else.
@@ -496,17 +498,15 @@ test('task-detail healing keeps the terminal predicate and missing-task summary 
 test('history replay keeps open summaries live and terminal fallbacks factual', () => {
     const summary = chatSource.slice(
         chatSource.indexOf('function appendTaskSummaryToLiveCard'),
-        chatSource.indexOf('// child task_id'),
+        chatSource.indexOf('// Child lineage retains model-less updates'),
     );
     assert.match(summary, /const finalizing = msg\?\.task_phase === 'finalizing' \|\| msg\?\.outcome_final === false;/);
-    assert.match(summary, /taskTerminalSummary\(\{ \.\.\.msg, task_id: taskId \}\)/);
     for (const frame of [
         { status: 'completed', task_phase: 'finalizing' },
         { system_type: 'task_summary', outcome_final: false },
     ]) assert.equal(taskTerminalSummary(frame).terminal, false);
     assert.equal(taskTerminalSummary({ system_type: 'task_summary', outcome_final: true }).terminal, true);
     assert.match(summary, /record\.finalizingHold = true/);
-    assert.match(summary, /if \(finalizing\) return changed;\s*changed = finishLiveCard/);
 
     assert.equal(replayTerminalPhase({ finished: false, phaseEl: {
         dataset: { phase: 'working' },

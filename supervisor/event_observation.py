@@ -8,6 +8,8 @@ with these facts kept under its own mutex and nothing else:
   its addressed work and the descendants named by producer lineage. Room
   bindings are irrelevant to this order. A pass has one ingress sequence cut;
   ``restore_front`` returns unserved rows to their original position and age.
+  A batch's dispatched prefix stops holding a follower at its ``note_served_prefix``
+  receipt; the writer's slot and the retry buffer own its remaining wait.
   The independent telemetry drain never retires main's in-flight observations.
 * **Pending idle inputs.** One snapshot separates unresolved lifecycle addresses
   from fresh, source-dated progress by producer attempt. Telemetry cannot defer
@@ -59,6 +61,7 @@ from typing import Any
 from ouroboros.deadline_utils import activity_now, parse_deadline_ts
 from ouroboros.owner_stop_receipt import EVENT_FIELD as RETAINED_WORK_FIELD
 from ouroboros.runtime_limits import MAX_SUBAGENT_DEPTH_HARD_CAP, SUPERVISOR_EVENT_BATCH_MAX_SEC
+from ouroboros.terminal_outbox import TERMINAL_MESSAGE_ID
 from supervisor.event_taxonomy import (
     CONTROL_LANE, PRESENCE_PARK_BARRIER_FIELD, PROGRESS_LANE, TELEMETRY_LANE, TREE_BARRIER, disposition_for,
 )
@@ -71,6 +74,7 @@ activity_room_retry = contextvars.ContextVar("activity_room_retry", default=None
 main_pass_owns_retry = contextvars.ContextVar("main_pass_owns_retry", default=False)
 IdleInputSnapshot = tuple[set[str], list[dict[str, Any]]]
 PROGRESS_ANCESTORS_FIELD = "_progress_ancestors"  # admission facts for queue order, not a room address
+HOST_NARRATION = "host_narration"
 
 
 def progress_ancestors(row: Any) -> tuple[str, ...]:
@@ -118,7 +122,7 @@ def idle_input_addresses(event: Any) -> frozenset[str]:
     disposition = disposition_for(kind)
     if disposition is None or not disposition.idle_input:
         return frozenset()
-    if kind == "send_message" and (not event.get("is_progress") or event.get("host_narration")):
+    if kind == "send_message" and (not event.get("is_progress") or event.get(HOST_NARRATION)):
         return frozenset()
     return frozenset(str(event[key]) for key in ("task_id", "parent_task_id", "root_task_id")
                      if event.get(key))
@@ -186,10 +190,16 @@ def _event_meta(event: dict, key: str) -> dict:
 
 _Scope = tuple[str, str | None]
 _UNKNOWN_WORK: _Scope = ("work", None)
+_ALL_PROGRESS: _Scope = ("all", None)
 
 
-def _progress_scopes(event: dict, barrier: str = "") -> tuple[_Scope, ...]:
-    """Use producer lineage, including nested progress/final and reaper stamps."""
+def progress_lineage(event: dict, *, barrier: bool = False) -> tuple[str, ...] | None:
+    """Producer FIFO then ancestor IDs for progress; only the addressed tree for a barrier.
+
+    For a barrier, () waits only for unaddressed steps; None is a task terminal
+    whose missing lineage conservatively waits for all earlier steps. A progress
+    producer without an identity returns None. Rooms do not define lineage.
+    """
     progress = _event_meta(event, "progress_meta")
     addresses = (event, progress, _event_meta(event, "metadata"))
 
@@ -203,24 +213,35 @@ def _progress_scopes(event: dict, barrier: str = "") -> tuple[_Scope, ...]:
     subagent = subagent.strip() if isinstance(subagent, str) else ""
     task = address("task_id") or subagent
     parent, root = address("parent_task_id"), address("root_task_id")
-    if barrier == TREE_BARRIER:
+    if barrier:
         owner = task or root or parent
-        scopes = (("task", owner), ("subtree", owner), _UNKNOWN_WORK) if owner else (_UNKNOWN_WORK,)
         if event.get("type") in ("presence_turn_initial", "presence_turn_settled"):
             # The Host waits on the original turn, but a proven retry can
             # publish progress under a different physical task id.
-            physical = address("physical_id")
-            if physical and physical != owner:
-                return (*scopes, ("task", physical), ("subtree", physical))
-        return scopes
-    # The first index is the producer's FIFO. Subtree membership can differ
-    # between two frames by that producer when only one frame carries lineage.
-    scopes: list[_Scope] = [("task", task) if task else _UNKNOWN_WORK]
-    scopes.extend(("subtree", target) for target in dict.fromkeys((
+            if (physical := address("physical_id")) and physical != owner:
+                return (owner, physical) if owner else (physical,)
+        if owner:
+            return (owner,)
+        # Ordinary named notices share outbox dedupe with task finals, not their scope.
+        return None if TERMINAL_MESSAGE_ID.fullmatch(outstanding_delivery_id(event)) else ()
+    if not task:
+        return None
+    return tuple(dict.fromkeys(target for target in (
         task, subagent, parent, root, address("order_task_id"),
         *(progress_ancestors(event) or progress_ancestors(addresses[2])),
-    )) if target)
-    return tuple(scopes)
+    ) if target))
+
+
+def _progress_scopes(event: dict, barrier: str = "") -> tuple[_Scope, ...]:
+    lineage = progress_lineage(event, barrier=barrier == TREE_BARRIER)
+    if barrier == TREE_BARRIER:
+        return ((_ALL_PROGRESS,) if lineage is None else
+                (_UNKNOWN_WORK, *(scope for owner in lineage for scope in (("task", owner), ("subtree", owner)))))
+    if lineage is None:
+        return (_UNKNOWN_WORK,)
+    # The first index is the producer's FIFO. Subtree membership can differ
+    # between two frames by that producer when only one frame carries lineage.
+    return (("task", lineage[0]), *(("subtree", owner) for owner in lineage))
 
 
 class _SequenceIndex:
@@ -449,6 +470,7 @@ class ObservedEventQueue(queue.Queue):
         self._activity: OrderedDict[tuple[str, str], list[tuple[int, int]]] = OrderedDict()  # handled, bounded
         self._carrying: dict[tuple[str, str], Counter[tuple[int, int]]] = {}  # queued frames' spans, exact
         self._taken: dict[int, _Envelope] = {}  # main's last batch, until restore or retire
+        self._served: set[int] = set()  # the taken batch's dispatched rows; the hold no longer counts them
 
     def _qsize(self) -> int:
         return len(self._progress) + sum(len(lane) for lane in self._lanes.values())
@@ -531,6 +553,7 @@ class ObservedEventQueue(queue.Queue):
             if len(self._activity) > _ACTIVITY_RUNS:
                 self._activity.popitem(last=False)
         self._taken.clear()
+        self._served.clear()
 
     def _head(self, lane: str) -> _Envelope | None:
         if lane == PROGRESS_LANE:
@@ -551,6 +574,9 @@ class ObservedEventQueue(queue.Queue):
         return None
 
     def _progress_before(self, control: _Envelope) -> int | None:
+        if control.scopes == (_ALL_PROGRESS,):
+            before = self._progress_order.first()
+            return before if before is not None and before < control.seq else None
         before = min((seq for scope in control.scopes
                       if (index := self._progress_by_scope.get(scope)) is not None
                       and (seq := index.first()) is not None), default=control.seq)
@@ -698,11 +724,22 @@ class ObservedEventQueue(queue.Queue):
                 self._taken[first_seq] = replace(row, event=_next_room_retry(row.event), retry_until=until,
                                                  retry_at=min(now + ACQUISITION_SLICE_SEC, until))
             for seq in reversed(suffix[start:]):
+                self._served.discard(seq)  # a restored row is owed again until its next dispatch
                 self._queue_row(self._taken.pop(seq), restore=True)
             self.not_empty.notify(len(suffix) - start)
             if retry_first and (head := self._main_head(self._seq, True)) is not None and head.retry_at:
                 return max(0.0, head.retry_at - time.monotonic())
             return 0.0
+
+    def note_served_prefix(self, count: int) -> None:
+        """The consumer's stall receipt: the first ``count`` rows of the taken batch, in
+        take order, are dispatched, so the progress-hold observation stops counting them
+        before the batch retires. Their publication or withdrawal is complete or owned
+        by the writer's slot and the retry buffer; an untouched row keeps counting, and
+        a restored row counts again."""
+        with self.mutex:
+            for seq in list(self._taken)[:max(0, int(count))]:
+                self._served.add(seq)
 
     def pending_idle_inputs(self, *, now: float | None = None, max_age: float | None = None) -> set[str] | IdleInputSnapshot:
         """Read the per-attempt index at the locked wall time, or at an explicit test cut."""
@@ -715,6 +752,23 @@ class ObservedEventQueue(queue.Queue):
                     for stamps in self._pending_progress.values()
                     if (stamp := stamps.at_or_before(now, self._seq)) is not None and now - stamp.spoken < max_age]
             return set(self._pending), rows
+
+    def pending_progress_cut(self, ids: frozenset[str], through: int | None = None) -> tuple[int, bool]:
+        """The main bus's ingress cut and whether its watched progress prefix is still owned.
+
+        Taking or restoring a batch preserves its sequence. Query the queued scope heads and
+        the one bounded taken batch under the same mutex, without consuming either. A taken
+        row the batch's ``note_served_prefix`` receipt covered no longer counts; its wait
+        moved to the writer's slot or the retry buffer.
+        """
+        with self.mutex:
+            cut = self._seq if through is None else through
+            queued = any((index := self._progress_by_scope.get(("subtree", task))) is not None
+                         and (first := index.first()) is not None and first <= cut for task in ids)
+            return cut, queued or any(row.seq <= cut and row.seq not in self._served
+                                     and row.lane == PROGRESS_LANE
+                                     and any(kind == "subtree" and task in ids for kind, task in row.scopes)
+                                     for row in self._taken.values())
 
     def lane_facts(self) -> dict[str, dict[str, Any]]:
         """Per lane: the envelopes waiting and the age in seconds of the oldest (None when empty)."""
@@ -733,8 +787,11 @@ class ObservedEventQueue(queue.Queue):
             else:
                 self._outstanding.pop(delivery_id, None)
 
-    def delivery_outstanding(self, delivery_id: str) -> bool:
+    def delivery_outstanding(self, delivery_id: str, *, family: bool = False) -> bool:
+        """A family such as ``final:<task>`` omits only the last component of an id."""
         with self.mutex:
+            if family:
+                return any(key.rpartition(":")[0] == delivery_id for key in self._outstanding)
             return bool(self._outstanding.get(str(delivery_id or "")))
 
     def answers_delivery_outstanding(self, task_id: str) -> bool:
@@ -840,15 +897,16 @@ def pending_idle_observations(
         return None
 
 
-def delivery_outstanding(event_queue: Any, delivery_id: str) -> bool | None:
-    """Is a send of this id queued or being handled? ``None`` = unobservable.
+def delivery_outstanding(event_queue: Any, delivery_id: str, *, family: bool = False) -> bool | None:
+    """Is a send of this id (or family) queued or being handled? ``None`` = unobservable.
 
     Mirrors ``pending_idle_observations``: a bus without the membership method
     or a broken proxy answers unknown, and the caller treats unknown as "maybe
     still queued" (no copy, no attempt counted), never as absence.
     """
     try:
-        outstanding = event_queue.delivery_outstanding(str(delivery_id or ""))
+        observe, key = event_queue.delivery_outstanding, str(delivery_id or "")
+        outstanding = observe(key, family=True) if family else observe(key)
         if not isinstance(outstanding, bool):
             raise ValueError("invalid supervisor delivery observation")
         return outstanding
