@@ -590,38 +590,79 @@ def _ledger_row(pid, birth):
             "scope": "session", "owner_task": "", "session_id": "s"}
 
 
-@pytest.mark.parametrize("newer", ["in the document", "pending, its name first", "pending, the removal's name first"])
-def test_a_pending_removal_of_a_reused_pid_never_takes_the_newer_registration(tmp_path, monkeypatch, newer):
+@pytest.mark.parametrize(("newer", "waits"), [
+    ("stored", ["removal"]),
+    ("waiting", ["new", "removal"]),
+    ("waiting", ["removal", "new"]),
+    ("stored, beside a waiting copy of the old row", ["removal", "old"]),
+    ("waiting beside the old row's waiting registration", ["new", "removal", "old"]),
+    ("waiting beside the old row's waiting registration", ["old", "removal", "new"]),
+], ids=["stored", "waiting, its name first", "waiting, the removal's name first", "stored beside a waiting old copy",
+        "all three waiting, its name first", "all three waiting, the old one's name first"])
+def test_a_pending_removal_of_a_reused_pid_never_takes_the_newer_registration(tmp_path, monkeypatch, newer, waits):
     """A ``pid-<n>`` id is reused when the PID is. The old row's removal waits as a pending file while a newer row
-    holds the same id: stored before that removal could be written, or itself waiting under a name that sorts before
-    or after the removal's. Every read and the fold drop the old row and keep the newer one."""
+    holds the same id: stored before that removal could be written, or itself waiting. The old row may wait beside
+    them too, as its own contended registration or as a stop's late stamped copy. ``waits``: the waiting files in
+    the order their names sort (random in use, fixed here). In every order, every read and the fold drop the old row
+    and keep the newer one, and no copy of the old row is a version of the PID."""
     from ouroboros import owned_shutdown
 
     _impatient(monkeypatch)
     data = tmp_path / "data"
     pid = 4_000_077  # above any pid a host hands out: nothing here reads or signals a process
     old, new, record_id = _ledger_row(pid, "old birth"), _ledger_row(pid, "new birth"), f"pid-{pid}"
-    assert owned_shutdown.record_ledgered_process(data, old)
-    if newer == "in the document":
+    release = _held_custody_lock(data) if "old row's waiting registration" in newer else None
+    assert owned_shutdown.record_ledgered_process(data, old)  # stored, or contended when the lock is held already
+    old_copy = _by_id(data)[record_id]
+    if newer.startswith("stored"):
         assert owned_shutdown.record_ledgered_process(data, new)
-    release = _held_custody_lock(data)
+    release = release or _held_custody_lock(data)
     try:
+        if "copy of the old row" in newer:
+            assert owned_shutdown._write_pending(data, {**old_copy, "stop_requested_at": "t"})  # a stop's late stamp
         assert owned_shutdown.forget_ledgered_rows(data, [old])  # the compaction dropped the old row; the lock is held
-        if newer != "in the document":
+        if not newer.startswith("stored"):
             assert record_id not in _by_id(data), "the old row is gone for every reader at once"
             assert owned_shutdown.record_ledgered_process(data, new)  # contended too
-            [registration], [removal] = _waiting(data, "*.json"), _waiting(data, "*.forget")
-            first = registration if newer == "pending, its name first" else removal
-            for path in (registration, removal):
-                path.rename(path.with_name(f"{record_id}.{('0' if path is first else 'f') * 32}{path.suffix}"))
-            assert [path.suffix for path in _waiting(data)] == (
-                [".json", ".forget"] if first is registration else [".forget", ".json"])
+        files = {}
+        for path in _waiting(data):
+            content = json.loads(path.read_text(encoding="utf-8"))
+            files["removal" if path.suffix == ".forget" else "new" if content["ledger_entry"] == new else "old"] = path
+        assert sorted(files) == sorted(waits)
+        for position, kind in enumerate(waits):
+            files[kind].rename(files[kind].with_name(f"{record_id}.{format(position, 'x') * 32}{files[kind].suffix}"))
+        versions: list = []
+        records = owned_shutdown.owned_records(data, strict=True, pid_versions=versions)
+        assert [entry["ledger_entry"] for entry in records] == [new]
+        assert old not in [copy["ledger_entry"] for copy in versions], "no copy of the old row is a version of the PID"
         assert _by_id(data)[record_id]["ledger_entry"] == new
-        assert [entry["ledger_entry"] for entry in owned_shutdown.owned_records(data, strict=True)] == [new]
     finally:
         release()
     assert owned_shutdown._update(data, lambda document: False)
     assert _stored(data)[record_id]["ledger_entry"] == new and _waiting(data) == []
+
+
+def test_a_pending_removal_of_one_drive_spares_another_drives_record_under_the_same_id(tmp_path, monkeypatch):
+    """The set keeps one record under a ``pid-<n>`` id, whichever drive ledgered it. The removal one drive's compaction
+    asked for waits as a pending file: it never takes a record of another drive, even one whose row is identical;
+    the removal that drive asks for does."""
+    from ouroboros import owned_shutdown
+
+    _impatient(monkeypatch)
+    data, drive = tmp_path / "data", tmp_path / "data" / "task_drives" / "t1"
+    drive.mkdir(parents=True)
+    row, record_id = _ledger_row(4_000_078, "one birth"), "pid-4000078"
+    assert owned_shutdown.record_ledgered_process(drive, row)
+    release = _held_custody_lock(data)
+    try:
+        assert owned_shutdown.forget_ledgered_rows(data, [row])  # the installation drive's own ledger dropped such a row
+        assert _by_id(data)[record_id]["drive_root"] == str(drive.resolve())
+        assert owned_shutdown.forget_ledgered_rows(drive, [row])
+        assert record_id not in _by_id(data)
+    finally:
+        release()
+    assert owned_shutdown._update(data, lambda document: False)
+    assert _stored(data) == {} and _waiting(data) == []
 
 
 @pytest.mark.parametrize("cut", ["a reader between its two reads", "a fold between its two unlinks"])
@@ -637,6 +678,9 @@ def test_no_reader_meets_a_pending_registration_without_the_removal_that_followe
     assert owned_shutdown._update(data, lambda document: True)  # an existing, empty document
     assert owned_shutdown._write_pending(data, entry)
     assert owned_shutdown._write_pending(data, {"forget": {"x": None}, "drive_root": ""})
+    [registration], [removal] = _waiting(data, "*.json"), _waiting(data, "*.forget")
+    registration.rename(registration.with_name(f"x.{'0' * 32}.json"))  # by name it sorts first: only its kind decides
+    removal.rename(removal.with_name(f"x.{'f' * 32}.forget"))
     waiting = owned_shutdown.PENDING_DIRNAME
     if cut == "a reader between its two reads":
         real_read, folded = pathlib.Path.read_text, []

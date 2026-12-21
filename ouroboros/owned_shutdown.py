@@ -9,12 +9,12 @@ ledger stay the custody they were (the reaper reads the ledger); the set is the 
 exit reads instead of walking ``data/state``. One document, atomic replace, written under
 the canonical ledger's append lock. A registration (or a stop's owed identities, ``note_owed``)
 or a removal that cannot take that lock is never lost: it lands as one lock-free file in
-``state/owned_processes.pending/``, which every read applies (registrations, then removals, each
-removal under the guards a locked one has) and the next locked update folds in. A removal is a
-``*.forget`` file: every body since that directory exists reads ``*.json`` there alone, so an
-older one leaves it waiting. A document that cannot be read is never replaced: what only it names
-stays owed, entries wait as pending files, and strict readers answer unknown until it reads again
-or an owner removes it.
+``state/owned_processes.pending/``, which every read applies (the registrations no waiting
+removal names, then the removals, each under the guards a locked one has) and the next locked
+update folds in. A removal is a ``*.forget`` file: every body since that directory exists reads
+``*.json`` there alone, so an older one leaves it waiting. A document that cannot be read is never
+replaced: what only it names stays owed, entries wait as pending files, and strict readers answer
+unknown until it reads again or an owner removes it.
 
 ``begin_owned_stop`` is called first by every shutdown door (owner Restart, the lifespan
 teardown, the emergency exit): it starts the generation's one grace deadline and stamps
@@ -162,6 +162,8 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
         if path.suffix == ".forget":
             if isinstance(forget, dict) and all(rows is None or isinstance(rows, list) for rows in forget.values()):
                 removals[path] = entry
+            else:
+                log.debug("Pending removal %s cannot be read: it removes nothing and stays", path)
         elif isinstance(entry, dict) and entry.get("record_id"):
             found[path] = entry
         elif must:
@@ -174,10 +176,12 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
 def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, Any]]] = None,
                    strict: bool = False, only: Optional[set] = None, damaged: Optional[set] = None,
                    pid_versions: Optional[list] = None) -> Dict[str, Any]:
-    """The stored set with the contended registrations and removals not folded yet. Only a missing file reads as an
-    empty set, without the import mark, so the next start indexes the records on disk again. Unreadable or anything
-    but a set is unknown, never empty: a strict reader raises, a lenient one (the exit's best effort) sees
-    the pending files alone, and no writer replaces it (``_update``)."""
+    """The stored set with the contended registrations and removals not folded yet. A waiting registration that a
+    waiting removal names is never put: no file name then lets an old copy stand over a newer registration of its id
+    and take it along when the removal applies. Only a missing file reads as an empty set, without the import mark,
+    so the next start indexes the records on disk again. Unreadable or anything but a set is unknown, never empty: a
+    strict reader raises, a lenient one (the exit's best effort) sees the pending files alone, and no writer replaces
+    it (``_update``)."""
     from ouroboros.utils import read_text_across_replace
 
     if pending is None:  # before the document: a concurrent fold-and-delete cannot hide an entry
@@ -211,13 +215,16 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
             field: min(filter(None, (known.get(field), entry.get(field))), default=None)
             for field in ("stop_requested_at", "unconfirmed_since")}}
     document["records"] = records
-    for path, entry in pending.items():  # every registration, then every removal (``_pending_files``)
-        if path.suffix == ".forget":
-            _remove(document, entry, pid_versions)
+    removals = [entry for path, entry in pending.items() if path.suffix == ".forget"]
+    for entry in (entry for path, entry in pending.items() if path.suffix != ".forget"):
+        canonical = _canonical(entry)
+        if any(_takes(removal, canonical["record_id"], canonical) for removal in removals):
             continue
         if pid_versions is not None and str(key := entry["record_id"]).startswith("pid-"):
             pid_versions.extend(item for item in (records.get(key), entry) if isinstance(item, dict))
-        _put(document, _canonical(entry))
+        _put(document, canonical)
+    for removal in removals:
+        _remove(document, removal, pid_versions)
     return document
 
 
@@ -389,24 +396,24 @@ def _fold_launch(stored: Dict[str, Any], copy: Dict[str, Any]) -> Dict[str, Any]
             "ledger_entry": row if known == list(row.get("known_members") or []) else {**row, "known_members": known}}
 
 
-def _remove(document: Dict[str, Any], removal: Dict[str, Any], versions: Optional[list] = None) -> bool:
-    """Take the records ``removal`` names out of ``document``, each only under its guards: the removal's ``drive_root``
-    when it names one, and for an id that names rows only while the stored ``ledger_entry`` is one of them (a
-    ``pid-<n>`` id is reused when the PID is: a newer registration under it stays). The one judge of a removal, under
-    the lock and for one that waits as a pending file; a read also takes them out of ``versions``, the copies of one
-    PID it collected (``_read_document``), so a record whose removal waits is no version of its PID either."""
+def _takes(removal: Dict[str, Any], record_id: Any, entry: Dict[str, Any]) -> bool:
+    """The one judge of a removal, under the lock and for one that waits as a pending file: it names this record's id,
+    the ``drive_root`` it names, when it names one, is the record's, and for an id that names rows the record's
+    ``ledger_entry`` is one of them (a ``pid-<n>`` id is reused when the PID is: a newer registration under it stays)."""
     forget, drive_root = removal["forget"], removal.get("drive_root")
+    return (record_id in forget and (not drive_root or entry.get("drive_root") == drive_root)
+            and (forget[record_id] is None or entry.get("ledger_entry") in forget[record_id]))
 
-    def taken(record_id: Any, entry: Dict[str, Any]) -> bool:
-        return (record_id in forget and (not drive_root or entry.get("drive_root") == drive_root)
-                and (forget[record_id] is None or entry.get("ledger_entry") in forget[record_id]))
 
+def _remove(document: Dict[str, Any], removal: Dict[str, Any], versions: Optional[list] = None) -> bool:
+    """Take the records ``removal`` takes (``_takes``) out of ``document``; a read also takes them out of ``versions``,
+    the copies of one PID it collected (``_read_document``): a record whose removal waits is no version of its PID."""
     records = document.get("records", {})
-    gone = [rid for rid in forget if rid in records and taken(rid, records[rid])]
+    gone = [rid for rid in removal["forget"] if rid in records and _takes(removal, rid, records[rid])]
     for rid in gone:
         records.pop(rid)
     if versions:
-        versions[:] = [entry for entry in versions if not taken(entry.get("record_id"), entry)]
+        versions[:] = [entry for entry in versions if not _takes(removal, entry.get("record_id"), entry)]
     return bool(gone)
 
 
