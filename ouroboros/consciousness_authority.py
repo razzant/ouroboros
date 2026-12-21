@@ -391,8 +391,8 @@ def apply_consciousness_authority(task: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def task_disabled_tools(task: Mapping[str, Any]) -> frozenset[str]:
-    """Every name a task record withholds, from all three carriers the registry unions; at dispatch
-    the registry adds Observe's current exclusions."""
+    """Every name a task record withholds: its own list, its metadata's and its contract's; at
+    dispatch the registry adds Observe's current exclusions."""
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     contract = task.get("task_contract") if isinstance(task.get("task_contract"), Mapping) else {}
     if not contract and isinstance(metadata.get("task_contract"), Mapping):
